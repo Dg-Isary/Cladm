@@ -12,9 +12,10 @@
 // 若仍为空则先上报，标题到达后发一条 `record_id + ":u"` 的更正记录。
 
 // 不写死任何地址：教师端的端口是**协商**出来的，每台机器都不一样。
-// 部署时把这一行改成你们教室的地址，或安装后用 chrome.storage 写入：
+// 正常情况下也不需要人填 —— 本机服务会在 127.0.0.1 上提供配置端点，
+// 扩展启动后自动去取（见下方 pollLocalConfig）。
+// 万一服务没起来（绿色试跑），可以手动写进 chrome.storage 兜底：
 //   chrome.storage.local.set({cladm_cfg: {server: "http://10.0.0.2:2198/log", enabled: true}})
-// 留空则不上报（避免把数据发到别人的机器上）。
 const DEFAULT_SERVER = "";
 const QUEUE_KEY = "cladm_queue";
 const CFG_KEY = "cladm_cfg";
@@ -22,7 +23,12 @@ const MAX_QUEUE = 2000;
 const TITLE_WAIT_MS = 700;
 const DEDUPE_WINDOW_MS = 4000;
 
-let cfg = { server: DEFAULT_SERVER, enabled: true, browser: "chrome" };
+// 本机服务提供的配置端点：端口范围与路径必须和 cladm-proto 里的一致。
+const LOCAL_PORTS = [5120, 5121, 5122, 5123, 5124, 5125, 5126, 5127, 5128, 5129];
+const LOCAL_PATH = "/cladm/ext-config";
+const LOCAL_POLL_MINUTES = 1;
+
+let cfg = { server: DEFAULT_SERVER, enabled: true, browser: "chrome", seat_id: "" };
 let queue = [];
 let flushing = false;
 
@@ -135,6 +141,8 @@ function capture(details, reason) {
       title,
       referrer: "",
       browser: cfg.browser,
+      // 机号由本机服务下发（比教师端按 IP 猜可靠）；没拿到时留空，由教师端兜底。
+      seat_id: cfg.seat_id || "",
       tab_id: tabId,
       record_id: recordId,
     });
@@ -153,6 +161,7 @@ async function captureTitle(tabId, title, url) {
     title,
     referrer: "",
     browser: cfg.browser,
+    seat_id: cfg.seat_id || "",
     tab_id: tabId,
     record_id: `${prev.recordId}:u`,
   });
@@ -206,28 +215,80 @@ async function flush() {
 
 // 定时兜底：service worker 会被回收，alarm 是唯一可靠的唤醒方式。
 chrome.alarms.create("cladm-flush", { periodInMinutes: 0.5 });
+chrome.alarms.create("cladm-cfg", { periodInMinutes: LOCAL_POLL_MINUTES });
 chrome.alarms.onAlarm.addListener((a) => {
   if (a.name === "cladm-flush") flush();
+  if (a.name === "cladm-cfg") pollLocalConfig();
 });
 chrome.runtime.onStartup.addListener(() => {
-  loadState().then(flush);
+  loadState().then(() => pollLocalConfig().then(flush));
 });
 chrome.runtime.onInstalled.addListener(() => {
   loadState().then(() => {
     saveCfg();
-    flush();
+    pollLocalConfig().then(flush);
   });
 });
+
+// ---------------------------------------------------------------------------
+// 自动配置：向本机服务要教师端上报地址与机号
+// ---------------------------------------------------------------------------
+
+/**
+ * 轮询本机服务的配置端点。
+ *
+ * 为什么需要：教师端口是协商的，手填必错；而且扩展不知道本机机号。
+ * 服务在 127.0.0.1:5120~5129 里挑一个端口起 HTTP，扩展逐个试。
+ * 拿到后写进 chrome.storage（重启浏览器仍可用），并立刻触发一次上报。
+ */
+async function pollLocalConfig() {
+  for (const port of LOCAL_PORTS) {
+    const url = `http://127.0.0.1:${port}${LOCAL_PATH}`;
+    let data;
+    try {
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), 800);
+      const res = await fetch(url, { signal: ctl.signal, cache: "no-store" });
+      clearTimeout(timer);
+      if (!res.ok) continue;
+      data = await res.json();
+    } catch {
+      continue; // 这个端口没人听，试下一个
+    }
+    if (!data || typeof data !== "object") continue;
+
+    let changed = false;
+    if (typeof data.server === "string" && data.server && data.server !== cfg.server) {
+      cfg.server = data.server;
+      changed = true;
+    }
+    if (typeof data.seat_id === "string" && data.seat_id && data.seat_id !== cfg.seat_id) {
+      cfg.seat_id = data.seat_id;
+      changed = true;
+    }
+    if (typeof data.enabled === "boolean" && data.enabled !== cfg.enabled) {
+      cfg.enabled = data.enabled;
+      changed = true;
+    }
+    if (changed) {
+      await saveCfg();
+      console.log("cladm 已自动配置", { server: cfg.server, seat_id: cfg.seat_id });
+    }
+    return true;
+  }
+  return false;
+}
 
 // 让老师能看到当前状态：点图标时把队列长度与配置打到控制台。
 chrome.action.onClicked.addListener(() => {
   console.log("cladm 上报状态", { server: cfg.server, enabled: cfg.enabled, queued: queue.length });
   if (!cfg.server) {
     console.warn(
-      "cladm 还没配置教师端地址。用教师端控制台显示的形如 http://IP:端口/log 填入：" +
+      "cladm 还没拿到教师端地址。确认本机 cladm-studentd 服务在运行；" +
+        "它会在 127.0.0.1:5120~5129 提供配置端点。临时兜底可手动写入：" +
         'chrome.storage.local.set({cladm_cfg:{server:"http://IP:端口/log", enabled:true}})',
     );
   }
 });
 
-loadState().then(flush);
+loadState().then(() => pollLocalConfig().then(flush));

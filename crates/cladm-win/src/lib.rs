@@ -3,8 +3,10 @@
 //! 这一层只做“薄封装”：把需要的 Win32 调用包成安全、可组合的 Rust API，
 //! 业务逻辑不直接碰原始句柄。所有模块都假定运行在 Windows 上。
 
+pub mod acl;
 pub mod desktop;
 pub mod discover;
+pub mod firewall;
 pub mod fs;
 pub mod keyboard;
 pub mod logging;

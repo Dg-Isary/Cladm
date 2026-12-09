@@ -79,23 +79,12 @@
     }
   },
   "bundle": {
-    "active": true,
-    "resources": {
-      "../../target/release/cladm-studentd.exe": "cladm-studentd.exe",
-      "../../target/release/cladm-guard.exe": "cladm-guard.exe"
-    },
-    "targets": ["msi"],
+    "active": false,
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/icon.ico"
     ],
-    "windows": {
-      "wix": {
-        "language": ["zh-CN"],
-        "template": "wix/main.wxs"
-      }
-    },
     "shortDescription": "cladm 学生端悬浮条与点名界面",
     "longDescription": "cladm 学生端悬浮条与点名界面"
   }

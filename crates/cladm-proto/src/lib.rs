@@ -21,6 +21,15 @@ pub const DISCOVER_MAGIC: &str = "CLADM_DISCOVER v1";
 /// 发现端口的候选范围。教师端从这段里挑一个可用的，学生端把整段都探一遍 ——
 /// 这样"会合点"也不必写死成某一个数字。
 pub const DISCOVER_PORT_RANGE: (u16, u16) = (5102, 5112);
+/// 本地"扩展配置端点"的端口范围（只绑 127.0.0.1）。
+///
+/// 学生端服务在这个范围里挑一个空闲端口起一个极小的 HTTP 服务，
+/// 浏览器扩展启动后轮询它，拿到教师端上报地址与本机机号 ——
+/// 这样扩展**完全不需要手填任何地址**（教师端口是协商出来的，手填必然对不上）。
+/// 扩展按同样的范围逐个尝试。
+pub const EXT_CONFIG_PORT_RANGE: (u16, u16) = (5120, 5129);
+/// 扩展配置端点的路径。
+pub const EXT_CONFIG_PATH: &str = "/cladm/ext-config";
 /// 默认教师端地址（旧扩展里写死的 192.168.128.240）。
 pub const DEFAULT_TEACHER_HOST: &str = "192.168.128.240";
 
@@ -1002,7 +1011,16 @@ pub enum AgentMsg {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TeacherMsg {
     /// 握手成功，附带当前策略版本，学生端据此决定是否要等待 Config。
-    Welcome { proto: u32, config_rev: u64 },
+    ///
+    /// `http_port` 是教师端**扩展上报**通道的实际端口。学生端要把它交给浏览器扩展，
+    /// 否则扩展只能靠老师手填地址 —— 端口是协商的，手填必然对不上。
+    /// 旧版教师端不带这个字段，所以默认 None。
+    Welcome {
+        proto: u32,
+        config_rev: u64,
+        #[serde(default)]
+        http_port: Option<u16>,
+    },
     Config { config: AgentConfig },
     Command { command: Command },
 }

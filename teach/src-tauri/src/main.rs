@@ -439,6 +439,8 @@ fn run_headless(root: PathBuf) {
         registry: registry.clone(),
         policy: policy.clone(),
         roll: Arc::new(Mutex::new(server::RollSession::default())),
+        // 端口绑定后由 ports::bind 回填。
+        http_port: std::sync::atomic::AtomicU16::new(0),
     });
 
     // 端口全部靠协商：不占用任何固定端口，实际端口写进发现应答告诉学生端。
@@ -470,6 +472,26 @@ fn has_flag(name: &str) -> bool {
     std::env::args().skip(1).any(|a| a == name)
 }
 
+/// 防火墙规则的显示名（安装与卸载用同一个前缀）。
+const FIREWALL_RULE_NAME: &str = "cladm-teach 入站";
+
+/// 安装期由 Inno 以管理员身份调用：按**程序**放行入站 TCP/UDP。
+///
+/// 为什么按程序：三个端口都是协商的，按端口写规则下次启动就失效。
+fn install_firewall() -> anyhow::Result<()> {
+    let exe = std::env::current_exe()?;
+    cladm_win::firewall::allow_program_inbound(&FIREWALL_RULE_NAME, &exe.to_string_lossy())?;
+    println!("已按程序放行入站：{}", exe.display());
+    println!("  规则名：{FIREWALL_RULE_NAME} TCP / UDP");
+    Ok(())
+}
+
+fn uninstall_firewall() -> anyhow::Result<()> {
+    cladm_win::firewall::remove_program_rules(FIREWALL_RULE_NAME)?;
+    println!("已清除防火墙规则：{FIREWALL_RULE_NAME}");
+    Ok(())
+}
+
 /// 关掉 WebView2 自带的右键菜单与开发者工具（宿主层功能，JS 的 preventDefault 无效）。
 fn harden_webview(w: &tauri::WebviewWindow) {
     let _ = w.with_webview(|wv| {
@@ -490,6 +512,22 @@ fn main() {
     let root = data_dir();
     let _ = std::fs::create_dir_all(&root);
     cladm_win::logging::init_logging(root.join("logs"), "teach", true, false, "info");
+
+    // 安装/卸载期的防火墙操作（由 Inno 以管理员身份调用），不启动任何服务。
+    if has_flag("--install-firewall") {
+        if let Err(e) = install_firewall() {
+            eprintln!("防火墙放行失败：{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if has_flag("--uninstall-firewall") {
+        if let Err(e) = uninstall_firewall() {
+            eprintln!("清除防火墙规则失败：{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     // 无界面模式：只跑采集与下发，不开窗口。
     //
@@ -549,6 +587,8 @@ fn main() {
                 registry: setup_registry.clone(),
                 policy: setup_policy.clone(),
                 roll: roll.clone(),
+                // 端口绑定后由 ports::bind 回填。
+                http_port: std::sync::atomic::AtomicU16::new(0),
             });
 
             let mut status = ListenerStatus::default();

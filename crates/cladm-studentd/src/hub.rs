@@ -51,6 +51,12 @@ pub struct Hub {
     pub active_rollcall: Mutex<Option<(u64, RollMode)>>,
     /// 正在排队的下课场次与它的取消令牌。
     pub active_dismissal: Mutex<Option<(u64, Arc<std::sync::atomic::AtomicBool>)>>,
+
+    // ---- 浏览器扩展上报地址 ----
+    /// 教师端主机（不含端口），来自配置或发现结果。
+    pub teacher_host: Mutex<Option<String>>,
+    /// 教师端扩展上报通道（HTTP）的实际端口；0 = 还不知道。
+    pub teacher_http_port: std::sync::atomic::AtomicU16,
 }
 
 use std::sync::Arc;
@@ -79,7 +85,50 @@ impl Hub {
             display_name: RwLock::new(None),
             active_rollcall: Mutex::new(None),
             active_dismissal: Mutex::new(None),
+            teacher_host: Mutex::new(None),
+            teacher_http_port: std::sync::atomic::AtomicU16::new(0),
         }
+    }
+
+    /// 记下教师端主机（`ip:port` 或 `ip` 都行，只取主机部分）。
+    pub fn set_teacher_host(&self, addr: &str) {
+        let host = addr
+            .trim()
+            .rsplit_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(addr.trim())
+            .trim_matches(|c| c == '[' || c == ']')
+            .to_string();
+        if host.is_empty() {
+            return;
+        }
+        *self.teacher_host.lock().unwrap_or_else(|p| p.into_inner()) = Some(host);
+    }
+
+    /// 记下教师端扩展上报端口（0 视为未知，忽略）。
+    pub fn set_teacher_http_port(&self, port: u16) {
+        if port != 0 {
+            self.teacher_http_port
+                .store(port, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// 浏览器扩展该往哪上报：`http://<教师机>:<端口>/log`。
+    ///
+    /// 主机和端口都齐了才有值；否则返回 `None`，扩展会继续轮询本地配置端点。
+    pub fn teacher_report_url(&self) -> Option<String> {
+        let host = self
+            .teacher_host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()?;
+        let port = self
+            .teacher_http_port
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if port == 0 || host.is_empty() {
+            return None;
+        }
+        Some(format!("http://{host}:{port}/log"))
     }
 
     pub fn config(&self) -> AgentConfig {

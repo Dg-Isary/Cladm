@@ -12,6 +12,7 @@ mod discover;
 mod dismissal;
 mod eclass;
 mod enforce;
+mod extcfg;
 mod health;
 mod hub;
 mod ipc;
@@ -87,8 +88,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if args.uninstall {
-        cladm_win::service::uninstall()?;
-        println!("服务已卸载");
+        uninstall()?;
         return Ok(());
     }
     if args.start {
@@ -197,6 +197,21 @@ fn install(paths: &Paths) -> Result<()> {
     }
 
     let exe = std::env::current_exe()?;
+    let program_dir = exe
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+
+    // 权限加固：程序目录只读可执行、数据目录只读、仅 logs 可写。
+    // 用 Win32 原生 ACL（切断继承），不依赖 icacls 脚本。
+    match cladm_win::acl::harden_install_layout(&program_dir, &paths.root) {
+        Ok(()) => println!("ACL 加固完成：{} / {}", program_dir.display(), paths.root.display()),
+        Err(e) => println!("警告：ACL 加固失败（{e}）。学生可能可以删除策略与日志文件。"),
+    }
+
+    // 浏览器扩展：用注册表"外部安装"登记本地 .crx，学生无需任何操作。
+    install_extension(&program_dir);
+
     cladm_win::service::install(
         &exe.to_string_lossy(),
         "cladm 学生机守护：断网监测、极域守护、游戏拦截、卡键监测与日志上报",
@@ -204,6 +219,65 @@ fn install(paths: &Paths) -> Result<()> {
     cladm_win::service::start()?;
     println!("服务已安装并启动：{}", exe.display());
     println!("数据目录：{}", paths.root.display());
+    Ok(())
+}
+
+/// 扩展 ID 与版本从安装包里的 sidecar 读，避免和打包时的值各写一份。
+fn extension_sidecar(program_dir: &std::path::Path) -> Option<(String, String)> {
+    let id_file = program_dir.join("cladm-ext.id");
+    let crx = program_dir.join("cladm-ext.crx");
+    if !id_file.exists() || !crx.exists() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&id_file).ok()?;
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let id = lines.next()?.to_string();
+    let version = lines.next().unwrap_or("1.0").to_string();
+    if id.len() != 32 || !id.chars().all(|c| c.is_ascii_lowercase()) {
+        return None;
+    }
+    Some((id, version))
+}
+
+fn install_extension(program_dir: &std::path::Path) {
+    let Some((id, version)) = extension_sidecar(program_dir) else {
+        println!("未找到 cladm-ext.crx / cladm-ext.id，跳过浏览器扩展自动安装。");
+        return;
+    };
+    let crx = program_dir.join("cladm-ext.crx");
+    match cladm_win::registry::install_external_extension(
+        &id,
+        &crx.to_string_lossy(),
+        &version,
+    ) {
+        Ok(keys) => {
+            println!("浏览器扩展已登记（{id} v{version}），Chrome/Edge 下次启动自动安装：");
+            for k in &keys {
+                println!("  {k}");
+            }
+        }
+        Err(e) => println!("警告：浏览器扩展登记失败（{e}）。可稍后手动导入扩展。"),
+    }
+}
+
+/// 卸载：删服务 + 清扩展注册表键 + 清拦截策略键。
+fn uninstall() -> Result<()> {
+    cladm_win::service::uninstall()?;
+    println!("服务已卸载");
+
+    let exe = std::env::current_exe()?;
+    let program_dir = exe.parent().map(|p| p.to_path_buf());
+    if let Some(dir) = program_dir {
+        if let Some((id, _)) = extension_sidecar(&dir) {
+            let _ = cladm_win::registry::remove_external_extension(&id);
+            println!("已清除浏览器扩展登记（{id}）");
+        }
+    }
+    if let Err(e) = cladm_win::registry::delete_policy_key() {
+        println!("清除游戏拦截策略键失败（可忽略）：{e}");
+    } else {
+        println!("已清除游戏拦截策略键");
+    }
     Ok(())
 }
 
@@ -243,6 +317,10 @@ fn spawn_subsystems(hub: &Arc<Hub>) -> Vec<std::thread::JoinHandle<()>> {
 
     let h = hub.clone();
     spawn("cladm-ipc", Box::new(move || ipc::run(h)));
+
+    // 浏览器扩展靠它自动拿到教师端上报地址与机号（免手填）。
+    let h = hub.clone();
+    spawn("cladm-extcfg", Box::new(move || extcfg::run(h)));
 
     let h = hub.clone();
     spawn("cladm-supervisor", Box::new(move || supervisor::run(h)));

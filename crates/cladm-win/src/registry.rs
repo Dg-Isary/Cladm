@@ -259,6 +259,106 @@ pub fn read_hklm_string(path: &str, name: &str) -> Option<String> {
     v
 }
 
+// ---------------------------------------------------------------------------
+// 浏览器扩展的"外部安装"注册表键
+// ---------------------------------------------------------------------------
+//
+// Chrome/Edge 在 Windows 上支持通过注册表安装外部扩展（免商店、免 update 服务器）：
+//   HKLM\SOFTWARE\Google\Chrome\Extensions\<扩展ID>
+//       path    = 本地 .crx 的完整路径
+//       version = 扩展版本
+// 浏览器下次启动时就会把它装上，学生无需任何操作。
+//
+// 32 位浏览器读 WOW6432Node，两个位置都写。
+
+const EXT_KEY_ROOTS: [&str; 4] = [
+    r"SOFTWARE\Google\Chrome\Extensions",
+    r"SOFTWARE\WOW6432Node\Google\Chrome\Extensions",
+    r"SOFTWARE\Microsoft\Edge\Extensions",
+    r"SOFTWARE\WOW6432Node\Microsoft\Edge\Extensions",
+];
+
+fn create_key_at(path: &str) -> Result<HKEY> {
+    let path_w = crate::to_wide(path);
+    let mut key = HKEY::default();
+    let err = unsafe {
+        RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(path_w.as_ptr()),
+            None,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut key,
+            None,
+        )
+    };
+    ok_or(err, "RegCreateKeyExW(扩展)")?;
+    Ok(key)
+}
+
+/// 为 Chrome 与 Edge 登记一个本地 `.crx` 扩展。
+///
+/// 返回实际写入成功的键路径（写不进去的键不报错，只是不在列表里 ——
+/// 机器上没装 Edge 时对应的键仍然写得进去，只是没人读）。
+pub fn install_external_extension(id: &str, crx_path: &str, version: &str) -> Result<Vec<String>> {
+    if id.trim().is_empty() {
+        return Err(anyhow::anyhow!("扩展 ID 为空"));
+    }
+    if crx_path.trim().is_empty() {
+        return Err(anyhow::anyhow!("crx 路径为空"));
+    }
+    let mut written = Vec::new();
+    for root in EXT_KEY_ROOTS {
+        let full = format!(r"{root}\{id}");
+        let key = match create_key_at(&full) {
+            Ok(k) => k,
+            Err(e) => {
+                // 单个键失败不影响其它键（例如权限模型特殊的机器）。
+                tracing::debug!("跳过 {full}: {e}");
+                continue;
+            }
+        };
+        let r = (|| -> Result<()> {
+            set_string(key, "path", crx_path)?;
+            set_string(key, "version", version)?;
+            Ok(())
+        })();
+        let _ = unsafe { RegCloseKey(key) };
+        match r {
+            Ok(()) => written.push(full),
+            Err(e) => tracing::debug!("写 {full} 失败: {e}"),
+        }
+    }
+    if written.is_empty() {
+        return Err(anyhow::anyhow!(
+            "四个扩展注册表键都没写成功（需要管理员权限）"
+        ));
+    }
+    Ok(written)
+}
+
+/// 删掉 `install_external_extension` 写的全部键（卸载时用）。
+pub fn remove_external_extension(id: &str) -> Result<()> {
+    if id.trim().is_empty() {
+        return Ok(());
+    }
+    for root in EXT_KEY_ROOTS {
+        let full = crate::to_wide(&format!(r"{root}\{id}"));
+        let err = unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, PCWSTR(full.as_ptr())) };
+        if !err.is_ok() && err.0 != ENOTFOUND {
+            tracing::debug!("删除扩展键失败（{:#x}）", err.0);
+        }
+    }
+    Ok(())
+}
+
+/// 读回某个扩展键里的 `path`，用来确认"确实登记上了"。
+pub fn read_external_extension_path(id: &str) -> Option<String> {
+    read_hklm_string(&format!(r"{}\{}", EXT_KEY_ROOTS[0], id), "path")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

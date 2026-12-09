@@ -21,18 +21,35 @@ pub const MAGIC: &str = cladm_proto::DISCOVER_MAGIC;
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(900);
 
 static CACHE: Mutex<Option<String>> = Mutex::new(None);
+/// 最近一次应答里带的扩展上报端口（`http=NNNN`）。
+static HTTP_CACHE: Mutex<Option<u16>> = Mutex::new(None);
 
 /// 已经发现过的地址（同一进程内复用，避免每轮重连都广播）。
 pub fn cached() -> Option<String> {
     CACHE.lock().unwrap_or_else(|p| p.into_inner()).clone()
 }
 
+/// 最近一次发现到的**扩展上报端口**。
+///
+/// 扩展要往教师的 HTTP 通道上报，而发现应答里现在带着这个端口；
+/// 学生端把它交给浏览器扩展，扩展就完全不需要手填地址。
+pub fn cached_http() -> Option<u16> {
+    *HTTP_CACHE.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 pub fn remember(addr: &str) {
     *CACHE.lock().unwrap_or_else(|p| p.into_inner()) = Some(addr.to_string());
 }
 
+fn remember_http(port: Option<u16>) {
+    if port.is_some() {
+        *HTTP_CACHE.lock().unwrap_or_else(|p| p.into_inner()) = port;
+    }
+}
+
 pub fn clear() {
     *CACHE.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    *HTTP_CACHE.lock().unwrap_or_else(|p| p.into_inner()) = None;
 }
 
 /// 向一组目标发查询，返回第一个应答里的教师端地址。
@@ -58,7 +75,8 @@ pub fn find_at(targets: &[SocketAddr], timeout: Duration) -> Option<String> {
         let Ok((n, from)) = sock.recv_from(&mut buf) else {
             return None;
         };
-        if let Some(mut addr) = parse_reply(&buf[..n]) {
+        if let Some((mut addr, http)) = parse_reply_full(&buf[..n]) {
+            remember_http(http);
             // 教师端可能不知道自己的地址（多网卡/虚拟网卡），此时用报文源地址。
             if addr.starts_with("0.0.0.0:") {
                 let port = addr.rsplit(':').next().unwrap_or("5101");
@@ -70,8 +88,18 @@ pub fn find_at(targets: &[SocketAddr], timeout: Duration) -> Option<String> {
     }
 }
 
-/// 解析教师端应答：`CLADM_TEACHER v1 192.168.1.5:5101`
+/// 解析教师端应答：`CLADM_TEACHER v1 192.168.1.5:5101 [http=2198]`
+///
+/// 只返回学生端接入地址（保持旧签名不变）；`http=` 由 [`parse_reply_full`] 负责。
 pub fn parse_reply(bytes: &[u8]) -> Option<String> {
+    parse_reply_full(bytes).map(|(addr, _)| addr)
+}
+
+/// 同 [`parse_reply`]，但同时返回扩展上报端口。
+///
+/// `http=` 是后加的字段：旧教师端不带它，这时返回 `None`，
+/// 学生端会退化成"等握手时再问"（`Welcome` 里也带这个端口）。
+pub fn parse_reply_full(bytes: &[u8]) -> Option<(String, Option<u16>)> {
     let text = String::from_utf8_lossy(bytes);
     let line = text.lines().next()?.trim();
     let mut parts = line.split_whitespace();
@@ -83,7 +111,17 @@ pub fn parse_reply(bytes: &[u8]) -> Option<String> {
     if addr.is_empty() || !addr.contains(':') {
         return None;
     }
-    Some(addr.to_string())
+    let mut http = None;
+    for extra in parts {
+        if let Some(v) = extra.strip_prefix("http=") {
+            if let Ok(p) = v.trim().parse::<u16>() {
+                if p != 0 {
+                    http = Some(p);
+                }
+            }
+        }
+    }
+    Some((addr.to_string(), http))
 }
 
 /// 广播发现一次（同时发定向广播与受限广播）。
@@ -152,7 +190,8 @@ pub fn find_all_at(targets: &[SocketAddr], timeout: Duration) -> Vec<String> {
         let Ok((n, from)) = sock.recv_from(&mut buf) else {
             break;
         };
-        if let Some(mut addr) = parse_reply(&buf[..n]) {
+        if let Some((mut addr, http)) = parse_reply_full(&buf[..n]) {
+            remember_http(http);
             if addr.starts_with("0.0.0.0:") {
                 let port = addr.rsplit(':').next().unwrap_or("5101");
                 addr = format!("{}:{port}", from.ip());
@@ -178,6 +217,29 @@ mod tests {
         assert_eq!(
             parse_reply(b"CLADM_TEACHER v1 10.0.0.2:5101"),
             Some("10.0.0.2:5101".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_reply_full_picks_up_http_port() {
+        // 带 http= 时要拿到端口；不带时为 None（兼容旧教师端）。
+        assert_eq!(
+            parse_reply_full(b"CLADM_TEACHER v1 10.0.0.2:5101 http=2198\n"),
+            Some(("10.0.0.2:5101".to_string(), Some(2198)))
+        );
+        assert_eq!(
+            parse_reply_full(b"CLADM_TEACHER v1 10.0.0.2:5101\n"),
+            Some(("10.0.0.2:5101".to_string(), None))
+        );
+        // http=0 等于"没绑定"，不能当端口用。
+        assert_eq!(
+            parse_reply_full(b"CLADM_TEACHER v1 10.0.0.2:5101 http=0"),
+            Some(("10.0.0.2:5101".to_string(), None))
+        );
+        // 乱写的字段忽略掉，不影响地址解析。
+        assert_eq!(
+            parse_reply_full(b"CLADM_TEACHER v1 10.0.0.2:5101 http=abc"),
+            Some(("10.0.0.2:5101".to_string(), None))
         );
     }
 

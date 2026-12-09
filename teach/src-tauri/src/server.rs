@@ -24,6 +24,12 @@ pub struct Ctx {
     pub policy: Arc<Policy>,
     /// 当前点名场次（教师端是权威方：能不能占住一个名字由这里定）。
     pub roll: Arc<std::sync::Mutex<RollSession>>,
+    /// 扩展上报通道（HTTP）的实际端口。
+    ///
+    /// 端口是绑定之后才知道的，而 `Ctx` 在绑定之前就构造了，所以用原子量后填。
+    /// 握手时把它发给学生端，学生端再交给浏览器扩展 —— 扩展因此不需要手填地址。
+    /// 0 表示还没绑定成功。
+    pub http_port: std::sync::atomic::AtomicU16,
 }
 
 /// 当前点名场次的状态。
@@ -94,9 +100,12 @@ fn handle_agent(ctx: Arc<Ctx>, stream: TcpStream) {
 
     // 首次连接即下发策略 —— 学生端出厂不带规则，这是它拿到规则的地方。
     let cfg = ctx.policy.get();
+    let http_port = ctx.http_port.load(std::sync::atomic::Ordering::Relaxed);
     let _ = tx.try_send(encode_line(&TeacherMsg::Welcome {
         proto: PROTO_VERSION,
         config_rev: cfg.rev,
+        // 0 表示 HTTP 通道没绑上，别把 0 当端口发出去。
+        http_port: if http_port == 0 { None } else { Some(http_port) },
     }));
     let _ = tx.try_send(encode_line(&TeacherMsg::Config {
         config: cfg.clone(),
@@ -169,7 +178,14 @@ fn handle_agent(ctx: Arc<Ctx>, stream: TcpStream) {
 /// 启动教师端发现应答器（UDP），返回实际端口。
 ///
 /// 学生端出厂不写死 IP，靠广播"谁是教师端"来定位；这里是那个应答方。
-pub fn spawn_discovery_listener(agent_port: u16, port: u16) -> std::io::Result<u16> {
+///
+/// 应答里除了学生端接入端口，还带上扩展上报的 HTTP 端口 —— 学生端要把它交给
+/// 浏览器扩展，扩展才能自己找到上报地址（`http_port` 为 0 时不带）。
+pub fn spawn_discovery_listener(
+    agent_port: u16,
+    http_port: u16,
+    port: u16,
+) -> std::io::Result<u16> {
     use std::net::UdpSocket;
 
     let sock = UdpSocket::bind(("0.0.0.0", port))?;
@@ -191,7 +207,11 @@ pub fn spawn_discovery_listener(agent_port: u16, port: u16) -> std::io::Result<u
             if !text.trim_start().starts_with(cladm_proto::DISCOVER_MAGIC) {
                 continue;
             }
-            let reply = format!("CLADM_TEACHER v1 {advertise}:{agent_port}\n");
+            let reply = if http_port == 0 {
+                format!("CLADM_TEACHER v1 {advertise}:{agent_port}\n")
+            } else {
+                format!("CLADM_TEACHER v1 {advertise}:{agent_port} http={http_port}\n")
+            };
             let _ = sock.send_to(reply.as_bytes(), from);
         })?;
     Ok(actual)
@@ -504,6 +524,7 @@ mod tests {
                 registry,
                 policy,
                 roll: Arc::new(std::sync::Mutex::new(RollSession::default())),
+                http_port: std::sync::atomic::AtomicU16::new(0),
             }),
             dir,
         )
@@ -649,7 +670,7 @@ mod discovery_tests {
     /// 学生端广播"谁是教师端"，这里必须回一个可用的 TCP 地址。
     #[test]
     fn responder_answers_with_tcp_addr() {
-        let port = spawn_discovery_listener(5101, 0).unwrap();
+        let port = spawn_discovery_listener(5101, 0, 0).unwrap();
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         sock.send_to(cladm_proto::DISCOVER_MAGIC.as_bytes(), ("127.0.0.1", port))
@@ -664,7 +685,7 @@ mod discovery_tests {
     /// 不认识的报文不应得到应答（避免变成任意 UDP 反射器）。
     #[test]
     fn responder_ignores_foreign_packets() {
-        let port = spawn_discovery_listener(5101, 0).unwrap();
+        let port = spawn_discovery_listener(5101, 0, 0).unwrap();
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         sock.set_read_timeout(Some(Duration::from_millis(400))).unwrap();
         sock.send_to(b"HELLO?", ("127.0.0.1", port)).unwrap();

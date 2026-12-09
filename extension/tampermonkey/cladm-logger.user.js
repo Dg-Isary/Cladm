@@ -12,15 +12,55 @@
 (function () {
   "use strict";
 
-  // 改这里就行。教师端端口是**协商**的（不是固定 5100），
-  // 具体地址看教师端控制台显示的那一条，形如 http://10.0.0.2:2198/log。
-  // 留空则不上报。
-  const SERVER = "";
+  // 教师端端口是**协商**的（不是固定 5100），所以这里留空：
+  // 正常情况下由本机服务的配置端点自动下发（见下方 pollLocalConfig）。
+  // 服务没起来时才需要手填，形如 http://10.0.0.2:2198/log。
+  let SERVER = "";
+  let seatId = "";
   const QUEUE_KEY = "cladm_tm_queue";
   const DEDUPE_MS = 4000;
 
+  // 本机服务提供的配置端点（端口范围与路径必须和 cladm-proto 一致）。
+  const LOCAL_PORTS = [5120, 5121, 5122, 5123, 5124, 5125, 5126, 5127, 5128, 5129];
+  const LOCAL_PATH = "/cladm/ext-config";
+
   let lastUrl = "";
   let lastTs = 0;
+
+  /**
+   * 向本机服务要教师端上报地址与机号。
+   *
+   * 必须用 GM_xmlhttpRequest：页面里直接 fetch http://127.0.0.1 会被
+   * 混合内容/CORS 拦掉，和上报是同一个道理。
+   */
+  function pollLocalConfig(done) {
+    let idx = 0;
+    const tryNext = () => {
+      if (idx >= LOCAL_PORTS.length) return done && done(false);
+      const port = LOCAL_PORTS[idx++];
+      GM_xmlhttpRequest({
+        method: "GET",
+        url: `http://127.0.0.1:${port}${LOCAL_PATH}`,
+        timeout: 800,
+        onload: (r) => {
+          try {
+            const data = JSON.parse(r.responseText);
+            if (data && typeof data.server === "string" && data.server) {
+              SERVER = data.server;
+              if (typeof data.seat_id === "string") seatId = data.seat_id;
+              return done && done(true);
+            }
+          } catch (e) {
+            /* 这个端口不是我们的端点，试下一个 */
+          }
+          tryNext();
+        },
+        onerror: () => tryNext(),
+        ontimeout: () => tryNext(),
+      });
+    };
+    tryNext();
+  }
 
   function hash32(s) {
     let h = 0x811c9dc5;
@@ -64,6 +104,7 @@
   }
 
   function flush() {
+    if (!SERVER) return; // 还没拿到地址就先攒着
     const q = loadQueue();
     if (!q.length) return;
     post(q[0], (ok) => {
@@ -92,6 +133,8 @@
         title: document.title || "",
         referrer: document.referrer || "",
         browser: "tampermonkey",
+        // 机号由本机服务下发；没拿到时留空，由教师端兜底。
+        seat_id: seatId || "",
         tab_id: 0,
         record_id: `${hash32(url)}-${now}`,
       };
@@ -102,8 +145,13 @@
     }, 600);
   }
 
-  // 初次加载
-  report("load");
+  // 先拿配置再开始采集：地址没拿到时记录仍然入队，等地址到了再补传。
+  pollLocalConfig(() => {
+    report("load");
+    flush();
+  });
+  // 每分钟补一次：教师端换了端口、或服务刚起来，都能自动跟上。
+  setInterval(() => pollLocalConfig(() => flush()), 60000);
 
   // 单页应用路由变化：拦 pushState/replaceState + popstate
   for (const k of ["pushState", "replaceState"]) {

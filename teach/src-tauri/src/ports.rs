@@ -95,7 +95,7 @@ pub fn bind(ctx: Arc<server::Ctx>, root: &Path) -> Bound {
         Ok(p) => Some(p),
         Err(e) => {
             errors.push(format!("扩展端口绑定失败（{e}），改由系统分配"));
-            match server::spawn_http_listener(ctx, 0) {
+            match server::spawn_http_listener(ctx.clone(), 0) {
                 Ok(p) => Some(p),
                 Err(e2) => {
                     errors.push(format!("扩展端口分配失败：{e2}"));
@@ -104,11 +104,14 @@ pub fn bind(ctx: Arc<server::Ctx>, root: &Path) -> Bound {
             }
         }
     };
+    // HTTP 端口回填进 Ctx：握手时要把它发给学生端，扩展靠它自动找上报地址。
+    ctx.http_port
+        .store(http.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
 
     // 3) 发现应答：会合点，必须挑一个能用的。
     let mut discover = None;
     for cand in discover_candidates(saved.discover) {
-        match server::spawn_discovery_listener(agent_port, cand) {
+        match server::spawn_discovery_listener(agent_port, http.unwrap_or(0), cand) {
             Ok(p) => {
                 discover = Some(p);
                 break;
