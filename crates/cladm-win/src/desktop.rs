@@ -241,37 +241,56 @@ pub fn place_desktop(hwnd: isize, width: i32, height: i32, margin: i32, scale: f
         return Err("窗口句柄为 0".into());
     }
     make_click_through(hwnd);
+    let (x, y, pw, ph) = desktop_geometry(width, height, margin, scale);
+
+    let attached = attach_to_workerw(hwnd);
+    // 挂上壁纸层时置顶无所谓（它已经是壁纸的子窗口）；
+    // 挂不上就别置顶 —— 一个置顶的板子会一直飘在文档上方，很碍事。
+    // 只定位，**不动 z 序**。
+    //
+    // 之前试过"插到 Progman 之上"，结果窗口闪一下就没了 ——
+    // Win11 的桌面内容画在比 Progman 更高一层的 WorkerW 里，
+    // 插在 Progman 之后等于把窗口埋到桌面下面。
+    // 现在的行为：普通窗口，放在右上角；被正在使用的应用窗口正常盖住，
+    // 但始终可见、鼠标穿透、不抢焦点。
+    if !move_only(HWND(hwnd as *mut _), x, y, pw, ph) {
+        return Err("SetWindowPos 放置失败".into());
+    }
+    attached
+}
+
+/// 只移动/缩放，不动 z 序、不激活。
+fn move_only(target: HWND, x: i32, y: i32, w: i32, h: i32) -> bool {
+    let flags = SWP_NOACTIVATE
+        | SWP_NOOWNERZORDER
+        | SWP_SHOWWINDOW
+        | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER;
+    unsafe { SetWindowPos(target, None, x, y, w, h, flags).is_ok() }
+}
+
+/// 信息板的目标矩形（物理像素）：右上角、距边 `margin`。
+///
+/// 逻辑尺寸要按缩放换算，否则高缩放屏上会溢出右边缘（实测踩过）。
+fn desktop_geometry(width: i32, height: i32, margin: i32, scale: f32) -> (i32, i32, i32, i32) {
     let (sw, _sh) = screen_size();
     let s = dpi_scale(scale);
-    // 逻辑尺寸换算成物理像素，否则高缩放屏上会溢出右边缘
     let pw = (width as f32 * s).round() as i32;
     let ph = (height as f32 * s).round() as i32;
     let m = (margin as f32 * s).round() as i32;
-    // 老师要的位置：右上角
     let x = (sw - pw - m).max(0);
+    (x, m, pw, ph)
+}
 
-    let attached = attach_to_workerw(hwnd);
-    unsafe {
-        let target = HWND(hwnd as *mut _);
-        // 挂上壁纸层时置顶无所谓（它已经是壁纸的子窗口）；
-        // 挂不上就别置顶 —— 一个置顶的板子会一直飘在文档上方，很碍事。
-        // 只定位，**不动 z 序**。
-        //
-        // 之前试过"插到 Progman 之上"，结果窗口闪一下就没了 ——
-        // Win11 的桌面内容画在比 Progman 更高一层的 WorkerW 里，
-        // 插在 Progman 之后等于把窗口埋到桌面下面。
-        // 现在的行为：普通窗口，放在右上角；被正在使用的应用窗口正常盖住，
-        // 但始终可见、鼠标穿透、不抢焦点。
-        let flags = SWP_NOACTIVATE
-            | SWP_NOOWNERZORDER
-            | SWP_SHOWWINDOW
-            | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER;
-        let placed = SetWindowPos(target, None, x, m, pw, ph, flags).is_ok();
-        if !placed {
-            return Err("SetWindowPos 放置失败".into());
-        }
-        attached
+/// 重新把信息板摆回右上角（分辨率变化、任务栏移动后调用）。
+///
+/// 只移动，不重设扩展样式、不尝试挂壁纸层 —— 那些只在启动时做一次。
+/// 放在 2 秒一次的同步线程里跑，开销可以忽略。
+pub fn reposition_desktop(hwnd: isize, width: i32, height: i32, margin: i32, scale: f32) -> bool {
+    if hwnd == 0 {
+        return false;
     }
+    let (x, y, pw, ph) = desktop_geometry(width, height, margin, scale);
+    move_only(HWND(hwnd as *mut _), x, y, pw, ph)
 }
 
 /// 任务栏矩形（屏幕坐标）。任务栏自动隐藏时也返回它的"贴边"位置。

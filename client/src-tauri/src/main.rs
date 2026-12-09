@@ -485,6 +485,19 @@ fn main() {
                                 );
                             }
                         }
+                        // 信息板也要跟着走：改分辨率、插拔显示器后它会跑到屏幕外。
+                        if let Some(w) = handle.get_webview_window("desktop") {
+                            if let Ok(h) = w.hwnd() {
+                                let scale = w.scale_factor().unwrap_or(1.0) as f32;
+                                let _ = cladm_win::desktop::reposition_desktop(
+                                    h.0 as isize,
+                                    DESKTOP_W,
+                                    DESKTOP_H,
+                                    DESKTOP_MARGIN,
+                                    scale,
+                                );
+                            }
+                        }
 
                         // `-exit` 立了标记就自行退出（服务与互锁不会再拉起）。
                         if cladm_win::sys::overlay_disabled(&flag_dir) {
