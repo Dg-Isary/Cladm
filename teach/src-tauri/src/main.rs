@@ -1,0 +1,590 @@
+//! 教师端控制台（`cladm-teach`）。
+//!
+//! 一个进程里同时是：
+//! * **TCP** 学生端接入点（握手/心跳/事件/浏览记录上行，策略与指令下行）
+//! * **HTTP** 浏览器扩展上报点（`POST /log`）
+//! * **UDP** 发现应答（学生端靠它找到本机，所以 IP 不写死）
+//! * 本地 SQLite 归档 + Tauri 前端
+//!
+//! 三个端口都是**协商**出来的（见 `ports.rs`），不是固定的 5100/5101/5102；
+//! 实际值显示在控制台底部，并写进 `ports.json` 供下次复用。
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod policy;
+mod ports;
+mod registry;
+mod server;
+mod store;
+
+use std::path::PathBuf;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
+};
+
+use cladm_proto::{
+    AgentConfig, Command, DismissMode, DismissPlan, RollMode, TeacherMsg,
+};
+use serde_json::Value;
+use tauri::Manager;
+
+use crate::policy::Policy;
+use crate::registry::Registry;
+use crate::store::Store;
+
+struct AppState {
+    root: PathBuf,
+    store: Arc<Store>,
+    registry: Arc<Registry>,
+    policy: Arc<Policy>,
+    listeners: Mutex<ListenerStatus>,
+    session_seq: AtomicU64,
+    /// 当前点名场次（与 server::Ctx 共享同一份，拒绝代点时要用）。
+    roll: Arc<Mutex<server::RollSession>>,
+}
+
+#[derive(Default, Clone, serde::Serialize)]
+struct ListenerStatus {
+    agent_port: Option<u16>,
+    http_port: Option<u16>,
+    discover_port: Option<u16>,
+    agent_error: Option<String>,
+    http_error: Option<String>,
+    discover_error: Option<String>,
+}
+
+fn data_dir() -> PathBuf {
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        if a == "--data-dir" {
+            if let Some(v) = args.next() {
+                return PathBuf::from(v);
+            }
+        }
+        if let Some(v) = a.strip_prefix("--data-dir=") {
+            return PathBuf::from(v);
+        }
+    }
+    let base = std::env::var("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(r"C:\ProgramData"));
+    base.join("cladm-teach")
+}
+
+fn st<T: serde::Serialize>(r: anyhow::Result<T>) -> Result<T, String> {
+    r.map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// 查询类
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn seats(state: tauri::State<'_, AppState>) -> Value {
+    Value::Array(state.registry.snapshot())
+}
+
+#[tauri::command]
+fn stats(state: tauri::State<'_, AppState>) -> Value {
+    let mut v = state.store.stats().unwrap_or_else(|_| Value::Null);
+    if let Value::Object(ref mut m) = v {
+        m.insert("online".into(), Value::from(state.registry.online_count()));
+        m.insert("agentPort".into(), Value::from(state.listeners_hint().agent_port));
+        m.insert("httpPort".into(), Value::from(state.listeners_hint().http_port));
+        m.insert(
+            "retentionDays".into(),
+            Value::from(store::retention_days()),
+        );
+    }
+    v
+}
+
+impl AppState {
+    fn listeners_hint(&self) -> ListenerStatus {
+        self.listeners
+            .lock()
+            .map(|l| l.clone())
+            .unwrap_or_default()
+    }
+}
+
+#[tauri::command]
+fn events(
+    state: tauri::State<'_, AppState>,
+    seat: Option<String>,
+    category: Option<String>,
+    hours: Option<f64>,
+    limit: Option<i64>,
+) -> Result<Value, String> {
+    let from = store::ago(std::time::Duration::from_secs_f64(
+        (hours.unwrap_or(24.0)).clamp(0.05, 24.0 * 400.0),
+    ));
+    let rows = st(state.store.query_events(
+        seat.as_deref(),
+        category.as_deref(),
+        from,
+        limit.unwrap_or(300),
+    ))?;
+    Ok(Value::Array(rows))
+}
+
+#[tauri::command]
+fn browse_log(
+    state: tauri::State<'_, AppState>,
+    seat: Option<String>,
+    host: Option<String>,
+    keyword: Option<String>,
+    hours: Option<f64>,
+    limit: Option<i64>,
+) -> Result<Value, String> {
+    let from = store::ago(std::time::Duration::from_secs_f64(
+        (hours.unwrap_or(24.0)).clamp(0.05, 24.0 * 400.0),
+    ));
+    let rows = st(state.store.query_browse(
+        seat.as_deref(),
+        host.as_deref(),
+        keyword.as_deref(),
+        from,
+        limit.unwrap_or(300),
+    ))?;
+    Ok(Value::Array(rows))
+}
+
+#[tauri::command]
+fn top_hosts(
+    state: tauri::State<'_, AppState>,
+    hours: Option<f64>,
+    limit: Option<i64>,
+) -> Result<Value, String> {
+    let from = store::ago(std::time::Duration::from_secs_f64(
+        (hours.unwrap_or(24.0)).clamp(0.05, 24.0 * 400.0),
+    ));
+    Ok(Value::Array(st(
+        state.store.top_hosts(from, limit.unwrap_or(30))
+    )?))
+}
+
+// ---------------------------------------------------------------------------
+// 策略
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn get_config(state: tauri::State<'_, AppState>) -> Value {
+    serde_json::to_value(state.policy.get()).unwrap_or(Value::Null)
+}
+
+#[tauri::command]
+fn apply_config(state: tauri::State<'_, AppState>, config: AgentConfig) -> Result<u64, String> {
+    let cfg = st(state.policy.apply(config))?;
+    // 立即推给所有在线座位（离线座位会在下次握手时拿到）。
+    let sent = state.registry.broadcast(&TeacherMsg::Config {
+        config: cfg.clone(),
+    });
+    tracing::info!("策略 r{} 已下发到 {sent} 台在线座位", cfg.rev);
+    Ok(cfg.rev)
+}
+
+// ---------------------------------------------------------------------------
+// 指令
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn send_command(
+    state: tauri::State<'_, AppState>,
+    seats: Vec<String>,
+    command: Command,
+) -> Result<usize, String> {
+    let msg = TeacherMsg::Command {
+        command: command.clone(),
+    };
+    let mut ok = 0;
+    if seats.is_empty() {
+        ok = state.registry.broadcast(&msg);
+    } else {
+        for s in &seats {
+            if state.registry.send_to(s, &msg) {
+                ok += 1;
+            }
+        }
+    }
+    Ok(ok)
+}
+
+#[tauri::command]
+fn start_rollcall(
+    state: tauri::State<'_, AppState>,
+    names: Vec<String>,
+    mode: RollMode,
+) -> Result<u64, String> {
+    let session = state.session_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    // 记下本场名单：拒绝代点时要用它算"剩余可选"。
+    {
+        let mut roll = state.roll.lock().unwrap_or_else(|p| p.into_inner());
+        roll.session_id = session;
+        roll.names = names.clone();
+        roll.mode = mode;
+    }
+    let sent = state.registry.broadcast(&TeacherMsg::Command {
+        command: Command::StartRollCall {
+            session_id: session,
+            names,
+            mode,
+        },
+    });
+    tracing::info!("点名场次 {session} 已下发到 {sent} 台");
+    Ok(session)
+}
+
+#[tauri::command]
+fn stop_rollcall(state: tauri::State<'_, AppState>, session_id: u64) -> Result<usize, String> {
+    Ok(state.registry.broadcast(&TeacherMsg::Command {
+        command: Command::StopRollCall { session_id },
+    }))
+}
+
+#[tauri::command]
+fn assign_name(
+    state: tauri::State<'_, AppState>,
+    seats: Vec<String>,
+    name: Option<String>,
+) -> Result<usize, String> {
+    let msg = TeacherMsg::Command {
+        command: Command::AssignName { name },
+    };
+    let mut ok = 0;
+    for s in &seats {
+        if state.registry.send_to(s, &msg) {
+            ok += 1;
+        }
+    }
+    Ok(ok)
+}
+
+/// 冒泡式下课：把 61 台机器**分组**撒在 `window` 时间内，组内同时、组间随机。
+///
+/// 为什么不是"一台接一台 12 秒"：61 台 × 12 秒 = 12 分钟，走廊会堵；
+/// 老师要的是"一分钟内分批走完" —— 所以这里按批次分组，批次起点均匀铺开
+/// 再加随机抖动，同一批的机器**同时**收到全屏提示。
+#[tauri::command]
+fn start_dismissal(
+    state: tauri::State<'_, AppState>,
+    mode: DismissMode,
+    window_secs: Option<u32>,
+    batches: Option<u32>,
+    countdown_secs: Option<u32>,
+    reason: Option<String>,
+    seats: Option<Vec<String>>,
+) -> Result<Value, String> {
+    let mut ids = match seats {
+        Some(list) if !list.is_empty() => list,
+        _ => state.registry.online_ids(),
+    };
+    if ids.is_empty() {
+        return Err("当前没有在线座位".into());
+    }
+    shuffle(&mut ids);
+
+    let session = state.session_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let total = ids.len() as u32;
+    let window_ms = u64::from(window_secs.unwrap_or(60).clamp(10, 600)) * 1000;
+    let countdown_ms = u64::from(countdown_secs.unwrap_or(10).clamp(3, 120)) * 1000;
+    // 批次不能多于机器数，也不能少于 1。
+    let nb = batches.unwrap_or(6).clamp(1, total.max(1)) as u64;
+    let slot = window_ms / nb;
+
+    // 先算每台的偏移，再按偏移排序决定"第几位" —— 这样弹窗上的序号与实际顺序一致。
+    let mut planned: Vec<(u64, String)> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, seat)| {
+            let batch = (i as u64) % nb;
+            // 组内同时：批次起点 + 半个槽位的抖动，避免每个批次严格等间距。
+            let jitter = if slot > 0 { rand_below(slot / 2) } else { 0 };
+            (batch * slot + jitter, seat.clone())
+        })
+        .collect();
+    planned.sort_by_key(|(offset, _)| *offset);
+
+    let mut queued = Vec::new();
+    for (ordinal, (offset, seat)) in planned.iter().enumerate() {
+        let plan = DismissPlan {
+            session_id: session,
+            ordinal: ordinal as u32,
+            total,
+            start_in_ms: *offset,
+            interval_ms: 0, // 全部错峰由 start_in_ms 承担
+            countdown_ms,
+            mode,
+            reason: reason.clone().unwrap_or_else(|| "下课".into()),
+        }
+        .normalized();
+        let at_ms = plan.fire_delay_ms();
+        if state.registry.send_to(
+            seat,
+            &TeacherMsg::Command {
+                command: Command::StartDismissal { plan },
+            },
+        ) {
+            queued.push(serde_json::json!({
+                "seat": seat,
+                "ordinal": ordinal + 1,
+                "atMs": at_ms,
+            }));
+        }
+    }
+
+    let last_ms = window_ms + countdown_ms;
+    tracing::info!(
+        "下课场次 {session}：{}/{total} 台已排队，{nb} 批，约 {} 秒完成",
+        queued.len(),
+        last_ms / 1000
+    );
+    Ok(serde_json::json!({
+        "sessionId": session,
+        "total": total,
+        "queued": queued.len(),
+        "batches": nb,
+        "windowSecs": window_ms / 1000,
+        "countdownSecs": countdown_ms / 1000,
+        "firstAtSecs": countdown_ms / 1000,
+        "lastAtSecs": last_ms / 1000,
+        "order": queued,
+    }))
+}
+
+/// 无符号随机数（不需要密码学质量，只要不可预测且均匀）。
+fn rand_below(n: u64) -> u64 {
+    if n == 0 {
+        return 0;
+    }
+    static SEED: AtomicU64 = AtomicU64::new(0);
+    let mut s = SEED.load(Ordering::Relaxed);
+    if s == 0 {
+        s = store::now_ms() as u64 ^ 0x9E37_79B9_7F4A_7C15;
+    }
+    s ^= s >> 12;
+    s ^= s << 25;
+    s ^= s >> 27;
+    let next = s.wrapping_mul(0x2545_F491_4F6C_DD1D);
+    SEED.store(next, Ordering::Relaxed);
+    next % n
+}
+#[tauri::command]
+fn cancel_dismissal(state: tauri::State<'_, AppState>, session_id: u64) -> usize {
+    state.registry.broadcast(&TeacherMsg::Command {
+        command: Command::CancelDismissal { session_id },
+    })
+}
+// ---------------------------------------------------------------------------
+// 导出
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn export_csv(
+    state: tauri::State<'_, AppState>,
+    kind: String,
+    hours: Option<f64>,
+) -> Result<String, String> {
+    let from = store::ago(std::time::Duration::from_secs_f64(
+        (hours.unwrap_or(24.0)).clamp(0.05, 24.0 * 400.0),
+    ));
+    let (name, body) = match kind.as_str() {
+        "browse" => (
+            "浏览记录",
+            st(state.store.export_browse_csv(from))?,
+        ),
+        "events" => ("事件日志", st(state.store.export_events_csv(from))?),
+        other => return Err(format!("未知导出类型: {other}")),
+    };
+    let dir = state.root.join("exports");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let stamp = store::now_ms();
+    let path = dir.join(format!("{name}-{stamp}.csv"));
+    // Excel 认 UTF-8 BOM，否则中文会乱码 —— 这是老师最常踩的坑。
+    let mut bytes = vec![0xEF, 0xBB, 0xBF];
+    bytes.extend_from_slice(body.as_bytes());
+    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+/// 用时间做种子的 Fisher-Yates。教师端不需要密码学随机。
+fn shuffle(items: &mut [String]) {
+    let mut seed = store::now_ms() as u64 ^ 0x9E37_79B9_7F4A_7C15;
+    let mut next = || {
+        seed ^= seed >> 12;
+        seed ^= seed << 25;
+        seed ^= seed >> 27;
+        seed.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    };
+    for i in (1..items.len()).rev() {
+        let j = (next() % (i as u64 + 1)) as usize;
+        items.swap(i, j);
+    }
+}
+
+/// 无界面模式：起两个监听器，然后常驻。
+fn run_headless(root: PathBuf) {
+    let store = match Store::open(&root) {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            eprintln!("无法打开数据库: {e}");
+            return;
+        }
+    };
+    let registry = Arc::new(Registry::new());
+    let policy = Arc::new(Policy::load(&root));
+    let ctx = Arc::new(server::Ctx {
+        store,
+        registry: registry.clone(),
+        policy: policy.clone(),
+        roll: Arc::new(Mutex::new(server::RollSession::default())),
+    });
+
+    // 端口全部靠协商：不占用任何固定端口，实际端口写进发现应答告诉学生端。
+    let bound = ports::bind(ctx, &root);
+    match (&bound.agent, &bound.http, &bound.discover) {
+        (Some(a), Some(h), Some(d)) => {
+            println!("headless 就绪：学生端回传 TCP {a}，扩展上报 HTTP {h}，发现应答 UDP {d}")
+        }
+        _ => println!("headless 启动异常：{bound_errors:?}", bound_errors = bound.errors),
+    }
+    for e in &bound.errors {
+        tracing::warn!("{e}");
+    }
+    tracing::info!(
+        "无界面模式启动：学生端 {:?}，扩展 {:?}，发现 {:?}，数据目录 {}",
+        bound.agent,
+        bound.http,
+        bound.discover,
+        root.display()
+    );
+
+    // 常驻；Ctrl+C 结束。
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+}
+
+fn has_flag(name: &str) -> bool {
+    std::env::args().skip(1).any(|a| a == name)
+}
+
+/// 关掉 WebView2 自带的右键菜单与开发者工具（宿主层功能，JS 的 preventDefault 无效）。
+fn harden_webview(w: &tauri::WebviewWindow) {
+    let _ = w.with_webview(|wv| {
+        let controller = wv.controller();
+        let core = match unsafe { controller.CoreWebView2() } {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        let settings = match unsafe { core.Settings() } {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let _ = unsafe { settings.SetAreDefaultContextMenusEnabled(false) };
+        let _ = unsafe { settings.SetAreDevToolsEnabled(false) };
+    });
+}
+fn main() {
+    let root = data_dir();
+    let _ = std::fs::create_dir_all(&root);
+    cladm_win::logging::init_logging(root.join("logs"), "teach", true, false, "info");
+
+    // 无界面模式：只跑采集与下发，不开窗口。
+    //
+    // 这样做的两个理由：
+    // 1. 采集服务本来就该能独立运行（机房里可以让它常驻，界面按需开）；
+    // 2. 排障时能纯用 curl 验证端口，不必先排查 WebView2。
+    if has_flag("--headless") {
+        run_headless(root);
+        return;
+    }
+
+    // 先做启动自检：WebView2 缺失或缓存目录不可写时，给它一句能看懂的话，
+    // 而不是让 Tauri 在事件循环里 panic。
+    if let Err(e) = cladm_win::sys::check_webview_ready() {
+        tracing::error!("{e}");
+        eprintln!("无法启动界面：{e}");
+        return;
+    }
+
+    let store = match Store::open(&root) {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            eprintln!("无法打开教师端数据库: {e}");
+            return;
+        }
+    };
+    let registry = Arc::new(Registry::new());
+    let policy = Arc::new(Policy::load(&root));
+
+    let setup_root = root.clone();
+    let setup_store = store.clone();
+    let setup_registry = registry.clone();
+    let setup_policy = policy.clone();
+
+    tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![
+            seats,
+            stats,
+            events,
+            browse_log,
+            top_hosts,
+            get_config,
+            apply_config,
+            send_command,
+            start_rollcall,
+            stop_rollcall,
+            assign_name,
+            start_dismissal,
+            cancel_dismissal,
+            export_csv
+        ])
+        .setup(move |app| {
+            // 界面命令与服务器共用同一份点名场次状态。
+            let roll = Arc::new(Mutex::new(server::RollSession::default()));
+            let ctx = Arc::new(server::Ctx {
+                store: setup_store.clone(),
+                registry: setup_registry.clone(),
+                policy: setup_policy.clone(),
+                roll: roll.clone(),
+            });
+
+            let mut status = ListenerStatus::default();
+            // 三个端口全部协商：不写死任何固定端口。
+            let bound = ports::bind(ctx, &setup_root);
+            status.agent_port = bound.agent;
+            status.http_port = bound.http;
+            status.discover_port = bound.discover;
+            for e in &bound.errors {
+                tracing::warn!("{e}");
+            }
+            tracing::info!(
+                "教师端已启动：学生端回传 {:?}，扩展上报 {:?}，发现应答 {:?}，数据目录 {}",
+                bound.agent,
+                bound.http,
+                bound.discover,
+                setup_root.display()
+            );
+
+            app.manage(AppState {
+                root: setup_root.clone(),
+                store: setup_store.clone(),
+                registry: setup_registry.clone(),
+                policy: setup_policy.clone(),
+                listeners: Mutex::new(status),
+                session_seq: AtomicU64::new(0),
+                roll,
+            });
+
+            // 把窗口拉起来（配置里 visible=true 时也会自动显示，这里只确保焦点）。
+            if let Some(w) = app.get_webview_window("main") {
+                harden_webview(&w);
+                let _ = w.set_focus();
+            }
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("启动教师端失败");
+}

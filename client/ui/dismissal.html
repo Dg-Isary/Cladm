@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" href="data:," />
+    <title>下课</title>
+    <link rel="stylesheet" href="dismissal.css" />
+  </head>
+  <body>
+    <script src="harden.js"></script>
+    <div class="stage">
+      <div class="badge" id="badge">下课</div>
+      <h1 id="title">下课了</h1>
+
+      <div class="count" id="count">--</div>
+      <p class="line">
+        本机将在 <b id="line-seconds">--</b> 秒后<span id="line-mode">关机</span>
+      </p>
+
+      <p class="order" id="order"></p>
+      <p class="reason" id="reason"></p>
+
+      <p class="tip" id="tip">请收拾好物品，按顺序离开教室</p>
+    </div>
+    <script src="dismissal.js"></script>
+  </body>
+</html>

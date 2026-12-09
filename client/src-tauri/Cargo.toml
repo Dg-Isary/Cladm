@@ -1,0 +1,24 @@
+[package]
+name = "cladm-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "cladm 学生端悬浮编号条"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+cladm-proto = { workspace = true }
+cladm-win = { workspace = true }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+tauri = { version = "2", features = [] }
+webview2-com = "0.39"
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]

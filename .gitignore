@@ -1,0 +1,12 @@
+# 构建产物
+/target/
+
+# 打包工具链（本地装的 tauri CLI，只为生成 MSI）
+/.tooling/
+node_modules/
+
+# 打包时重定向的缓存目录（沙箱里 %LOCALAPPDATA% 不可写时用）
+/target/locappdata/
+
+# 权限排查的恢复记录（本机一次性产物）
+/cladm-acl-recovery*/

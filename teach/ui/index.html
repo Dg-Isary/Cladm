@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" href="data:," />
+    <title>cladm 教师端控制台</title>
+    <link rel="stylesheet" href="app.css" />
+  </head>
+  <body>
+    <script src="harden.js"></script>
+    <header class="topbar">
+      <div class="brand">
+        <span class="logo">cladm</span>
+        <span class="sub">课堂机房控制台</span>
+      </div>
+      <div class="metrics" id="metrics">
+        <span class="metric"><b id="m-online">0</b><i>在线</i></span>
+        <span class="metric"><b id="m-seats">0</b><i>档案</i></span>
+        <span class="metric"><b id="m-alerts">0</b><i>24h 告警</i></span>
+        <span class="metric"><b id="m-browse">0</b><i>浏览记录</i></span>
+      </div>
+      <div class="ports" id="ports"></div>
+    </header>
+
+    <nav class="tabs" id="tabs">
+      <button data-tab="seats" class="active">座位</button>
+      <button data-tab="events">事件</button>
+      <button data-tab="browse">浏览</button>
+      <button data-tab="settings">策略</button>
+    </nav>
+
+    <main>
+      <!-- 座位 -->
+      <section id="tab-seats" class="tab active">
+        <div class="toolbar">
+          <span class="selinfo" id="selinfo">未选择座位</span>
+          <button id="btn-select-all" class="ghost">全选在线</button>
+          <button id="btn-clear-sel" class="ghost">清除选择</button>
+          <span class="sep"></span>
+          <button id="btn-msg" class="ghost">发消息</button>
+          <button id="btn-lock" class="ghost">锁屏</button>
+          <button id="btn-restart" class="ghost">重启</button>
+          <span class="sep"></span>
+          <button id="btn-rollcall" class="primary">点名</button>
+          <button id="btn-dismiss" class="warn">下课关机</button>
+        </div>
+        <div class="grid" id="seat-grid"><div class="empty">正在连接…</div></div>
+      </section>
+
+      <!-- 事件 -->
+      <section id="tab-events" class="tab">
+        <div class="toolbar">
+          <select id="ev-cat">
+            <option value="">全部类别</option>
+            <option value="net">网络</option>
+            <option value="eclass">极域</option>
+            <option value="forge">可疑信号</option>
+            <option value="keyboard">键盘</option>
+            <option value="game">游戏拦截</option>
+            <option value="tamper">篡改</option>
+            <option value="rollcall">点名</option>
+            <option value="dismissal">下课</option>
+            <option value="health">自检</option>
+            <option value="lifecycle">生命周期</option>
+          </select>
+          <select id="ev-hours">
+            <option value="1">最近 1 小时</option>
+            <option value="24" selected>最近 24 小时</option>
+            <option value="168">最近 7 天</option>
+            <option value="720">最近 30 天</option>
+          </select>
+          <input id="ev-seat" placeholder="座位号（可空）" />
+          <button id="ev-refresh" class="ghost">刷新</button>
+          <button id="ev-export" class="ghost">导出 CSV</button>
+        </div>
+        <div class="tablewrap">
+          <table id="ev-table">
+            <thead>
+              <tr><th style="width:150px">时间</th><th style="width:80px">座位</th><th style="width:90px">类别</th><th>摘要</th></tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 浏览 -->
+      <section id="tab-browse" class="tab">
+        <div class="toolbar">
+          <input id="br-seat" placeholder="座位号" />
+          <input id="br-host" placeholder="域名（精确）" />
+          <input id="br-kw" placeholder="链接/标题关键词" />
+          <select id="br-hours">
+            <option value="1">最近 1 小时</option>
+            <option value="24" selected>最近 24 小时</option>
+            <option value="168">最近 7 天</option>
+            <option value="720">最近 30 天</option>
+          </select>
+          <button id="br-refresh" class="ghost">刷新</button>
+          <button id="br-export" class="ghost">导出 CSV</button>
+        </div>
+        <div class="split">
+          <div class="tablewrap">
+            <table id="br-table">
+              <thead>
+                <tr><th style="width:150px">时间</th><th style="width:70px">座位</th><th style="width:170px">域名</th><th>标题</th></tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+          <aside class="side">
+            <h3>域名排行</h3>
+            <ol id="top-hosts"></ol>
+          </aside>
+        </div>
+      </section>
+
+      <!-- 策略 -->
+      <section id="tab-settings" class="tab">
+        <div class="settings">
+          <fieldset>
+            <legend>游戏拦截</legend>
+            <label class="row"><input type="checkbox" id="cfg-block-enabled" /> 启用拦截</label>
+            <label class="row"><input type="checkbox" id="cfg-block-registry" /> 写机器级注册表（HKLM DisallowRun）</label>
+            <label class="row"><input type="checkbox" id="cfg-block-kill" /> 扫描并结束已运行进程</label>
+            <p class="hint">每行一个可执行文件名，例如 <code>javaw.exe</code>。留空表示不拦任何程序。</p>
+            <textarea id="cfg-block-exes" rows="7" spellcheck="false"></textarea>
+          </fieldset>
+
+          <fieldset>
+            <legend>极域守护</legend>
+            <label class="row"><input type="checkbox" id="cfg-ec-enabled" /> 启用守护</label>
+            <label class="row"><input type="checkbox" id="cfg-ec-restart" /> 被杀后自动拉起</label>
+            <label class="row">进程名 <input id="cfg-ec-proc" placeholder="StudentMain.exe" /></label>
+            <p class="hint">可执行文件路径（每行一个，按顺序取第一个存在的）</p>
+            <textarea id="cfg-ec-paths" rows="3" spellcheck="false"></textarea>
+            <p class="hint">已知极域杀手工具（每行一个文件名）。命中只记录并告警，不自动结束进程。</p>
+            <textarea id="cfg-ec-killers" rows="3" spellcheck="false" placeholder="killer.exe"></textarea>
+          </fieldset>
+
+          <fieldset>
+            <legend>断网与键盘</legend>
+            <label class="row">断网处置
+              <select id="cfg-net-action">
+                <option value="none">仅记录，不处置</option>
+                <option value="restart">超时后重启</option>
+              </select>
+            </label>
+            <label class="row">断网超时（秒） <input id="cfg-net-after" type="number" min="60" value="180" /></label>
+            <label class="row">卡键阈值（毫秒） <input id="cfg-key-stuck" type="number" min="500" value="3000" /></label>
+          </fieldset>
+
+          <fieldset>
+            <legend>悬浮条</legend>
+            <label class="row"><input type="checkbox" id="cfg-ov-enabled" /> 显示悬浮条</label>
+            <label class="row">水平偏移 <input id="cfg-ov-x" type="number" value="12" /></label>
+            <label class="row">垂直偏移 <input id="cfg-ov-y" type="number" value="8" /></label>
+          </fieldset>
+
+          <fieldset>
+            <legend>学生端连接</legend>
+            <label class="row">教师端地址 <input id="cfg-teacher" placeholder="192.168.128.240:5101" /></label>
+            <p class="hint">学生端出厂不带规则，也不写死地址；这里填的值会在下发的策略里带给已连接的学生机。</p>
+          </fieldset>
+
+          <div class="actions">
+            <button id="cfg-save" class="primary">应用并下发</button>
+            <span id="cfg-rev" class="hint"></span>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- 弹窗 -->
+    <div class="modal" id="modal" hidden>
+      <div class="dialog" id="dialog"></div>
+    </div>
+
+    <script src="app.js"></script>
+  </body>
+</html>

@@ -1,0 +1,137 @@
+/* 桌面层信息板（右上角，挂在壁纸层）。 */
+
+[hidden] {
+  display: none !important;
+}
+
+:root {
+  --bg: rgba(12, 20, 34, 0.86);
+  --line: rgba(148, 163, 184, 0.28);
+  --fg: #eef4ff;
+  --dim: #9fb0c9;
+  --ok: #34d399;
+  --warn: #fbbf24;
+  --bad: #f87171;
+  --accent: #60a5fa;
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
+  font-family: "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  color: var(--fg);
+  user-select: none;
+  cursor: default;
+}
+
+.card {
+  height: 100%;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  backdrop-filter: blur(8px);
+}
+
+.head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+/* 机号是这块板子的主角：两位数字，字号最大 */
+.seat {
+  font-size: 46px;
+  /* 描边：浅色壁纸或深色底都可能出现，白字必须自带轮廓 */
+  color: #ffffff;
+  -webkit-text-stroke: 3px #000000;
+  paint-order: stroke fill;
+  text-shadow: 0 2px 4px rgba(0, 0, 0, 0.85), 0 0 6px rgba(0, 0, 0, 0.6);
+  line-height: 1;
+  font-weight: 800;
+  letter-spacing: 1px;
+  font-variant-numeric: tabular-nums;
+}
+
+.dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--dim);
+  box-shadow: 0 0 0 3px rgba(148, 163, 184, 0.15);
+}
+
+.dot.ok {
+  background: var(--ok);
+  box-shadow: 0 0 0 3px rgba(52, 211, 153, 0.2);
+}
+
+.dot.warn {
+  background: var(--warn);
+  box-shadow: 0 0 0 3px rgba(251, 191, 36, 0.2);
+}
+
+.dot.bad {
+  background: var(--bad);
+  box-shadow: 0 0 0 3px rgba(248, 113, 113, 0.2);
+}
+
+/* 姓名是附属信息：放在机号下面，字号明显小一档 */
+.name {
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--accent);
+  -webkit-text-stroke: 1.4px #000000;
+  paint-order: stroke fill;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9), 0 0 3px rgba(0, 0, 0, 0.65);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.name.pending {
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--dim);
+}
+
+.meta {
+  font-size: 12px;
+  color: var(--dim);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9);
+  display: flex;
+  gap: 6px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.sep {
+  opacity: 0.5;
+}
+
+.notice {
+  margin-top: auto;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: rgba(127, 29, 29, 0.5);
+  border-left: 3px solid var(--bad);
+  font-size: 12.5px;
+  line-height: 1.45;
+  max-height: 58px;
+  overflow: hidden;
+}

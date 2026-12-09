@@ -1,0 +1,639 @@
+//! 教师端持久化：事件、浏览记录、座位档案、点名占用。
+//!
+//! 用 `rusqlite`（bundled SQLite）：教师端是"随便查"的读路径，需要按座位/时间/
+//! 类别过滤、域名聚合、导出，索引的价值远大于文件式存储。
+//!
+//! 并发约定：`Connection` 不是 `Sync`，这里用一个 `Mutex` 包住，
+//! 一次只让一个线程用同一条连接。教师端这点并发量完全够用。
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result};
+use cladm_proto::{BrowseRecord, Event, SeatInfo};
+use rusqlite::{params, Connection};
+
+/// 保留天数。教师端留得比学生端久（学生端只当缓冲）。
+const RETENTION_DAYS: i64 = 90;
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 便捷：把 `Duration` 换算成"多少毫秒前"的时间戳。
+pub fn ago(d: Duration) -> i64 {
+    now_ms() - d.as_millis() as i64
+}
+
+pub fn retention_days() -> i64 {
+    RETENTION_DAYS
+}
+
+pub struct Store {
+    db: Mutex<Connection>,
+    /// 数据目录（保留给"打开数据目录/导出到根下"的界面功能）。
+    #[allow(dead_code)]
+    root: PathBuf,
+}
+
+impl Store {
+    pub fn open(root: &Path) -> Result<Self> {
+        std::fs::create_dir_all(root)?;
+        let db_path = root.join("teach.db");
+        let conn = Connection::open(&db_path)
+            .with_context(|| format!("打开教师端数据库失败: {}", db_path.display()))?;
+
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS events (
+                id       INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts       INTEGER NOT NULL,
+                seat     TEXT    NOT NULL,
+                category TEXT    NOT NULL,
+                kind     TEXT    NOT NULL,
+                summary  TEXT    NOT NULL,
+                alert    INTEGER NOT NULL,
+                raw      TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_events_ts   ON events(ts);
+            CREATE INDEX IF NOT EXISTS idx_events_seat ON events(seat, ts);
+            CREATE INDEX IF NOT EXISTS idx_events_cat  ON events(category, ts);
+
+            CREATE TABLE IF NOT EXISTS browse (
+                id        INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts        INTEGER NOT NULL,
+                seat      TEXT    NOT NULL,
+                host      TEXT    NOT NULL,
+                url       TEXT    NOT NULL,
+                title     TEXT,
+                referrer  TEXT,
+                browser   TEXT,
+                record_id TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_browse_ts   ON browse(ts);
+            CREATE INDEX IF NOT EXISTS idx_browse_seat ON browse(seat, ts);
+            CREATE INDEX IF NOT EXISTS idx_browse_host ON browse(host, ts);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_browse_rid
+                ON browse(record_id) WHERE record_id IS NOT NULL AND record_id <> '';
+
+            CREATE TABLE IF NOT EXISTS seats (
+                seat       TEXT PRIMARY KEY,
+                hostname   TEXT,
+                ip         TEXT,
+                mac        TEXT,
+                os         TEXT,
+                first_seen INTEGER,
+                last_seen  INTEGER
+            );
+
+            -- 点名占用：同一场次里一个名字只能被一台机器占住。
+            CREATE TABLE IF NOT EXISTS roll_claims (
+                session_id INTEGER NOT NULL,
+                name       TEXT    NOT NULL,
+                seat       TEXT    NOT NULL,
+                ts         INTEGER NOT NULL,
+                PRIMARY KEY (session_id, name)
+            );
+            CREATE INDEX IF NOT EXISTS idx_claims_seat ON roll_claims(session_id, seat);",
+        )?;
+
+        let store = Self {
+            db: Mutex::new(conn),
+            root: root.to_path_buf(),
+        };
+        store.prune().ok();
+        Ok(store)
+    }
+
+    #[allow(dead_code)]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.db.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// 记录一条事件。
+    pub fn insert_event(&self, seat_id: &str, ev: &Event) -> Result<()> {
+        let kind = serde_json::to_value(ev)
+            .ok()
+            .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(String::from))
+            .unwrap_or_else(|| "unknown".to_string());
+        let raw = serde_json::to_string(ev).unwrap_or_default();
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO events (ts, seat, category, kind, summary, alert, raw)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                now_ms(),
+                seat_id,
+                ev.category(),
+                kind,
+                ev.summary(),
+                if ev.is_alert() { 1 } else { 0 },
+                raw
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 记录一条浏览记录；`record_id` 重复时静默忽略（扩展重传/更正）。
+    pub fn insert_browse(&self, rec: &BrowseRecord, seat_fallback: &str) -> Result<()> {
+        let seat = if rec.seat_id.trim().is_empty() {
+            seat_fallback.to_string()
+        } else {
+            rec.seat_id.clone()
+        };
+        let ts = if rec.ts_ms > 0 { rec.ts_ms } else { now_ms() };
+        let conn = self.lock();
+        conn.execute(
+            "INSERT OR IGNORE INTO browse
+             (ts, seat, host, url, title, referrer, browser, record_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                ts,
+                seat,
+                rec.host(),
+                rec.url,
+                rec.title,
+                rec.referrer,
+                rec.browser,
+                rec.record_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 更新座位档案（首次见到即建档）。
+    pub fn upsert_seat(&self, seat: &SeatInfo) -> Result<()> {
+        let now = now_ms();
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO seats (seat, hostname, ip, mac, os, first_seen, last_seen)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+             ON CONFLICT(seat) DO UPDATE SET
+               hostname=excluded.hostname, ip=excluded.ip, mac=excluded.mac,
+               os=excluded.os, last_seen=excluded.last_seen",
+            params![
+                seat.seat_id,
+                seat.hostname,
+                seat.ip,
+                seat.mac,
+                seat.os,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 查询事件。空字符串表示不过滤。
+    pub fn query_events(
+        &self,
+        seat: Option<&str>,
+        category: Option<&str>,
+        from_ms: i64,
+        limit: i64,
+    ) -> Result<Vec<serde_json::Value>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, ts, seat, category, kind, summary, alert FROM events
+             WHERE ts >= ?1
+               AND (?2 = '' OR seat = ?2)
+               AND (?3 = '' OR category = ?3)
+             ORDER BY ts DESC, id DESC LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                from_ms,
+                seat.unwrap_or(""),
+                category.unwrap_or(""),
+                limit.clamp(1, 5_000)
+            ],
+            |r| {
+                Ok(serde_json::json!({
+                    "id": r.get::<_, i64>(0)?,
+                    "ts": r.get::<_, i64>(1)?,
+                    "seat": r.get::<_, String>(2)?,
+                    "category": r.get::<_, String>(3)?,
+                    "kind": r.get::<_, String>(4)?,
+                    "summary": r.get::<_, String>(5)?,
+                    "alert": r.get::<_, i64>(6)? != 0,
+                }))
+            },
+        )?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 查询浏览记录。
+    pub fn query_browse(
+        &self,
+        seat: Option<&str>,
+        host: Option<&str>,
+        keyword: Option<&str>,
+        from_ms: i64,
+        limit: i64,
+    ) -> Result<Vec<serde_json::Value>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT ts, seat, host, url, title, browser FROM browse
+             WHERE ts >= ?1
+               AND (?2 = '' OR seat = ?2)
+               AND (?3 = '' OR host = ?3)
+               AND (?4 = '' OR url LIKE '%' || ?4 || '%'
+                            OR IFNULL(title,'') LIKE '%' || ?4 || '%')
+             ORDER BY ts DESC, id DESC LIMIT ?5",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                from_ms,
+                seat.unwrap_or(""),
+                host.unwrap_or(""),
+                keyword.unwrap_or(""),
+                limit.clamp(1, 5_000)
+            ],
+            |r| {
+                Ok(serde_json::json!({
+                    "ts": r.get::<_, i64>(0)?,
+                    "seat": r.get::<_, String>(1)?,
+                    "host": r.get::<_, String>(2)?,
+                    "url": r.get::<_, String>(3)?,
+                    "title": r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                    "browser": r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                }))
+            },
+        )?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 域名访问排行 —— 老师"倒查"时最有用的视图。
+    pub fn top_hosts(&self, since_ms: i64, limit: i64) -> Result<Vec<serde_json::Value>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT host, COUNT(*) AS n, COUNT(DISTINCT seat) AS seats
+             FROM browse WHERE ts >= ?1 GROUP BY host ORDER BY n DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![since_ms, limit.clamp(1, 200)], |r| {
+            Ok(serde_json::json!({
+                "host": r.get::<_, String>(0)?,
+                "visits": r.get::<_, i64>(1)?,
+                "seats": r.get::<_, i64>(2)?,
+            }))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 概览统计。
+    pub fn stats(&self) -> Result<serde_json::Value> {
+        let conn = self.lock();
+        let one = |sql: &str, since: Option<i64>| -> i64 {
+            let r = match since {
+                Some(s) => conn.query_row(sql, params![s], |r| r.get::<_, i64>(0)),
+                None => conn.query_row(sql, [], |r| r.get::<_, i64>(0)),
+            };
+            r.unwrap_or(0)
+        };
+        Ok(serde_json::json!({
+            "events": one("SELECT COUNT(*) FROM events", None),
+            "browse": one("SELECT COUNT(*) FROM browse", None),
+            "seats": one("SELECT COUNT(*) FROM seats", None),
+            "alerts24h": one("SELECT COUNT(*) FROM events WHERE alert=1 AND ts >= ?1",
+                             Some(now_ms() - 86_400_000)),
+        }))
+    }
+
+    /// 导出事件为 CSV 文本。
+    pub fn export_events_csv(&self, from_ms: i64) -> Result<String> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT ts, seat, category, kind, summary FROM events WHERE ts >= ?1 ORDER BY ts",
+        )?;
+        let rows = stmt.query_map(params![from_ms], |r| {
+            Ok(vec![
+                fmt_ts(r.get::<_, i64>(0)?),
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ])
+        })?;
+        let rows: Vec<Vec<String>> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(to_csv(&["时间", "座位", "大类", "事件", "摘要"], &rows))
+    }
+
+    /// 导出浏览记录为 CSV（含域名与标题，便于交给政教处）。
+    pub fn export_browse_csv(&self, from_ms: i64) -> Result<String> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT ts, seat, host, url, title, browser FROM browse WHERE ts >= ?1 ORDER BY ts",
+        )?;
+        let rows = stmt.query_map(params![from_ms], |r| {
+            Ok(vec![
+                fmt_ts(r.get::<_, i64>(0)?),
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+            ])
+        })?;
+        let rows: Vec<Vec<String>> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(to_csv(&["时间", "座位", "域名", "链接", "标题", "浏览器"], &rows))
+    }
+
+    // ---- 点名占用 ----
+
+    /// 尝试占用一个名字。返回 true 表示本次成功占用；
+    /// false 表示同一场次里已被别的机器占住（或本机已占过别的名字）。
+    pub fn try_claim(&self, session_id: u64, name: &str, seat: &str) -> Result<bool> {
+        let conn = self.lock();
+        // 一台机器一场只能占一个名字
+        let mine: Option<String> = conn
+            .query_row(
+                "SELECT name FROM roll_claims WHERE session_id=?1 AND seat=?2",
+                params![session_id as i64, seat],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(n) = mine {
+            return Ok(n == name);
+        }
+        let n = conn.execute(
+            "INSERT OR IGNORE INTO roll_claims (session_id, name, seat, ts)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![session_id as i64, name, seat, now_ms()],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// 该名字是否已被占用（用于给别的机器过滤名单）。
+    pub fn claimed_names(&self, session_id: u64) -> Result<Vec<String>> {
+        let conn = self.lock();
+        let mut stmt =
+            conn.prepare("SELECT name FROM roll_claims WHERE session_id=?1 ORDER BY name")?;
+        let rows = stmt.query_map(params![session_id as i64], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 某机器在某场次占了什么名字。
+    pub fn claim_of(&self, session_id: u64, seat: &str) -> Result<Option<String>> {
+        let conn = self.lock();
+        let v = conn
+            .query_row(
+                "SELECT name FROM roll_claims WHERE session_id=?1 AND seat=?2",
+                params![session_id as i64, seat],
+                |r| r.get::<_, String>(0),
+            )
+            .ok();
+        Ok(v)
+    }
+
+    /// 清理超期事件与浏览记录。
+    pub fn prune(&self) -> Result<usize> {
+        let cutoff = now_ms() - RETENTION_DAYS * 86_400_000;
+        let conn = self.lock();
+        let a = conn.execute("DELETE FROM events WHERE ts < ?1", params![cutoff])?;
+        let b = conn.execute("DELETE FROM browse WHERE ts < ?1", params![cutoff])?;
+        // 点名占用只对当堂有意义，超过 24 小时即可清掉。
+        let _ = conn.execute(
+            "DELETE FROM roll_claims WHERE ts < ?1",
+            params![now_ms() - 86_400_000],
+        )?;
+        Ok(a + b)
+    }
+}
+
+/// 把时间戳渲染成 `YYYY-MM-DD HH:MM:SS`（UTC，排序稳定）。
+fn fmt_ts(ms: i64) -> String {
+    let secs = ms / 1000;
+    let (y, m, d) = cladm_win::logging::civil_from_days(secs / 86_400);
+    let rem = secs % 86_400;
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// 渲染 CSV（RFC 4180 转义）。
+pub fn to_csv(headers: &[&str], rows: &[Vec<String>]) -> String {
+    let mut out = String::new();
+    let esc = |s: &str| -> String {
+        if s.contains(['"', ',', '\n', '\r']) {
+            format!("\"{}\"", s.replace('"', "\"\""))
+        } else {
+            s.to_string()
+        }
+    };
+    out.push_str(&headers.iter().map(|h| esc(h)).collect::<Vec<_>>().join(","));
+    out.push_str("\r\n");
+    for r in rows {
+        out.push_str(&r.iter().map(|c| esc(c)).collect::<Vec<_>>().join(","));
+        out.push_str("\r\n");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cladm_proto::LinkState;
+
+    fn store(tag: &str) -> (Store, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("cladm-store-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        (Store::open(&dir).unwrap(), dir)
+    }
+
+    #[test]
+    fn event_roundtrip_with_filters() {
+        let (s, dir) = store("ev");
+        s.insert_event(
+            "st01",
+            &Event::NetDown {
+                reason: LinkState::NoCable,
+                since_ms: 1,
+            },
+        )
+        .unwrap();
+        s.insert_event(
+            "st02",
+            &Event::KeyStuck {
+                vk: 65,
+                key_name: "A".into(),
+                held_ms: 4000,
+                repeats: 3,
+                foreground_title: "记事本".into(),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(s.query_events(None, None, 0, 100).unwrap().len(), 2);
+        let net = s.query_events(None, Some("net"), 0, 100).unwrap();
+        assert_eq!(net.len(), 1);
+        assert_eq!(net[0]["seat"], "st01");
+        assert_eq!(net[0]["alert"], true);
+        let seat = s.query_events(Some("st02"), None, 0, 100).unwrap();
+        assert_eq!(seat.len(), 1);
+        assert!(seat[0]["summary"].as_str().unwrap().contains("卡键"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn browse_dedups_by_record_id() {
+        let (s, dir) = store("br");
+        let rec = BrowseRecord {
+            ts_ms: now_ms(),
+            url: "https://example.com/a".into(),
+            title: "示例".into(),
+            seat_id: "st03".into(),
+            record_id: "rid-1".into(),
+            ..Default::default()
+        };
+        s.insert_browse(&rec, "st03").unwrap();
+        s.insert_browse(&rec, "st03").unwrap();
+        let rows = s.query_browse(Some("st03"), None, None, 0, 50).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["host"], "example.com");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn browse_keyword_and_host_filters() {
+        let (s, dir) = store("brf");
+        for (i, (host, title)) in [("a.com", "数学课件"), ("b.com", "英语听力"), ("a.com", "语文")]
+            .iter()
+            .enumerate()
+        {
+            s.insert_browse(
+                &BrowseRecord {
+                    ts_ms: now_ms() + i as i64,
+                    url: format!("https://{host}/{i}"),
+                    title: (*title).into(),
+                    seat_id: "st01".into(),
+                    record_id: format!("r{i}"),
+                    ..Default::default()
+                },
+                "st01",
+            )
+            .unwrap();
+        }
+        assert_eq!(s.query_browse(None, Some("a.com"), None, 0, 50).unwrap().len(), 2);
+        assert_eq!(s.query_browse(None, None, Some("英语"), 0, 50).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn top_hosts_aggregates() {
+        let (s, dir) = store("top");
+        for (seat, host) in [("st01", "x.com"), ("st02", "x.com"), ("st01", "y.com")] {
+            s.insert_browse(
+                &BrowseRecord {
+                    ts_ms: now_ms(),
+                    url: format!("https://{host}/"),
+                    seat_id: seat.into(),
+                    record_id: format!("{seat}-{host}"),
+                    ..Default::default()
+                },
+                seat,
+            )
+            .unwrap();
+        }
+        let top = s.top_hosts(0, 10).unwrap();
+        assert_eq!(top[0]["host"], "x.com");
+        assert_eq!(top[0]["visits"], 2);
+        assert_eq!(top[0]["seats"], 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seat_upsert_keeps_single_row() {
+        let (s, dir) = store("seat");
+        let seat = SeatInfo {
+            seat_id: "st09".into(),
+            hostname: "st09".into(),
+            ip: "192.168.1.9".into(),
+            ..Default::default()
+        };
+        s.upsert_seat(&seat).unwrap();
+        s.upsert_seat(&SeatInfo {
+            ip: "192.168.1.99".into(),
+            ..seat.clone()
+        })
+        .unwrap();
+        assert_eq!(s.stats().unwrap()["seats"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn csv_exports_have_headers_and_bom_friendly_text() {
+        let (s, dir) = store("csv");
+        s.insert_event(
+            "st01",
+            &Event::Tamper {
+                what: "测试".into(),
+                detail: "细节".into(),
+            },
+        )
+        .unwrap();
+        assert!(s.export_events_csv(0).unwrap().starts_with("时间,座位,大类,事件,摘要"));
+        assert!(s.export_browse_csv(0).unwrap().starts_with("时间,座位,域名,链接,标题,浏览器"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timestamp_formatting_is_stable() {
+        assert_eq!(fmt_ts(0), "1970-01-01 00:00:00");
+        assert_eq!(fmt_ts(86_400_000), "1970-01-02 00:00:00");
+    }
+
+    // ---- 点名占用：不允许代点、一机一名、不可重复 ----
+
+    #[test]
+    fn claim_is_exclusive_per_session() {
+        let (s, dir) = store("claim");
+        assert!(s.try_claim(1, "张三", "st01").unwrap(), "首个应成功");
+        assert!(!s.try_claim(1, "张三", "st02").unwrap(), "别人已占，必须拒绝");
+        assert_eq!(s.claim_of(1, "st01").unwrap().as_deref(), Some("张三"));
+        assert_eq!(s.claimed_names(1).unwrap(), vec!["张三".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_seat_cannot_take_two_names() {
+        let (s, dir) = store("claim2");
+        assert!(s.try_claim(1, "张三", "st01").unwrap());
+        assert!(!s.try_claim(1, "李四", "st01").unwrap(), "一机只能占一个名字");
+        // 重复提交同一个名字是幂等的
+        assert!(s.try_claim(1, "张三", "st01").unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn different_sessions_do_not_share_claims() {
+        let (s, dir) = store("claim3");
+        assert!(s.try_claim(1, "张三", "st01").unwrap());
+        assert!(s.try_claim(2, "张三", "st01").unwrap(), "新场次应重新可占");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn csv_escapes_correctly() {
+        let csv = to_csv(
+            &["名称", "备注"],
+            &[vec!["张三".into(), "含,逗号".into()], vec!["李四".into(), "含\"引号".into()]],
+        );
+        assert!(csv.contains("\"含,逗号\""));
+        assert!(csv.contains("\"含\"\"引号\""));
+        assert!(csv.starts_with("名称,备注\r\n"));
+    }
+}

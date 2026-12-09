@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" href="data:," />
+    <title>课堂点名</title>
+    <link rel="stylesheet" href="rollcall.css" />
+  </head>
+  <body>
+    <script src="harden.js"></script>
+    <div class="card">
+      <header>
+        <div class="head-left">
+          <span class="label">本机</span>
+          <span class="seat" id="rc-seat">--</span>
+        </div>
+        <h1 id="rc-title">请选择你的姓名</h1>
+        <div class="head-right" id="rc-count"></div>
+      </header>
+
+      <!-- 形态一：从名单点选 -->
+      <div id="rc-pick">
+        <div class="search-row">
+          <input id="rc-search" type="text" autocomplete="off" spellcheck="false"
+                 placeholder="输入姓氏或全名筛选…" />
+          <button id="rc-clear" type="button" title="清空筛选">×</button>
+        </div>
+        <main>
+          <div class="empty" id="rc-empty" hidden>没有匹配的姓名</div>
+          <div class="grid" id="rc-list"></div>
+        </main>
+      </div>
+
+      <!-- 形态二：手写姓名 -->
+      <div id="rc-typed" hidden>
+        <main class="typed-main">
+          <label class="typed-label" for="rc-name">请在下面写下你的姓名</label>
+          <input id="rc-name" type="text" maxlength="20" autocomplete="off"
+                 spellcheck="false" placeholder="例如：张三" />
+          <p class="typed-hint" id="rc-typed-hint"></p>
+          <button id="rc-submit" type="button" class="primary">提交</button>
+        </main>
+      </div>
+
+      <footer>
+        <span class="hint" id="rc-hint">点自己的名字即完成点名</span>
+        <button id="rc-cancel" type="button" class="ghost">名单里没有我</button>
+      </footer>
+    </div>
+    <script src="rollcall.js"></script>
+  </body>
+</html>

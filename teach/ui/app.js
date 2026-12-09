@@ -1,0 +1,596 @@
+// cladm 教师端控制台前端。
+//
+// 只做三件事：拉数据、发指令、把结果说出来。
+// 所有跨进程动作都通过 `core.invoke` 调 Rust 命令；Rust 侧负责落库与下发。
+
+const { core } = window.__TAURI__ ?? {};
+const invoke = (cmd, args) => core.invoke(cmd, args ?? {});
+
+const $ = (id) => document.getElementById(id);
+
+let selected = new Set();
+let seatsCache = [];
+let namesBySeat = new Map();
+let loadedConfig = null;
+let activeTab = "seats";
+
+// ---------------------------------------------------------------------------
+// 通用
+// ---------------------------------------------------------------------------
+
+function toast(text, bad = false) {
+  const el = document.createElement("div");
+  el.className = "toast" + (bad ? " bad" : "");
+  el.textContent = text;
+  document.body.appendChild(el);
+  setTimeout(() => el.remove(), 3600);
+}
+
+function fmtTime(ms) {
+  if (!ms) return "—";
+  const d = new Date(Number(ms));
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getMonth() + 1}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+function esc(v) {
+  return String(v ?? "").replace(/[&<>"']/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c],
+  );
+}
+
+function selSeats() {
+  return [...selected];
+}
+
+function updateSelInfo() {
+  const n = selected.size;
+  $("selinfo").textContent = n ? `已选 ${n} 台` : "未选择座位";
+}
+
+// ---------------------------------------------------------------------------
+// 座位
+// ---------------------------------------------------------------------------
+
+function flagChip(label, state) {
+  const cls = state === true ? "ok" : state === false ? "bad" : "";
+  return `<span class="chip ${cls}">${esc(label)}</span>`;
+}
+
+function renderSeats() {
+  const grid = $("seat-grid");
+  if (!seatsCache.length) {
+    grid.innerHTML = `<div class="empty">还没有学生机接入。请确认学生端服务已启动，并指向本机 ${location.hostname ? "" : ""}5101 端口。</div>`;
+    return;
+  }
+
+  grid.innerHTML = seatsCache
+    .map((s) => {
+      const id = s.seatId;
+      const online = s.online;
+      const isSel = selected.has(id);
+      const name = namesBySeat.get(id) || "";
+      const link = s.link;
+      const linkOk = link === "up" ? true : link ? false : null;
+      const spool = s.pendingSpool;
+      const spoolChip =
+        spool > 0 ? `<span class="chip warn">待传 ${spool}</span>` : "";
+
+      return `<div class="seatcard ${online ? "online" : "offline"} ${isSel ? "sel" : ""}" data-seat="${esc(id)}">
+        <div class="id">${esc(id)}</div>
+        <div class="name">${esc(name)}</div>
+        <div class="meta">${esc(s.ip || "—")}${s.hostname && s.hostname !== id ? " · " + esc(s.hostname) : ""}</div>
+        <div class="flags">
+          ${flagChip(online ? "在线" : "离线", online)}
+          ${flagChip("网络", linkOk)}
+          ${flagChip("极域", s.eclassAlive)}
+          ${flagChip("拦截", s.blockEnabled)}
+          ${spoolChip}
+        </div>
+      </div>`;
+    })
+    .join("");
+
+  grid.querySelectorAll(".seatcard").forEach((card) => {
+    card.addEventListener("click", () => {
+      const id = card.dataset.seat;
+      if (selected.has(id)) selected.delete(id);
+      else selected.add(id);
+      updateSelInfo();
+      renderSeats();
+    });
+  });
+}
+
+async function refreshSeats() {
+  try {
+    seatsCache = await invoke("seats");
+    renderSeats();
+    updateSelInfo();
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+async function refreshStats() {
+  try {
+    const s = await invoke("stats");
+    $("m-online").textContent = s.online ?? 0;
+    $("m-seats").textContent = s.seats ?? 0;
+    $("m-alerts").textContent = s.alerts24h ?? 0;
+    $("m-browse").textContent = s.browse ?? 0;
+
+    const parts = [];
+    if (s.agentPort) parts.push(`<span class="ok">学生端 :${s.agentPort}</span>`);
+    else parts.push(`<span class="bad">学生端端口未绑定</span>`);
+    if (s.httpPort) parts.push(`<span class="ok">扩展 :${s.httpPort}</span>`);
+    else parts.push(`<span class="bad">扩展端口未绑定</span>`);
+    $("ports").innerHTML = parts.join("");
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+/// 从最近的点名事件里还原"座位 -> 姓名"，让座位卡显示学生名字。
+async function refreshNames() {
+  try {
+    const rows = await invoke("events", {
+      category: "rollcall",
+      hours: 24,
+      limit: 500,
+    });
+    const map = new Map();
+    // rows 是时间倒序，第一条即最新
+    for (const r of rows) {
+      if (map.has(r.seat)) continue;
+      const m = /「(.+?)」/.exec(r.summary || "");
+      if (m) map.set(r.seat, m[1]);
+    }
+    namesBySeat = map;
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 事件 / 浏览
+// ---------------------------------------------------------------------------
+
+async function refreshEvents() {
+  try {
+    const rows = await invoke("events", {
+      seat: $("ev-seat").value.trim() || null,
+      category: $("ev-cat").value || null,
+      hours: Number($("ev-hours").value),
+      limit: 500,
+    });
+    const tbody = $("ev-table").querySelector("tbody");
+    tbody.innerHTML = rows
+      .map(
+        (r) => `<tr class="${r.alert ? "alert" : ""}">
+          <td class="mono">${fmtTime(r.ts)}</td>
+          <td>${esc(r.seat)}</td>
+          <td>${esc(r.category)}</td>
+          <td>${esc(r.summary)}</td>
+        </tr>`,
+      )
+      .join("") || `<tr><td colspan="4" class="empty">没有匹配的事件</td></tr>`;
+  } catch (e) {
+    toast(`读取事件失败: ${e}`, true);
+  }
+}
+
+async function refreshBrowse() {
+  try {
+    const hours = Number($("br-hours").value);
+    const rows = await invoke("browse_log", {
+      seat: $("br-seat").value.trim() || null,
+      host: $("br-host").value.trim() || null,
+      keyword: $("br-kw").value.trim() || null,
+      hours,
+      limit: 500,
+    });
+    const tbody = $("br-table").querySelector("tbody");
+    tbody.innerHTML = rows
+      .map(
+        (r) => `<tr>
+          <td class="mono">${fmtTime(r.ts)}</td>
+          <td>${esc(r.seat)}</td>
+          <td class="mono">${esc(r.host)}</td>
+          <td class="url" title="${esc(r.url)}">${esc(r.title || r.url)}</td>
+        </tr>`,
+      )
+      .join("") || `<tr><td colspan="4" class="empty">没有匹配的浏览记录</td></tr>`;
+
+    const top = await invoke("top_hosts", { hours, limit: 20 });
+    $("top-hosts").innerHTML =
+      top
+        .map(
+          (h) =>
+            `<li>${esc(h.host)} <span class="n">${h.visits} 次 / ${h.seats} 台</span></li>`,
+        )
+        .join("") || `<li class="n">暂无数据</li>`;
+  } catch (e) {
+    toast(`读取浏览记录失败: ${e}`, true);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 弹窗
+// ---------------------------------------------------------------------------
+
+function openDialog(html) {
+  $("dialog").innerHTML = html;
+  $("modal").hidden = false;
+}
+
+function closeDialog() {
+  $("modal").hidden = true;
+  $("dialog").innerHTML = "";
+}
+
+$("modal").addEventListener("click", (e) => {
+  if (e.target === $("modal")) closeDialog();
+});
+
+function dialogFoot(confirmId, confirmText, danger = false) {
+  return `<div class="foot">
+    <button class="ghost" id="dlg-cancel">取消</button>
+    <button class="${danger ? "warn" : "primary"}" id="${confirmId}">${confirmText}</button>
+  </div>`;
+}
+
+function bindCancel() {
+  $("dlg-cancel")?.addEventListener("click", closeDialog);
+}
+
+// ---- 发消息 ----
+function openMessage() {
+  openDialog(`
+    <h2>向选中的座位发消息</h2>
+    <p class="note">学生端会以横幅形式显示；未选择座位则发给全部在线机器。</p>
+    <textarea id="msg-text" rows="4" placeholder="例如：还有 5 分钟下课，请保存作业"></textarea>
+    <div class="row">显示时长（秒） <input id="msg-secs" type="number" min="3" max="120" value="30" /></div>
+    ${dialogFoot("dlg-ok", "发送")}
+  `);
+  bindCancel();
+  $("msg-text").focus();
+  $("dlg-ok").addEventListener("click", async () => {
+    const text = $("msg-text").value.trim();
+    if (!text) return toast("消息不能为空", true);
+    const secs = Number($("msg-secs").value) || 30;
+    try {
+      const n = await invoke("send_command", {
+        seats: selSeats(),
+        command: { type: "message", text, timeout_secs: secs },
+      });
+      toast(`已发送到 ${n} 台`);
+      closeDialog();
+    } catch (e) {
+      toast(`发送失败: ${e}`, true);
+    }
+  });
+}
+
+// ---- 重启 ----
+function openRestart() {
+  openDialog(`
+    <h2>重启选中的座位</h2>
+    <p class="note">这是"立即重启"，会打断学生操作。下课时请用「下课关机」的冒泡方式。</p>
+    <div class="row">延迟（秒） <input id="rs-delay" type="number" min="0" max="300" value="10" /></div>
+    ${dialogFoot("dlg-ok", "重启", true)}
+  `);
+  bindCancel();
+  $("dlg-ok").addEventListener("click", async () => {
+    const delay = Number($("rs-delay").value) || 0;
+    try {
+      const n = await invoke("send_command", {
+        seats: selSeats(),
+        command: { type: "restart", delay_secs: delay },
+      });
+      toast(`已通知 ${n} 台重启`);
+      closeDialog();
+    } catch (e) {
+      toast(`失败: ${e}`, true);
+    }
+  });
+}
+
+// ---- 点名 ----
+function openRollcall() {
+  openDialog(`
+    <h2>点名</h2>
+    <p class="note">两种形态：<b>从名单选择</b>——弹窗列出名单让学生点自己的名字；
+    <b>手写姓名</b>——弹窗给输入框，学生自己写。手写时不在名单里也可以提交，
+    教师端会标记为「不在名单」。</p>
+    <div class="row">形态
+      <select id="rc-mode">
+        <option value="pick">从名单选择</option>
+        <option value="typed">学生手写姓名</option>
+      </select>
+    </div>
+    <p class="note" id="rc-hint">名单（每行一个名字，仅「从名单选择」需要）</p>
+    <textarea id="rc-names" rows="7" spellcheck="false" placeholder="张三&#10;李四&#10;王五"></textarea>
+    ${dialogFoot("dlg-ok", "发起点名")}
+  `);
+  bindCancel();
+  $("dlg-ok").addEventListener("click", async () => {
+    const mode = $("rc-mode").value;
+    const names = $("rc-names")
+      .value.split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (mode === "pick" && names.length === 0) {
+      return toast("「从名单选择」需要先填名单", true);
+    }
+    try {
+      const session = await invoke("start_rollcall", { names, mode });
+      toast(`点名场次 ${session} 已下发`);
+      closeDialog();
+      window.__rcSession = session;
+      refreshSeats();
+    } catch (e) {
+      toast(`发起失败: ${e}`, true);
+    }
+  });
+}
+
+// ---- 下课（冒泡） ----
+function openDismiss() {
+  const total = selected.size || seatsCache.filter((s) => s.online).length;
+  openDialog(`
+    <h2>下课：冒泡式关机</h2>
+    <p class="note">把 ${total} 台机器<b>分成若干批</b>撒在设定的时间内：
+    同一批同时弹全屏提示，批次之间随机错开。执行者是系统服务，
+    学生结束界面也拦不住关机。</p>
+    <div class="row">动作
+      <select id="dm-mode">
+        <option value="shutdown">关机</option>
+        <option value="restart">重启</option>
+      </select>
+    </div>
+    <div class="row">总时长（秒） <input id="dm-window" type="number" min="10" max="600" value="60" /></div>
+    <div class="row">分几批 <input id="dm-batches" type="number" min="1" max="${Math.max(1, total)}" value="6" /></div>
+    <div class="row">单台倒计时（秒） <input id="dm-countdown" type="number" min="3" max="120" value="10" /></div>
+    <div class="row">提示文字 <input id="dm-reason" placeholder="下课" /></div>
+    <p class="note" id="dm-preview"></p>
+    ${dialogFoot("dlg-ok", "开始下课", true)}
+  `);
+  bindCancel();
+
+  const preview = () => {
+    const win = Number($("dm-window").value) || 60;
+    const nb = Math.max(1, Number($("dm-batches").value) || 6);
+    const cd = Number($("dm-countdown").value) || 10;
+    const per = Math.ceil(total / nb);
+    $("dm-preview").innerHTML =
+      `约 <b>${per} 台同时</b>，共 ${nb} 批，平均每 <b>${(win / nb).toFixed(1)} 秒</b>一批；
+       第一台 ${cd} 秒后关机，最后一台约 ${win + cd} 秒后关机。`;
+  };
+  ["dm-window", "dm-batches", "dm-countdown"].forEach((id) =>
+    $(id).addEventListener("input", preview),
+  );
+  preview();
+
+  $("dlg-ok").addEventListener("click", async () => {
+    try {
+      const info = await invoke("start_dismissal", {
+        mode: $("dm-mode").value,
+        windowSecs: Number($("dm-window").value) || 60,
+        batches: Number($("dm-batches").value) || 6,
+        countdownSecs: Number($("dm-countdown").value) || 10,
+        reason: $("dm-reason").value.trim() || null,
+        seats: selected.size ? selSeats() : null,
+      });
+      window.__dmSession = info.sessionId;
+      toast(
+        `下课已排队：${info.queued}/${info.total} 台，${info.batches} 批，约 ${info.lastAtSecs} 秒完成`,
+      );
+      closeDialog();
+      offerCancel(info.sessionId, info.lastAtSecs);
+    } catch (e) {
+      toast(`下课失败: ${e}`, true);
+    }
+  });
+}
+/// 给一个"撤销"入口：点错了要能停。
+function offerCancel(sessionId, lastSecs) {
+  const el = document.createElement("div");
+  el.className = "toast";
+  el.innerHTML = `下课场次 ${sessionId} 已排队（约 ${lastSecs} 秒）&nbsp;
+    <button class="ghost" id="dm-cancel">撤销</button>`;
+  document.body.appendChild(el);
+  el.querySelector("#dm-cancel").addEventListener("click", async () => {
+    try {
+      const n = await invoke("cancel_dismissal", { sessionId });
+      toast(`已撤销（通知 ${n} 台）`);
+    } catch (e) {
+      toast(`撤销失败: ${e}`, true);
+    }
+    el.remove();
+  });
+  setTimeout(() => el.remove(), Math.min(120_000, lastSecs * 1000 + 5_000));
+}
+
+// ---------------------------------------------------------------------------
+// 策略
+// ---------------------------------------------------------------------------
+
+async function loadConfig() {
+  try {
+    loadedConfig = await invoke("get_config");
+    const c = loadedConfig;
+    $("cfg-block-enabled").checked = !!c.block?.enabled;
+    $("cfg-block-registry").checked = !!c.block?.use_registry;
+    $("cfg-block-kill").checked = !!c.block?.kill_running;
+    $("cfg-block-exes").value = (c.block?.exes ?? []).join("\n");
+
+    $("cfg-ec-enabled").checked = !!c.eclass?.enabled;
+    $("cfg-ec-restart").checked = !!c.eclass?.auto_restart;
+    $("cfg-ec-proc").value = c.eclass?.process_name ?? "";
+    $("cfg-ec-paths").value = (c.eclass?.exe_paths ?? []).join("\n");
+    $("cfg-ec-killers").value = (c.eclass?.killer_exes ?? []).join("\n");
+
+    $("cfg-net-action").value = c.net?.action ?? "none";
+    $("cfg-net-after").value = Math.round((c.net?.restart_after_ms ?? 180000) / 1000);
+    $("cfg-key-stuck").value = c.key?.stuck_ms ?? 3000;
+
+    $("cfg-ov-enabled").checked = !!c.overlay?.enabled;
+    $("cfg-ov-x").value = c.overlay?.offset_x ?? 12;
+    $("cfg-ov-y").value = c.overlay?.offset_y ?? 8;
+
+    $("cfg-teacher").value = c.teacher_addr ?? "";
+    $("cfg-rev").textContent = `当前策略 r${c.rev ?? 0}`;
+  } catch (e) {
+    toast(`读取策略失败: ${e}`, true);
+  }
+}
+
+async function saveConfig() {
+  if (!loadedConfig) return;
+  // 在已有配置上就地改，避免把没显示在界面上的字段（spool_dir 等）丢掉。
+  const c = JSON.parse(JSON.stringify(loadedConfig));
+  const lines = (id) =>
+    $(id)
+      .value.split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+  c.block.enabled = $("cfg-block-enabled").checked;
+  c.block.use_registry = $("cfg-block-registry").checked;
+  c.block.kill_running = $("cfg-block-kill").checked;
+  c.block.exes = lines("cfg-block-exes");
+
+  c.eclass.enabled = $("cfg-ec-enabled").checked;
+  c.eclass.auto_restart = $("cfg-ec-restart").checked;
+  c.eclass.process_name = $("cfg-ec-proc").value.trim();
+  c.eclass.exe_paths = lines("cfg-ec-paths");
+  c.eclass.killer_exes = lines("cfg-ec-killers");
+
+  c.net.action = $("cfg-net-action").value;
+  c.net.restart_after_ms = Math.max(60, Number($("cfg-net-after").value) || 180) * 1000;
+  c.key.stuck_ms = Math.max(500, Number($("cfg-key-stuck").value) || 3000);
+
+  c.overlay.enabled = $("cfg-ov-enabled").checked;
+  c.overlay.offset_x = Number($("cfg-ov-x").value) || 0;
+  c.overlay.offset_y = Number($("cfg-ov-y").value) || 0;
+
+  c.teacher_addr = $("cfg-teacher").value.trim() || null;
+
+  // 启用拦截但名单为空 → 明确拦下来，避免"开了却没拦任何东西"的误会。
+  if (c.block.enabled && c.block.exes.length === 0) {
+    return toast("启用了游戏拦截但名单为空，请先填写或取消勾选", true);
+  }
+  if (c.eclass.enabled && !c.eclass.process_name) {
+    return toast("启用了极域守护但进程名为空", true);
+  }
+
+  try {
+    const rev = await invoke("apply_config", { config: c });
+    loadedConfig = c;
+    loadedConfig.rev = rev;
+    $("cfg-rev").textContent = `当前策略 r${rev}`;
+    toast(`策略 r${rev} 已下发`);
+  } catch (e) {
+    toast(`下发失败: ${e}`, true);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 导航与事件绑定
+// ---------------------------------------------------------------------------
+
+$("tabs").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-tab]");
+  if (!btn) return;
+  activeTab = btn.dataset.tab;
+  document.querySelectorAll("#tabs button").forEach((b) => b.classList.remove("active"));
+  btn.classList.add("active");
+  document
+    .querySelectorAll(".tab")
+    .forEach((s) => s.classList.toggle("active", s.id === `tab-${activeTab}`));
+  if (activeTab === "events") refreshEvents();
+  if (activeTab === "browse") refreshBrowse();
+  if (activeTab === "settings") loadConfig();
+});
+
+$("btn-select-all").addEventListener("click", () => {
+  seatsCache.filter((s) => s.online).forEach((s) => selected.add(s.seatId));
+  updateSelInfo();
+  renderSeats();
+});
+
+$("btn-clear-sel").addEventListener("click", () => {
+  selected.clear();
+  updateSelInfo();
+  renderSeats();
+});
+
+$("btn-msg").addEventListener("click", openMessage);
+$("btn-restart").addEventListener("click", openRestart);
+$("btn-rollcall").addEventListener("click", openRollcall);
+$("btn-dismiss").addEventListener("click", openDismiss);
+
+$("btn-lock").addEventListener("click", async () => {
+  if (!selected.size) return toast("先选择座位（或全选在线）", true);
+  try {
+    const n = await invoke("send_command", {
+      seats: selSeats(),
+      command: { type: "lock_screen", on: true },
+    });
+    toast(`已锁定 ${n} 台`);
+  } catch (e) {
+    toast(`锁屏失败: ${e}`, true);
+  }
+});
+
+$("ev-refresh").addEventListener("click", refreshEvents);
+$("br-refresh").addEventListener("click", refreshBrowse);
+$("ev-seat").addEventListener("keydown", (e) => e.key === "Enter" && refreshEvents());
+$("br-kw").addEventListener("keydown", (e) => e.key === "Enter" && refreshBrowse());
+
+$("ev-export").addEventListener("click", async () => {
+  try {
+    const path = await invoke("export_csv", {
+      kind: "events",
+      hours: Number($("ev-hours").value),
+    });
+    toast(`已导出: ${path}`);
+  } catch (e) {
+    toast(`导出失败: ${e}`, true);
+  }
+});
+
+$("br-export").addEventListener("click", async () => {
+  try {
+    const path = await invoke("export_csv", {
+      kind: "browse",
+      hours: Number($("br-hours").value),
+    });
+    toast(`已导出: ${path}`);
+  } catch (e) {
+    toast(`导出失败: ${e}`, true);
+  }
+});
+
+$("cfg-save").addEventListener("click", saveConfig);
+$("rc-mode")?.addEventListener("change", () => {});
+
+// 定时刷新：座位与统计每 3 秒，当前页表格每 6 秒。
+setInterval(async () => {
+  await refreshSeats();
+  await refreshStats();
+  if (activeTab === "seats") await refreshNames();
+}, 3000);
+
+setInterval(() => {
+  if (activeTab === "events") refreshEvents();
+  if (activeTab === "browse") refreshBrowse();
+}, 6000);
+
+(async () => {
+  await refreshStats();
+  await refreshSeats();
+  await refreshNames();
+  renderSeats();
+})();

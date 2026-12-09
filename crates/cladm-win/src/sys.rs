@@ -1,0 +1,321 @@
+//! 系统信息、提权、关机重启、锁屏等零散系统操作。
+
+use anyhow::Result;
+use std::path::PathBuf;
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+use windows::Win32::Security::{
+    AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
+    TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+};
+use windows::Win32::System::Shutdown::{
+    ExitWindowsEx, LockWorkStation, EWX_FORCEIFHUNG, EWX_POWEROFF, EWX_REBOOT, EWX_SHUTDOWN,
+    SHUTDOWN_REASON,
+};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+/// 当前计算机名（学生机编号的默认来源）。
+pub fn computer_name() -> String {
+    use windows::Win32::System::WindowsProgramming::GetComputerNameW;
+    let mut buf = [0u16; 256];
+    let mut len = buf.len() as u32;
+    unsafe {
+        if GetComputerNameW(Some(PWSTR(buf.as_mut_ptr())), &mut len).is_ok() {
+            return crate::array_to_string(&buf[..len as usize]);
+        }
+    }
+    std::env::var("COMPUTERNAME").unwrap_or_default()
+}
+
+/// 当前交互用户名。
+pub fn user_name() -> String {
+    use windows::Win32::System::WindowsProgramming::GetUserNameW;
+    let mut buf = [0u16; 256];
+    let mut len = buf.len() as u32;
+    unsafe {
+        if GetUserNameW(Some(PWSTR(buf.as_mut_ptr())), &mut len).is_ok() {
+            return crate::array_to_string(&buf[..len as usize]);
+        }
+    }
+    std::env::var("USERNAME").unwrap_or_default()
+}
+
+/// 形如 `Windows 11 专业版 10.0.26100.1742` 的描述，用于学生端上报。
+pub fn os_description() -> String {
+    const WCV: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+    let product = crate::registry::read_hklm_string(WCV, "ProductName").unwrap_or_default();
+    let display = crate::registry::read_hklm_string(WCV, "DisplayVersion").unwrap_or_default();
+    let build = crate::registry::read_hklm_string(WCV, "CurrentBuild").unwrap_or_default();
+    let ubr = crate::registry::read_hklm_string(WCV, "UBR").unwrap_or_default();
+    let mut s = product;
+    if !display.is_empty() {
+        s.push(' ');
+        s.push_str(&display);
+    }
+    if !build.is_empty() {
+        s.push_str(&format!(" 10.0.{build}"));
+        if !ubr.is_empty() {
+            s.push_str(&format!(".{ubr}"));
+        }
+    }
+    if s.trim().is_empty() {
+        std::env::consts::OS.to_string()
+    } else {
+        s
+    }
+}
+
+/// 为当前进程启用一个特权（SYSTEM 已具备，普通进程会失败）。
+///
+/// 注意 `AdjustTokenPrivileges` 的经典陷阱：即使没有任何特权被授予，它也会返回
+/// 成功，真正的结果在 `GetLastError()`（`ERROR_NOT_ALL_ASSIGNED`）。必须检查。
+pub fn enable_privilege(name: &str) -> Result<()> {
+    const ERROR_NOT_ALL_ASSIGNED: u32 = 1300;
+    let name_w = crate::to_wide(name);
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        )?;
+        let mut luid = LUID::default();
+        LookupPrivilegeValueW(PCWSTR::null(), PCWSTR(name_w.as_ptr()), &mut luid)?;
+        let tp = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        let r = AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None);
+        let last = windows::Win32::Foundation::GetLastError().0;
+        let _ = CloseHandle(token);
+        r?;
+        if last == ERROR_NOT_ALL_ASSIGNED {
+            return Err(anyhow::anyhow!("特权 {name} 未被授予（权限不足）"));
+        }
+    }
+    Ok(())
+}
+
+/// 关机/重启。返回实际生效的方式（`api` 或 `shutdown.exe`）。
+pub fn power_action(restart: bool, delay_secs: u32) -> Result<&'static str> {
+    let api_result = (|| -> Result<()> {
+        enable_privilege("SeShutdownPrivilege")?;
+        let mut flags = if restart {
+            EWX_REBOOT
+        } else {
+            EWX_POWEROFF | EWX_SHUTDOWN
+        };
+        flags |= EWX_FORCEIFHUNG;
+        unsafe { ExitWindowsEx(flags, SHUTDOWN_REASON(0))? };
+        Ok(())
+    })();
+
+    if api_result.is_ok() {
+        return Ok("api");
+    }
+    let err = api_result.err().map(|e| e.to_string()).unwrap_or_default();
+
+    // 回退到 shutdown.exe：与旧脚本行为一致，在特权受限时更可靠。
+    let arg = if restart { "/r" } else { "/s" };
+    let cmd = format!("{arg} /f /t {delay_secs}");
+    match crate::process::spawn_detached("shutdown.exe", &cmd) {
+        Ok(pid) => {
+            tracing::warn!("ExitWindowsEx 失败（{err}），已改用 shutdown.exe（pid {pid}）");
+            Ok("shutdown.exe")
+        }
+        Err(e2) => Err(anyhow::anyhow!(
+            "关机/重启全部失败：ExitWindowsEx={err}；shutdown.exe={e2}"
+        )),
+    }
+}
+
+/// 锁定当前工作站。
+pub fn lock_workstation() -> Result<()> {
+    match unsafe { LockWorkStation() } {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // 回退：rundll32 调用同一个入口，规避个别环境的 API 失败。
+            tracing::warn!("LockWorkStation 失败（{e}），回退 rundll32");
+            crate::process::spawn_detached("rundll32.exe", "user32.dll,LockWorkStation").map(|_| ())
+        }
+    }
+}
+
+/// 把当前进程优先级降到最低，避免守护循环和课堂软件抢 CPU。
+pub fn lower_self_priority() {
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, SetPriorityClass, BELOW_NORMAL_PRIORITY_CLASS,
+    };
+    unsafe {
+        let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+    }
+}
+
+/// 系统启动至今的秒数。
+pub fn uptime_secs() -> u64 {
+    use windows::Win32::System::SystemInformation::GetTickCount64;
+    unsafe { GetTickCount64() / 1000 }
+}
+
+/// 启动前自检：WebView2 运行时是否存在、用户缓存目录是否可写。
+///
+/// 为什么需要：Tauri 在创建窗口时如果 WebView2 初始化失败，会直接 panic
+/// （"Failed to setup app: 拒绝访问 (os error 5)"），老师完全看不懂。
+/// 这里提前检查并给出一句可执行的话，让程序干净退出而不是崩在事件循环里。
+pub fn check_webview_ready() -> Result<()> {
+    // 1) WebView2 运行时：装在 HKLM 的这个键下，值 pv 是版本号。
+    const WV2: &str = r"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
+    let version = crate::registry::read_hklm_string(WV2, "pv").filter(|v| !v.trim().is_empty());
+    if version.is_none() {
+        anyhow::bail!(
+            "未检测到 WebView2 运行时。请先安装 Microsoft Edge WebView2 Runtime \
+             （多数 Windows 10/11 已自带；缺失时界面无法创建窗口）。"
+        );
+    }
+
+    // 2) WebView2 会在 %LOCALAPPDATA% 下建缓存目录，不可写就直接失败。
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    if base.is_empty() {
+        anyhow::bail!("环境变量 LOCALAPPDATA 缺失，WebView2 无法建立缓存目录。");
+    }
+    let probe = PathBuf::from(&base).join(format!("cladm-prep-{}", std::process::id()));
+    match std::fs::create_dir_all(&probe) {
+        Ok(()) => {
+            let _ = std::fs::remove_dir_all(&probe);
+            Ok(())
+        }
+        Err(e) => Err(anyhow::anyhow!(
+            "用户缓存目录不可写：{base}（{e}）。WebView2 必须在这里建立缓存，\
+             请检查目录权限或磁盘空间。"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_non_empty() {
+        assert!(!computer_name().is_empty());
+        assert!(!user_name().is_empty());
+    }
+
+    #[test]
+    fn os_description_is_meaningful() {
+        let d = os_description();
+        assert!(d.len() > 3, "系统描述不应为空: {d}");
+    }
+
+    #[test]
+    fn uptime_is_reachable() {
+        assert!(uptime_secs() < u32::MAX as u64 * 4);
+    }
+
+    #[test]
+    fn unknown_privilege_returns_error_not_panic() {
+        // 名字不存在时必须干净地返回 Err（不 panic、不 UB）。
+        // 这条与环境无关：不需要提权也不依赖令牌内容。
+        let r = enable_privilege("SeDefinitelyNotAPrivilegeName");
+        assert!(r.is_err(), "未知特权名应返回 Err");
+    }
+
+    #[test]
+    fn shutdown_privilege_call_is_safe() {
+        // 注意：SeShutdownPrivilege 默认就授予普通用户，所以"未提权必然失败"
+        // 这个前提是错的（原来的测试就栽在这里）。这里只要求调用安全：
+        // 成功或失败都行，但不能 panic。
+        let _ = enable_privilege("SeShutdownPrivilege");
+    }
+}
+
+/// 以管理员身份运行一个程序（弹 UAC）。
+///
+/// 为什么需要：学生端的服务安装、机器级注册表策略都必须提权，
+/// 但界面本身是普通用户跑的。让用户自己"右键以管理员运行"很容易漏，
+/// 这里直接用 `runas` 动词把 UAC 弹出来。
+pub fn run_elevated(exe: &str, args: &str) -> Result<()> {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let verb = crate::to_wide("runas");
+    let file = crate::to_wide(exe);
+    let params = crate::to_wide(args);
+    let r = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            PCWSTR(params.as_ptr()),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // ShellExecuteW 的返回值 > 32 才算成功
+    if r.0 as isize > 32 {
+        Ok(())
+    } else {
+        anyhow::bail!(
+            "提权启动失败（ShellExecuteW 返回 {}）：可能被用户取消了 UAC",
+            r.0 as isize
+        )
+    }
+}
+
+/// 用资源管理器打开一个目录（不提权）。
+pub fn open_folder(path: &str) -> Result<()> {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let verb = crate::to_wide("open");
+    let file = crate::to_wide(path);
+    let r = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if r.0 as isize > 32 {
+        Ok(())
+    } else {
+        anyhow::bail!("打开目录失败: {path}")
+    }
+}
+// ---------------------------------------------------------------------------
+// "界面已按要求关闭"的标记
+// ---------------------------------------------------------------------------
+//
+// 为什么需要标记而不是直接杀进程：界面是三进程互锁的一员，服务也在定时拉它。
+// 杀掉的下一秒就会被拉回来，看起来像"关不掉"。所以要求关闭时**先立标记**，
+// 让服务与互锁都跳过拉起，再让正在运行的实例自己退出。
+
+/// 标记文件路径。
+pub fn overlay_flag(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join("overlay.off")
+}
+
+/// 界面是否被要求关闭。
+pub fn overlay_disabled(data_dir: &std::path::Path) -> bool {
+    overlay_flag(data_dir).exists()
+}
+
+/// 设置/清除"关闭界面"标记。
+pub fn set_overlay_disabled(data_dir: &std::path::Path, off: bool) -> std::io::Result<()> {
+    if off {
+        std::fs::create_dir_all(data_dir)?;
+        std::fs::write(overlay_flag(data_dir), b"disabled by -exit\n")
+    } else {
+        match std::fs::remove_file(overlay_flag(data_dir)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}

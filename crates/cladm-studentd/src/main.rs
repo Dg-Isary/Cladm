@@ -1,0 +1,336 @@
+//! 学生机守护服务（`cladm-studentd`）。
+//!
+//! 架构要点：
+//! * 本程序以 LOCAL SYSTEM 运行在 session 0，负责网络监测、游戏拦截、
+//!   极域守护、spool 与教师链路 —— 这些都不需要用户桌面。
+//! * 键盘钩子和悬浮编号条需要学生桌面，因此由 `cladm-client.exe` 在用户会话里
+//!   运行，二者通过命名管道通信。
+//! * 所有事件先落本地 spool 再上报；教师端才是记录的真账本（学生机有还原）。
+
+mod config;
+mod discover;
+mod dismissal;
+mod eclass;
+mod enforce;
+mod health;
+mod hub;
+mod ipc;
+mod link;
+mod netmon;
+mod roster_gen;
+mod spool;
+mod supervisor;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Result;
+use clap::Parser;
+
+use crate::config::Paths;
+use crate::hub::Hub;
+use crate::spool::Spool;
+
+/// 学生机守护服务
+#[derive(Parser, Debug)]
+#[command(name = "cladm-studentd", version, about)]
+struct Args {
+    /// 安装并注册为 Windows 服务（需管理员）
+    #[arg(long)]
+    install: bool,
+    /// 停止并卸载服务（需管理员）
+    #[arg(long)]
+    uninstall: bool,
+    /// 启动已安装的服务
+    #[arg(long)]
+    start: bool,
+    /// 停止已安装的服务
+    #[arg(long)]
+    stop: bool,
+    /// 查询服务状态
+    #[arg(long)]
+    status: bool,
+    /// 前台运行（调试用，不作为服务）
+    #[arg(long)]
+    foreground: bool,
+    /// 数据目录（默认 %ProgramData%\cladm）
+    #[arg(long)]
+    data_dir: Option<String>,
+    /// 覆盖教师端地址，形如 192.168.128.240:5101
+    #[arg(long)]
+    teacher: Option<String>,
+    /// 本地跑一遍启动自检并打印结果，然后退出
+    #[arg(long, value_name = "MANIFEST")]
+    health_manifest: Option<String>,
+    /// 输出调试级日志
+    #[arg(long)]
+    verbose: bool,
+}
+
+fn main() -> Result<()> {
+    let args = Args::parse();
+
+    let paths = Paths::new(
+        args.data_dir
+            .as_deref()
+            .map(Paths::new)
+            .map(|p| p.root)
+            .unwrap_or_else(Paths::default_root),
+    );
+    paths.ensure().ok();
+
+    // 管理类操作不需要完整日志栈，先做掉。
+    if args.install {
+        install(&paths)?;
+        return Ok(());
+    }
+    if args.uninstall {
+        cladm_win::service::uninstall()?;
+        println!("服务已卸载");
+        return Ok(());
+    }
+    if args.start {
+        cladm_win::service::start()?;
+        println!("服务已启动");
+        return Ok(());
+    }
+    if args.stop {
+        cladm_win::service::stop()?;
+        println!("服务已停止");
+        return Ok(());
+    }
+    if args.status {
+        print_status()?;
+        return Ok(());
+    }
+
+    config::init_logging(paths.log_dir(), args.foreground, args.verbose);
+
+    // 双击（没有任何参数）时给一句话，而不是让人对着黑框发懵。
+    if std::env::args().count() == 1 {
+        println!("cladm 学生端服务");
+        println!("  正在以「前台模式」运行，不是 Windows 服务。");
+        println!("  安装为服务（需管理员）：cladm-studentd.exe --install");
+        println!("  查看状态：            cladm-studentd.exe --status");
+        println!("  数据目录：            {}", paths.root.display());
+        println!("  教师端：              自动发现（UDP 广播）");
+        println!("  按 Ctrl+C 结束。");
+        println!();
+    }
+
+    // 独立自检模式：把 Test0.bat 的清单直接喂进来。
+    if let Some(manifest) = args.health_manifest {
+        let text = std::fs::read_to_string(&manifest)
+            .unwrap_or_else(|_| manifest.clone());
+        let entries = health::parse_manifest(&text);
+        if entries.is_empty() {
+            eprintln!("清单为空或格式不对：{manifest}");
+            return Ok(());
+        }
+        let results: Vec<health::CheckResult> =
+            entries.iter().map(cladm_win::probe::check_one).collect();
+        print!("{}", health::render_table(&results));
+        return Ok(());
+    }
+
+    // 先试服务模式。
+    cladm_win::service::set_body(service_body);
+    if cladm_win::service::run()? {
+        // 被 SCM 接管并已正常停止。
+        return Ok(());
+    }
+
+    // 不是由 SCM 启动 —— 前台跑同一套逻辑。
+    if !cladm_win::process::is_elevated() {
+        eprintln!("警告：未以管理员身份运行，注册表拦截与会话界面拉起将不可用。");
+    }
+    run_foreground(&paths, args.teacher.as_deref(), args.verbose)
+}
+
+fn print_status() -> Result<()> {
+    match cladm_win::service::query_state() {
+        Ok(code) => {
+            let label = match code {
+                1 => "已停止",
+                2 => "正在启动",
+                3 => "正在停止",
+                4 => "运行中",
+                _ => "未知",
+            };
+            println!("cladm-studentd: {label}（code={code}）");
+        }
+        Err(e) => println!("无法查询服务状态：{e}"),
+    }
+    println!(
+        "悬浮界面进程：{}",
+        if cladm_win::process::is_running(supervisor::CLIENT_EXE) {
+            "在运行"
+        } else {
+            "未运行"
+        }
+    );
+    println!("IPC 连接数：{}", ipc::connected_clients());
+    Ok(())
+}
+
+fn install(paths: &Paths) -> Result<()> {
+    paths.ensure().ok();
+    // 首次安装不写任何业务规则：学生端出厂必须是惰性的，规则由教师端下发。
+    if !paths.config_file().exists() {
+        paths.save_config(&config::default_config()).ok();
+    }
+
+    // 生成互锁名册：把界面与守护复制成随机名，并留下指纹与备份。
+    match roster_gen::ensure_roster(paths) {
+        Ok((roster, _)) => {
+            println!("互锁名册 r{}：", roster.rev);
+            for e in &roster.entries {
+                println!("  {:<8} {}", e.role, e.file_name);
+            }
+        }
+        Err(e) => {
+            println!("警告：互锁名册生成失败，将以单进程模式运行（{e}）");
+            println!("请确认 cladm-client.exe 与 cladm-guard.exe 与本程序在同一目录。");
+        }
+    }
+
+    let exe = std::env::current_exe()?;
+    cladm_win::service::install(
+        &exe.to_string_lossy(),
+        "cladm 学生机守护：断网监测、极域守护、游戏拦截、卡键监测与日志上报",
+    )?;
+    cladm_win::service::start()?;
+    println!("服务已安装并启动：{}", exe.display());
+    println!("数据目录：{}", paths.root.display());
+    Ok(())
+}
+
+/// 构造共享状态。
+fn build_hub(paths: &Paths, teacher_override: Option<&str>, stop: Arc<AtomicBool>) -> Result<Hub> {
+    paths.ensure().ok();
+    let mut cfg = paths.load_config();
+    if let Some(t) = teacher_override {
+        cfg.teacher_addr = Some(t.to_string());
+    }
+    let cfg = cfg.normalized();
+    let spool = Spool::open(&paths.root)?;
+    Ok(Hub::new(paths.clone(), cfg, spool, stop))
+}
+
+/// 起所有子系统线程。
+fn spawn_subsystems(hub: &Arc<Hub>) -> Vec<std::thread::JoinHandle<()>> {
+    let mut handles = Vec::new();
+    let mut spawn = |name: &str, f: Box<dyn FnOnce() + Send>| {
+        match std::thread::Builder::new().name(name.into()).spawn(f) {
+            Ok(h) => handles.push(h),
+            Err(e) => tracing::error!("启动线程 {name} 失败: {e}"),
+        }
+    };
+
+    let h = hub.clone();
+    spawn("cladm-link", Box::new(move || link::run(h)));
+
+    let h = hub.clone();
+    spawn("cladm-netmon", Box::new(move || netmon::run(h)));
+
+    let h = hub.clone();
+    spawn("cladm-enforce", Box::new(move || enforce::run(h)));
+
+    let h = hub.clone();
+    spawn("cladm-eclass", Box::new(move || eclass::run(h)));
+
+    let h = hub.clone();
+    spawn("cladm-ipc", Box::new(move || ipc::run(h)));
+
+    let h = hub.clone();
+    spawn("cladm-supervisor", Box::new(move || supervisor::run(h)));
+
+    handles
+}
+
+/// 服务的业务体：由 SCM 的服务主函数调用。
+fn service_body(rx: Receiver<cladm_win::service::ServiceEvent>) {
+    use cladm_win::service::ServiceEvent;
+
+    let paths = Paths::new(Paths::default_root());
+    let stop = Arc::new(AtomicBool::new(false));
+    let hub = match build_hub(&paths, None, stop.clone()) {
+        Ok(h) => Arc::new(h),
+        Err(e) => {
+            tracing::error!("初始化失败，服务无法启动: {e}");
+            return;
+        }
+    };
+
+    tracing::info!("cladm 学生机守护启动，数据目录 {}", paths.root.display());
+    hub.record(cladm_proto::Event::AgentStarted {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        seat_id: hub.seat_info().seat_id,
+    });
+
+    // 启动时先按落盘策略应用一次拦截，避免还原后策略缺失的空窗。
+    if let Err(e) = enforce::apply(&hub.config()) {
+        tracing::warn!("启动时应用游戏拦截失败: {e}");
+    }
+
+    let _threads = spawn_subsystems(&hub);
+
+    loop {
+        match rx.recv_timeout(Duration::from_millis(1000)) {
+            Ok(ServiceEvent::Stop)
+            | Ok(ServiceEvent::Shutdown)
+            | Ok(ServiceEvent::Preshutdown) => {
+                tracing::info!("收到停止指令");
+                break;
+            }
+            Ok(ServiceEvent::SessionChange { reason, session_id }) => {
+                tracing::info!("会话变化 reason={reason} session={session_id}");
+                supervisor::on_session_change(reason);
+            }
+            Ok(_) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if cladm_win::service::stop_requested() {
+                    break;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    hub.stop.store(true, Ordering::SeqCst);
+    hub.wake_link();
+    // 给各线程一点收尾时间；服务本就该快速退出。
+    std::thread::sleep(Duration::from_millis(400));
+    tracing::info!("cladm 学生机守护已停止");
+}
+
+fn run_foreground(paths: &Paths, teacher: Option<&str>, _verbose: bool) -> Result<()> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let hub = Arc::new(build_hub(paths, teacher, stop.clone())?);
+
+    tracing::info!("前台模式启动，数据目录 {}", paths.root.display());
+    hub.record(cladm_proto::Event::AgentStarted {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        seat_id: hub.seat_info().seat_id,
+    });
+    if let Err(e) = enforce::apply(&hub.config()) {
+        tracing::warn!("应用游戏拦截失败: {e}");
+    }
+
+    let threads = spawn_subsystems(&hub);
+    println!("cladm-studentd 前台运行中，按 Ctrl+C 结束。");
+    println!("  IPC 管道: \\\\.\\pipe\\{}", ipc::PIPE_NAME);
+    println!("  教师端  : {:?}", hub.config().teacher_addr);
+
+    // 前台模式下没有 SCM 事件，只能轮询一个永不置位的标志；
+    // 进程由 Ctrl+C / 关闭窗口结束。
+    while !stop.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    for t in threads {
+        let _ = t.join();
+    }
+    Ok(())
+}

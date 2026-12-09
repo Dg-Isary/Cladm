@@ -1,0 +1,102 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "cladm-client",
+  "version": "0.1.0",
+  "identifier": "com.cladm.client",
+  "build": {
+    "frontendDist": "../ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "config",
+        "title": "cladm 学生端配置",
+        "url": "config.html",
+        "width": 560,
+        "height": 660,
+        "resizable": true,
+        "visible": false,
+        "center": true
+      },
+      {
+        "label": "desktop",
+        "title": "cladm",
+        "url": "desktop.html",
+        "width": 286,
+        "height": 158,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": false,
+        "skipTaskbar": true,
+        "resizable": false,
+        "focus": false,
+        "shadow": false,
+        "visible": true
+      },
+      {
+        "label": "taskbar",
+        "title": "cladm-bar",
+        "url": "taskbar.html",
+        "width": 232,
+        "height": 48,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "resizable": false,
+        "focus": false,
+        "shadow": false,
+        "visible": true
+      },
+      {
+        "label": "rollcall",
+        "title": "课堂点名",
+        "url": "rollcall.html",
+        "width": 460,
+        "height": 580,
+        "center": true,
+        "alwaysOnTop": true,
+        "resizable": false,
+        "visible": false,
+        "decorations": false,
+        "skipTaskbar": false
+      },
+      {
+        "label": "dismissal",
+        "title": "下课",
+        "url": "dismissal.html",
+        "fullscreen": true,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "resizable": false,
+        "visible": false,
+        "skipTaskbar": false
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "resources": {
+      "../../target/release/cladm-studentd.exe": "cladm-studentd.exe",
+      "../../target/release/cladm-guard.exe": "cladm-guard.exe"
+    },
+    "targets": ["msi"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/icon.ico"
+    ],
+    "windows": {
+      "wix": {
+        "language": ["zh-CN"],
+        "template": "wix/main.wxs"
+      }
+    },
+    "shortDescription": "cladm 学生端悬浮条与点名界面",
+    "longDescription": "cladm 学生端悬浮条与点名界面"
+  }
+}

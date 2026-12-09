@@ -1,0 +1,19 @@
+[package]
+name = "cladm-guard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "cladm 学生端互锁守护进程"
+
+[[bin]]
+name = "cladm-guard"
+path = "src/main.rs"
+
+[dependencies]
+cladm-proto = { workspace = true }
+cladm-win = { workspace = true }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

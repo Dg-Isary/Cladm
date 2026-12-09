@@ -1,0 +1,67 @@
+// 桌面层信息板（右上角）。
+//
+// 只做展示：机号、姓名、IP、连接状态、教师文字提示。
+// 数据全部来自服务推送：`overlay` 与 `display-name`（以及 `teacher-message`）。
+
+const { event } = window.__TAURI__ ?? {};
+
+const el = {
+  seat: document.getElementById("seat"),
+  name: document.getElementById("name"),
+  ip: document.getElementById("ip"),
+  hostname: document.getElementById("hostname"),
+  dot: document.getElementById("dot"),
+  notice: document.getElementById("notice"),
+};
+
+let noticeTimer = null;
+
+function setText(node, value, fallback = "—") {
+  if (!node) return;
+  const v = value === undefined || value === null || value === "" ? fallback : String(value);
+  if (node.textContent !== v) node.textContent = v;
+}
+
+function renderSeat(seat, shortId) {
+  // 大字显示两位机号（st60 → 60）；完整名字留在提示里
+  setText(el.seat, shortId || seat?.seat_id, "--");
+  if (seat?.seat_id) el.seat.title = seat.seat_id;
+  setText(el.ip, seat?.ip, "—");
+  setText(el.hostname, seat?.hostname, "—");
+  el.dot.className = "dot " + (seat ? "ok" : "warn");
+  el.dot.title = seat ? "已连上服务" : "尚未收到服务推送";
+}
+
+function renderName(name) {
+  const n = (name || "").trim();
+  if (n) {
+    el.name.textContent = n;
+    el.name.classList.remove("pending");
+  } else {
+    el.name.textContent = "未点名";
+    el.name.classList.add("pending");
+  }
+}
+
+function showNotice(text, timeoutSecs) {
+  if (!text) return;
+  el.notice.textContent = text;
+  el.notice.hidden = false;
+  if (noticeTimer) clearTimeout(noticeTimer);
+  const ms = Math.max(3, Number(timeoutSecs) || 30) * 1000;
+  noticeTimer = setTimeout(() => {
+    el.notice.hidden = true;
+  }, ms);
+}
+
+(async () => {
+  try {
+    await event?.listen("overlay", (e) => renderSeat(e.payload?.seat ?? null, e.payload?.shortId));
+    await event?.listen("display-name", (e) => renderName(e.payload?.name));
+    await event?.listen("teacher-message", (e) =>
+      showNotice(e.payload?.text, e.payload?.timeoutSecs),
+    );
+  } catch (err) {
+    console.error("桌面层订阅失败", err);
+  }
+})();

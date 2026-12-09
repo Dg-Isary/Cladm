@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" href="data:," />
+    <title>cladm</title>
+    <link rel="stylesheet" href="desktop.css" />
+  </head>
+  <body>
+    <script src="harden.js"></script>
+    <div class="card">
+      <div class="head">
+        <span class="seat" id="seat">--</span>
+        <span class="dot" id="dot" title="与教师端的连接状态"></span>
+      </div>
+
+      <!-- 姓名：点名/教师指定后立刻显示，字号最大，学生一眼能看到 -->
+      <div class="name" id="name">未点名</div>
+
+      <div class="meta">
+        <span id="ip">—</span>
+        <span class="sep">·</span>
+        <span id="hostname">—</span>
+      </div>
+
+      <!-- 教师端下发的文字提示 -->
+      <div class="notice" id="notice" hidden></div>
+    </div>
+    <script src="desktop.js"></script>
+  </body>
+</html>

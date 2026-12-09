@@ -1,0 +1,25 @@
+[package]
+name = "cladm-teach"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "cladm 教师端控制台"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+cladm-proto = { workspace = true }
+cladm-win = { workspace = true }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+tauri = { version = "2", features = [] }
+webview2-com = "0.39"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]

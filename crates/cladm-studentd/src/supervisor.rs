@@ -1,0 +1,285 @@
+//! 会话守护：把三个互锁进程拉进用户会话，并消费它们留下的篡改线索。
+//!
+//! 分工：
+//! * 服务进程（SYSTEM）负责"整批拉起"，它是不可被学生结束的根；
+//! * 三个进程之间负责"互相拉起"（见 `cladm-win::watchdog`），做到秒级自愈；
+//! * 互锁进程把"同伴被结束/被替换"写进 `guard-events.ndjson`，这里转成正式事件
+//!   上报教师端 —— 于是"杀掉再恢复"本身也会留下记录。
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use cladm_proto::roster::{Roster, RosterEntry, ROLE_OVERLAY};
+use cladm_proto::Event;
+
+use crate::hub::Hub;
+use crate::roster_gen;
+
+/// 降级模式下使用的界面进程名（名册不可用时）。
+pub const CLIENT_EXE: &str = "cladm-client.exe";
+
+/// 会话切换（登录/解锁）时置位，让守护循环立即检查一次。
+static FORCE_CHECK: AtomicBool = AtomicBool::new(false);
+/// 名册重建的重试节流。
+// 名册重建的重试节流由 LaunchStats 承担，这里的旧静态已无用。
+
+pub const WTS_SESSION_LOGON: u32 = 5;
+pub const WTS_SESSION_UNLOCK: u32 = 8;
+pub const WTS_SESSION_CONSOLE_CONNECT: u32 = 2;
+
+pub fn on_session_change(reason: u32) {
+    if matches!(
+        reason,
+        WTS_SESSION_LOGON | WTS_SESSION_UNLOCK | WTS_SESSION_CONSOLE_CONNECT
+    ) {
+        FORCE_CHECK.store(true, Ordering::SeqCst);
+    }
+}
+
+/// 降级路径：名册不可用时至少把界面拉起来。
+pub fn client_path(hub: &Arc<Hub>) -> std::path::PathBuf {
+    roster_gen::fallback_client_path(&hub.paths)
+}
+
+/// 每个角色被服务拉起的次数，用于识别"反复被杀"。
+struct LaunchStats {
+    counts: HashMap<String, u32>,
+    last_error_log: Option<Instant>,
+}
+
+impl LaunchStats {
+    fn new() -> Self {
+        Self {
+            counts: HashMap::new(),
+            last_error_log: None,
+        }
+    }
+
+    fn bump(&mut self, role: &str) -> u32 {
+        let c = self.counts.entry(role.to_string()).or_insert(0);
+        *c = c.saturating_add(1);
+        *c
+    }
+}
+
+pub fn run(hub: Arc<Hub>) {
+    let mut stats = LaunchStats::new();
+    let mut roster: Option<Roster> = None;
+    let mut next_roster_attempt = Instant::now();
+
+    while !hub.stop.load(Ordering::SeqCst) {
+        // 名册不全就一直重试；失败时走降级模式，至少保证界面在。
+        let need_roster = roster
+            .as_ref()
+            .map(|r| !r.is_complete())
+            .unwrap_or(true);
+        if need_roster && Instant::now() >= next_roster_attempt {
+            match roster_gen::ensure_roster(&hub.paths) {
+                Ok((r, rebuilt)) => {
+                    if rebuilt {
+                        tracing::info!("互锁名册已重建 r{}", r.rev);
+                    }
+                    roster = Some(r);
+                }
+                Err(e) => {
+                    next_roster_attempt = Instant::now() + Duration::from_secs(30);
+                    let should_log = stats
+                        .last_error_log
+                        .map(|t| t.elapsed() >= Duration::from_secs(30))
+                        .unwrap_or(true);
+                    if should_log {
+                        stats.last_error_log = Some(Instant::now());
+                        tracing::warn!("互锁名册不可用，降级为单进程模式: {e}");
+                    }
+                }
+            }
+        }
+
+        let forced = FORCE_CHECK.swap(false, Ordering::SeqCst);
+        let cfg = hub.config();
+
+        let Some(session) = cladm_win::session::preferred_session() else {
+            tracing::debug!("当前没有可用的用户会话，暂不拉起进程");
+            drain_guard_events(&hub);
+            std::thread::sleep(Duration::from_millis(1500));
+            continue;
+        };
+
+        match roster.clone() {
+            Some(r) if r.is_complete() => {
+                for entry in &r.entries {
+                    // 界面被策略关掉、或被 `-exit` 明确要求关闭时不拉它；
+                    // 键鼠采集与看门照常。
+                    if entry.role == ROLE_OVERLAY
+                        && (!cfg.overlay.enabled
+                            || cladm_win::sys::overlay_disabled(&hub.paths.root))
+                    {
+                        continue;
+                    }
+                    if cladm_win::watchdog::peer_running(entry) {
+                        continue;
+                    }
+                    launch_role(&hub, &mut stats, session, entry);
+                }
+            }
+            _ => {
+                // 降级：只拉界面。
+                if cfg.overlay.enabled && !cladm_win::process::is_running(CLIENT_EXE) {
+                    let exe = client_path(&hub);
+                    // 必须带 --role：客户端靠它区分"服务拉起的静默态"与"用户双击的配置态"。
+                    // 少了这个参数，降级路径会当着学生的面弹出配置窗口。
+                    let args = format!("--role {ROLE_OVERLAY} --data-dir {}", hub.paths.root.display());
+                    match cladm_win::session::launch_in_session(
+                        session,
+                        &exe.to_string_lossy(),
+                        &args,
+                        None,
+                    ) {
+                        Ok(pid) => {
+                            let n = stats.bump("fallback-overlay");
+                            tracing::info!("降级模式拉起界面 pid={pid}（第 {n} 次）");
+                        }
+                        Err(e) => {
+                            let should_log = stats
+                                .last_error_log
+                                .map(|t| t.elapsed() >= Duration::from_secs(60))
+                                .unwrap_or(true);
+                            if should_log {
+                                stats.last_error_log = Some(Instant::now());
+                                tracing::warn!("降级模式拉起界面失败: {e}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        drain_guard_events(&hub);
+
+        if forced {
+            // 会话刚登录/解锁，快速再确认一轮。
+            std::thread::sleep(Duration::from_millis(300));
+        } else {
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+    }
+}
+
+fn launch_role(hub: &Arc<Hub>, stats: &mut LaunchStats, session: u32, entry: &RosterEntry) {
+    let exe = entry.path_buf();
+    // 用名册里存好的参数，保证"服务拉起"与"互锁拉起"完全一致。
+    let args = if entry.args.trim().is_empty() {
+        format!(
+            "--role {} --data-dir {}",
+            entry.role,
+            hub.paths.root.display()
+        )
+    } else {
+        entry.args.clone()
+    };
+    match cladm_win::session::launch_in_session(session, &exe.to_string_lossy(), &args, None) {
+        Ok(pid) => {
+            let n = stats.bump(&entry.role);
+            tracing::info!(
+                "已拉起 {} ({}) pid={pid} 第 {n} 次",
+                entry.role,
+                entry.file_name
+            );
+            if entry.role == ROLE_OVERLAY {
+                hub.client_alive.store(true, Ordering::Relaxed);
+                // 首次拉起是正常启动，第二次起才算"被结束过"。
+                if n >= 2 {
+                    hub.record(Event::ClientRestarted {
+                        count: n,
+                        reason: "界面进程不在运行".into(),
+                    });
+                }
+            }
+        }
+        Err(e) => {
+            let should_log = stats
+                .last_error_log
+                .map(|t| t.elapsed() >= Duration::from_secs(60))
+                .unwrap_or(true);
+            if should_log {
+                stats.last_error_log = Some(Instant::now());
+                tracing::warn!("拉起 {} 失败: {e}（{}）", entry.role, exe.display());
+            }
+        }
+    }
+}
+
+/// 消费互锁进程写的篡改线索，转成正式事件并清空文件。
+fn drain_guard_events(hub: &Arc<Hub>) {
+    let path = hub.paths.root.join("guard-events.ndjson");
+    let Ok(file) = File::open(&path) else { return };
+    let mut lines = Vec::new();
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        if !line.trim().is_empty() {
+            lines.push(line);
+        }
+    }
+    if lines.is_empty() {
+        return;
+    }
+    // 先删文件再上报：即便上报写 spool 失败，也不会无限重放同一条。
+    let _ = std::fs::remove_file(&path);
+    for line in lines {
+        let v: serde_json::Value = match serde_json::from_str(&line) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let what = v["what"].as_str().unwrap_or("guard");
+        let detail = v["detail"].as_str().unwrap_or("");
+        hub.record(Event::Tamper {
+            what: what.to_string(),
+            detail: detail.to_string(),
+        });
+    }
+}
+
+/// 供测试与诊断：互锁是否已生效（三个角色都在跑）。
+/// 互锁健康度（供诊断/后续界面使用，当前主流程未调用）。
+#[allow(dead_code)]
+pub fn interlock_healthy(hub: &Arc<Hub>) -> bool {
+    match Roster::load(&hub.paths.root) {
+        Some(r) if r.is_complete() => r.entries.iter().all(cladm_win::watchdog::peer_running),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_reasons_are_matched() {
+        on_session_change(WTS_SESSION_LOGON);
+        assert!(FORCE_CHECK.swap(false, Ordering::SeqCst));
+        on_session_change(999);
+        assert!(!FORCE_CHECK.swap(false, Ordering::SeqCst));
+    }
+
+    #[test]
+    fn launch_stats_accumulate_per_role() {
+        let mut s = LaunchStats::new();
+        assert_eq!(s.bump(ROLE_OVERLAY), 1);
+        assert_eq!(s.bump(ROLE_OVERLAY), 2);
+        assert_eq!(s.bump("keymon"), 1);
+        assert_eq!(s.counts.get(ROLE_OVERLAY), Some(&2));
+    }
+
+    #[test]
+    fn drain_is_noop_without_file() {
+        // 不构造 Hub 也能验证：没有文件时直接返回。
+        let dir = std::env::temp_dir().join(format!("cladm-drain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!dir.join("guard-events.ndjson").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "学生端悬浮条默认能力：仅需核心事件与自定义命令",
+  "windows": ["config", "desktop", "taskbar", "rollcall", "dismissal"],
+  "permissions": ["core:default"]
+}

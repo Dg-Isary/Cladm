@@ -1,0 +1,466 @@
+//! 服务内部的共享状态：策略、spool、座位身份、实时链路状态。
+//!
+//! 所有子系统（断网监测、极域守护、游戏拦截、IPC、教师链路）都通过这里
+//! 记录事件，避免各自持有一份 spool 或互相直接调用。
+
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use cladm_proto::{
+    encode_line, AgentConfig, AgentMsg, Event, Heartbeat, LinkState, RollMode, SeatInfo,
+};
+use cladm_win::netinfo::LinkSnapshot;
+
+use crate::config::Paths;
+use crate::spool::Spool;
+
+pub struct Hub {
+    pub paths: Paths,
+    /// 当前生效策略。教师端下发后整体替换。
+    pub cfg: RwLock<AgentConfig>,
+    pub spool: Spool,
+    /// 服务停止信号，所有循环都应该轮询它。
+    pub stop: Arc<AtomicBool>,
+    pub seat: RwLock<SeatInfo>,
+
+    // ---- 实时状态（心跳用）----
+    pub eclass_alive: AtomicBool,
+    pub client_alive: AtomicBool,
+    pub teacher_connected: AtomicBool,
+    pub config_rev: AtomicU64,
+    pub started_at: Instant,
+
+    // ---- 断网判定 ----
+    pub link: Mutex<LinkSnapshot>,
+    /// 最近一次与教师端成功交互的时间（用于判定 NoTeacher）。
+    pub last_teacher_ok: Mutex<Option<Instant>>,
+
+    // ---- 唤醒教师链路立即发送 ----
+    wake: Mutex<bool>,
+    cond: Condvar,
+
+    /// 配置版本号，IPC 用它推送「策略已更新」。
+    pub ipc_epoch: AtomicU32,
+    seq: AtomicU64,
+
+    // ---- 点名 ----
+    /// 本座位当前显示的姓名（点名结果或教师手写）。
+    pub display_name: RwLock<Option<String>>,
+    /// 正在进行的点名场次与其弹窗形态；`None` 表示没有点名在跑。
+    pub active_rollcall: Mutex<Option<(u64, RollMode)>>,
+    /// 正在排队的下课场次与它的取消令牌。
+    pub active_dismissal: Mutex<Option<(u64, Arc<std::sync::atomic::AtomicBool>)>>,
+}
+
+use std::sync::Arc;
+
+impl Hub {
+    pub fn new(paths: Paths, cfg: AgentConfig, spool: Spool, stop: Arc<AtomicBool>) -> Self {
+        let seat = resolve_seat(&cfg);
+        let rev = cfg.rev;
+        Self {
+            paths,
+            cfg: RwLock::new(cfg),
+            spool,
+            stop,
+            seat: RwLock::new(seat),
+            eclass_alive: AtomicBool::new(false),
+            client_alive: AtomicBool::new(false),
+            teacher_connected: AtomicBool::new(false),
+            config_rev: AtomicU64::new(rev),
+            started_at: Instant::now(),
+            link: Mutex::new(LinkSnapshot::default()),
+            last_teacher_ok: Mutex::new(None),
+            wake: Mutex::new(false),
+            cond: Condvar::new(),
+            ipc_epoch: AtomicU32::new(0),
+            seq: AtomicU64::new(0),
+            display_name: RwLock::new(None),
+            active_rollcall: Mutex::new(None),
+            active_dismissal: Mutex::new(None),
+        }
+    }
+
+    pub fn config(&self) -> AgentConfig {
+        self.cfg.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// 整体替换策略，返回是否有变化。
+    pub fn set_config(&self, new: AgentConfig) -> bool {
+        let new = new.normalized();
+        let changed = {
+            let cur = self.cfg.read().unwrap_or_else(|p| p.into_inner());
+            serde_json::to_string(&*cur).ok() != serde_json::to_string(&new).ok()
+        };
+        if changed {
+            *self.cfg.write().unwrap_or_else(|p| p.into_inner()) = new.clone();
+            self.config_rev.store(new.rev, Ordering::SeqCst);
+            // 座位号可能被教师端重新指定
+            let seat = resolve_seat(&new);
+            *self.seat.write().unwrap_or_else(|p| p.into_inner()) = seat;
+            self.ipc_epoch.fetch_add(1, Ordering::SeqCst);
+            self.wake_link();
+        }
+        changed
+    }
+
+    pub fn seat_info(&self) -> SeatInfo {
+        self.seat.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// 记录一条事件：先落 spool（断网也不丢），再唤醒链路立即发送。
+    pub fn record(&self, event: Event) {
+        let msg = AgentMsg::Event { event };
+        if let Err(e) = self.spool.append(&msg) {
+            tracing::error!("写入 spool 失败: {e}");
+        }
+        self.wake_link();
+    }
+
+    /// 记录非事件类消息（浏览记录等）。
+    #[allow(dead_code)]
+    pub fn record_msg(&self, msg: AgentMsg) {
+        if let Err(e) = self.spool.append(&msg) {
+            tracing::error!("写入 spool 失败: {e}");
+        }
+        self.wake_link();
+    }
+
+    /// 有人往 spool 里写了东西，通知链路线程别再等。
+    pub fn wake_link(&self) {
+        if let Ok(mut w) = self.wake.lock() {
+            *w = true;
+            self.cond.notify_all();
+        }
+    }
+
+    /// 等待一次唤醒或超时。返回 true 表示有新数据。
+    pub fn wait_for_work(&self, timeout: Duration) -> bool {
+        let guard = self.wake.lock().unwrap_or_else(|p| p.into_inner());
+        let (mut guard, _) = self
+            .cond
+            .wait_timeout_while(guard, timeout, |w| !*w)
+            .unwrap_or_else(|p| p.into_inner());
+        let had = *guard;
+        *guard = false;
+        had
+    }
+
+    pub fn mark_teacher_ok(&self) {
+        *self.last_teacher_ok.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+    }
+
+    /// 与教师端失联了多久；`None` 表示从未成功过。
+    pub fn teacher_lost_for(&self) -> Option<Duration> {
+        self.last_teacher_ok
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .map(|t| t.elapsed())
+    }
+
+    /// 综合三路证据得出对外展示的链路状态。
+    ///
+    /// 优先级：介质断开 > 网关不可达 > 连不上教师端 > 正常。
+    /// 这个顺序反映“问题离本机多远”，越靠前越确定是学生侧问题。
+    pub fn current_link_state(&self) -> LinkState {
+        let snap = self.link.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if !snap.media_ok() {
+            if !snap.media_connected || !snap.oper_up {
+                return LinkState::NoCable;
+            }
+            return LinkState::NoGateway;
+        }
+        if snap.gateway_reachable == Some(false) {
+            return LinkState::NoGateway;
+        }
+        let cfg = self.config();
+        if cfg.net.probe_teacher {
+            match self.teacher_lost_for() {
+                Some(d) if d > Duration::from_secs(20) => return LinkState::NoTeacher,
+                _ => {}
+            }
+        }
+        LinkState::Up
+    }
+
+    /// 采集一份心跳。
+    pub fn heartbeat(&self) -> Heartbeat {
+        let cfg = self.config();
+        Heartbeat {
+            ts_ms: crate::config::now_ms(),
+            seq: self.seq.fetch_add(1, Ordering::Relaxed),
+            link: self.current_link_state(),
+            uptime_secs: self.started_at.elapsed().as_secs(),
+            eclass_alive: self.eclass_alive.load(Ordering::Relaxed),
+            block_enabled: cfg.block.enabled,
+            pending_spool: self.spool.pending_records(),
+            client_alive: self.client_alive.load(Ordering::Relaxed),
+            config_rev: self.config_rev.load(Ordering::Relaxed),
+        }
+    }
+
+    /// 编码一条消息为线上行。
+    #[allow(dead_code)]
+    pub fn encode(&self, msg: &AgentMsg) -> Vec<u8> {
+        encode_line(msg)
+    }
+
+    // ---- 点名状态 ----
+
+    pub fn display_name(&self) -> Option<String> {
+        self.display_name
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// 设置（或清除）本座位显示的姓名，返回是否真的变了。
+    pub fn set_display_name(&self, name: Option<String>) -> bool {
+        let next = name
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty());
+        let mut cur = self.display_name.write().unwrap_or_else(|p| p.into_inner());
+        if *cur == next {
+            return false;
+        }
+        *cur = next;
+        drop(cur);
+        self.ipc_epoch.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
+    pub fn begin_rollcall(&self, session_id: u64, mode: RollMode) {
+        *self.active_rollcall.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some((session_id, mode));
+    }
+
+    pub fn end_rollcall(&self) {
+        *self.active_rollcall.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    /// 校验场次很重要：学生可能拖到下一场点名才点，迟到的选择不该算数。
+    pub fn rollcall_active(&self, session_id: u64) -> bool {
+        self.active_rollcall
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .map(|(id, _)| id == session_id)
+            .unwrap_or(false)
+    }
+
+    /// 当前场次的弹窗形态。
+    pub fn rollcall_mode(&self, session_id: u64) -> Option<RollMode> {
+        self.active_rollcall
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .filter(|(id, _)| *id == session_id)
+            .map(|(_, m)| m)
+    }
+
+    // ---- 下课（冒泡式关机/重启）----
+
+    /// 登记一个新的下课场次，返回它的取消令牌。
+    ///
+    /// 重复下发会顶替上一场（并取消它），避免两场计时器互相干扰。
+    pub fn begin_dismissal(
+        &self,
+        session_id: u64,
+    ) -> Arc<std::sync::atomic::AtomicBool> {
+        let token = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut slot = self
+            .active_dismissal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some((_, old)) = slot.take() {
+            old.store(true, Ordering::SeqCst);
+        }
+        *slot = Some((session_id, token.clone()));
+        token
+    }
+
+    pub fn dismissal_session(&self) -> Option<u64> {
+        self.active_dismissal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|(id, _)| *id)
+    }
+
+    /// 取消指定场次；返回是否确实取消了一个正在跑的场次。
+    pub fn cancel_dismissal(&self, session_id: u64) -> bool {
+        let mut slot = self
+            .active_dismissal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        match slot.as_ref() {
+            Some((id, token)) if *id == session_id => {
+                token.store(true, Ordering::SeqCst);
+                *slot = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// 计时器正常跑完后清理登记（仅当仍是本场）。
+    pub fn clear_dismissal(&self, session_id: u64) {
+        let mut slot = self
+            .active_dismissal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if slot.as_ref().map(|(id, _)| *id) == Some(session_id) {
+            *slot = None;
+        }
+    }
+}
+
+/// 解析座位号：策略覆盖 > 主机名。
+fn resolve_seat(cfg: &AgentConfig) -> SeatInfo {
+    let hostname = cladm_win::sys::computer_name();
+    let seat_id = cfg
+        .seat_id_override
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| hostname.clone());
+    let ip = cladm_win::netinfo::primary_ipv4()
+        .map(|i| i.to_string())
+        .unwrap_or_default();
+    SeatInfo {
+        seat_id,
+        hostname,
+        ip,
+        mac: cladm_win::netinfo::primary_mac(),
+        user: cladm_win::sys::user_name(),
+        os: cladm_win::sys::os_description(),
+        agent_version: env!("CARGO_PKG_VERSION").to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::default_config;
+
+    fn test_hub() -> (Hub, std::path::PathBuf) {
+        // 每个测试用独立目录：测试默认并行跑，共用路径会互相删文件。
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cladm-hub-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths::new(&dir);
+        paths.ensure().unwrap();
+        let spool = Spool::open(&dir).unwrap();
+        let hub = Hub::new(
+            paths,
+            default_config(),
+            spool,
+            Arc::new(AtomicBool::new(false)),
+        );
+        (hub, dir)
+    }
+
+    #[test]
+    fn seat_falls_back_to_hostname() {
+        let (hub, dir) = test_hub();
+        let seat = hub.seat_info();
+        assert!(!seat.seat_id.is_empty());
+        assert_eq!(seat.seat_id, seat.hostname);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn override_changes_seat_id() {
+        let (hub, dir) = test_hub();
+        let mut cfg = default_config();
+        cfg.seat_id_override = Some("st07".into());
+        assert!(hub.set_config(cfg));
+        assert_eq!(hub.seat_info().seat_id, "st07");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_lands_in_spool() {
+        let (hub, dir) = test_hub();
+        hub.record(Event::AgentStarted {
+            version: "0.1.0".into(),
+            seat_id: "st01".into(),
+        });
+        assert!(hub.spool.pending_bytes() > 0);
+        let (_, msgs) = hub.spool.read_pending(10).unwrap();
+        assert_eq!(msgs.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn link_state_prioritises_cable_over_teacher() {
+        let (hub, dir) = test_hub();
+        {
+            let mut l = hub.link.lock().unwrap();
+            l.has_route = false;
+            l.media_connected = false;
+            l.oper_up = false;
+        }
+        assert_eq!(hub.current_link_state(), LinkState::NoCable);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_config_detects_no_change() {
+        let (hub, dir) = test_hub();
+        let same = default_config();
+        assert!(!hub.set_config(same), "同样的策略不应报告变化");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollcall_session_lifecycle() {
+        let (hub, dir) = test_hub();
+        assert!(!hub.rollcall_active(1));
+
+        hub.begin_rollcall(1, RollMode::Typed);
+        assert!(hub.rollcall_active(1));
+        assert_eq!(hub.rollcall_mode(1), Some(RollMode::Typed));
+        // 别的场次不应被当成活跃
+        assert!(!hub.rollcall_active(2));
+        assert_eq!(hub.rollcall_mode(2), None);
+
+        hub.end_rollcall();
+        assert!(!hub.rollcall_active(1));
+        assert_eq!(hub.rollcall_mode(1), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn display_name_set_trim_and_clear() {
+        let (hub, dir) = test_hub();
+        assert_eq!(hub.display_name(), None);
+
+        assert!(hub.set_display_name(Some("  张三 ".into())));
+        assert_eq!(hub.display_name().as_deref(), Some("张三"));
+
+        // 去空白后相同：不算变化，避免重复推送
+        assert!(!hub.set_display_name(Some("张三  ".into())));
+
+        // 纯空白等同于清除
+        assert!(hub.set_display_name(Some("   ".into())));
+        assert_eq!(hub.display_name(), None);
+
+        assert!(hub.set_display_name(Some("李四".into())));
+        assert!(hub.set_display_name(None));
+        assert_eq!(hub.display_name(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clearing_empty_name_is_not_a_change() {
+        let (hub, dir) = test_hub();
+        assert!(!hub.set_display_name(None), "本来就没有名字，清除不算变化");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

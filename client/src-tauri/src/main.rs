@@ -1,0 +1,540 @@
+//! 学生端窗口层（`cladm-client`）。
+//!
+//! 两个窗口，位置都是老师指定的：
+//!
+//! * **`desktop`** —— 挂到壁纸层（WorkerW），屏幕**右上角**，在图标下面、
+//!   壁纸上面；按 Win+D 不会被隐藏。显示机号、姓名、IP、连接状态，
+//!   以及教师端下发的文字提示。
+//! * **`taskbar`** —— 贴在任务栏**右端**，与任务栏同高。Win11 的任务栏是
+//!   XAML 合成，第三方窗口无法成为它的真子窗口，所以这里做的是"贴边停靠 +
+//!   持续跟随"：任务栏一动，这个条就重新对齐。
+//!
+//! 两者都不抢焦点、不进 Alt+Tab；点名和下课各自有独立窗口。
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod bridge;
+
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::time::Duration;
+
+use cladm_proto::ipc::ClientToService;
+use cladm_proto::roster::{Roster, ROLE_OVERLAY};
+use cladm_proto::RollMode;
+use tauri::Manager;
+
+/// 桌面层信息板尺寸（右上角）。
+const DESKTOP_W: i32 = 286;
+const DESKTOP_H: i32 = 158;
+/// 距屏幕右/上边缘的留白。
+const DESKTOP_MARGIN: i32 = 18;
+
+/// 任务栏停靠条尺寸。
+const TASKBAR_W: i32 = 232;
+const TASKBAR_MARGIN_RIGHT: i32 = 12;
+
+fn arg_value(name: &str) -> Option<String> {
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        if a == name {
+            return args.next();
+        }
+        if let Some(v) = a.strip_prefix(&format!("{name}=")) {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+fn programdata_cladm() -> PathBuf {
+    std::env::var("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(r"C:\ProgramData"))
+        .join("cladm")
+}
+
+/// 解析数据目录。
+///
+/// 必须和安装脚本一致：装的时候用 `D:\cladm-data`，那 `-exit` 就必须找到同一个目录，
+/// 否则标记写到别处，运行中的实例根本看不到（这就是"命令退出失败"的原因）。
+fn data_dir() -> PathBuf {
+    if let Some(v) = arg_value("--data-dir") {
+        return PathBuf::from(v);
+    }
+    let candidates = [PathBuf::from(r"D:\cladm-data"), programdata_cladm()];
+    for c in &candidates {
+        if c.join("roster.json").exists()
+            || c.join("config.json").exists()
+            || c.join("overlay.off").exists()
+        {
+            return c.clone();
+        }
+    }
+    if std::path::Path::new(r"D:\").exists() {
+        PathBuf::from(r"D:\cladm-data")
+    } else {
+        programdata_cladm()
+    }
+}
+
+/// 点名窗口加载完后问一次当前场次，避免错过启动时的事件。
+#[tauri::command]
+fn rollcall_state(app: tauri::AppHandle) -> Option<serde_json::Value> {
+    let b = app.state::<Arc<bridge::Bridge>>();
+    b.pending_rollcall().map(|(session_id, mode, names)| {
+        serde_json::json!({ "sessionId": session_id, "names": names, "mode": mode })
+    })
+}
+
+/// 学生提交了姓名（点选或手写）。
+#[tauri::command]
+fn pick_name(app: tauri::AppHandle, session_id: u64, name: String) -> Result<(), String> {
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return Err("姓名不能为空".into());
+    }
+    let b = app.state::<Arc<bridge::Bridge>>();
+    let (mode, matched) = match b.pending_rollcall() {
+        Some((id, mode, names)) if id == session_id => {
+            let matched = mode == RollMode::Pick || names.iter().any(|n| n == &name);
+            (mode, matched)
+        }
+        _ => (RollMode::Pick, true),
+    };
+    b.send(&ClientToService::RollPick {
+        session_id,
+        name,
+        mode,
+        matched,
+    });
+    b.clear_pending_rollcall();
+    if let Some(w) = app.get_webview_window("rollcall") {
+        let _ = w.hide();
+    }
+    Ok(())
+}
+
+/// 学生关掉了弹窗但没选 —— 这是一条"没点到"的线索，要上报。
+#[tauri::command]
+fn dismiss_rollcall(app: tauri::AppHandle, session_id: u64) -> Result<(), String> {
+    let b = app.state::<Arc<bridge::Bridge>>();
+    b.send(&ClientToService::RollDismiss { session_id });
+    b.clear_pending_rollcall();
+    if let Some(w) = app.get_webview_window("rollcall") {
+        let _ = w.hide();
+    }
+    Ok(())
+}
+
+/// 下课窗口晚于事件就绪时问一次当前状态。
+#[tauri::command]
+fn dismissal_state(app: tauri::AppHandle) -> Option<bridge::DismissalInfo> {
+    let b = app.state::<Arc<bridge::Bridge>>();
+    b.pending_dismissal()
+}
+
+/// 加入三进程互锁：本进程负责把 keymon / watch 拉回来。
+fn start_interlock(dir: PathBuf) {
+    let Some(roster) = Roster::load(&dir) else {
+        tracing::info!("没有互锁名册，本进程不参与互锁（等待服务生成）");
+        return;
+    };
+    if !roster.is_complete() {
+        tracing::warn!("互锁名册不完整，本进程不参与互锁");
+        return;
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    std::thread::Builder::new()
+        .name("cladm-mesh-overlay".into())
+        .spawn(move || {
+            cladm_win::watchdog::run_mesh(roster, ROLE_OVERLAY.to_string(), dir, stop);
+        })
+        .ok();
+}
+
+// ---------------------------------------------------------------------------
+// 配置模式（手动双击时）用的命令
+// ---------------------------------------------------------------------------
+
+fn seat_id_of(cfg: &cladm_proto::AgentConfig) -> String {
+    cfg.seat_id_override
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            std::env::var("COMPUTERNAME").unwrap_or_else(|_| "unknown".to_string())
+        })
+}
+
+#[tauri::command]
+fn cfg_state() -> serde_json::Value {
+    let dir = data_dir();
+    let cfg = read_local_config(&dir);
+    serde_json::json!({
+        "seatId": seat_id_of(&cfg),
+        "dataDir": dir.to_string_lossy(),
+        "configPath": dir.join("config.json").to_string_lossy(),
+        "teacherAddr": cfg.teacher_addr,
+        "managed": std::env::args().any(|a| a == "--role"),
+    })
+}
+
+/// 广播发现教师端，返回所有应答。
+#[tauri::command]
+fn cfg_discover() -> Vec<String> {
+    cladm_win::discover::find_once_verbose(Duration::from_millis(1500)).1
+}
+
+/// 测试能否连上教师端（不给地址就先自动发现）。
+#[tauri::command]
+fn cfg_test(addr: Option<String>) -> Result<String, String> {
+    use std::net::{TcpStream, ToSocketAddrs};
+
+    let target = match addr {
+        Some(a) if !a.trim().is_empty() => a.trim().to_string(),
+        _ => cladm_win::discover::find_once_verbose(Duration::from_millis(1500))
+            .0
+            .ok_or_else(|| "没有发现教师端应答".to_string())?,
+    };
+    let addrs: Vec<_> = target
+        .to_socket_addrs()
+        .map_err(|e| format!("地址解析失败 {target}: {e}"))?
+        .collect();
+    for a in addrs {
+        if TcpStream::connect_timeout(&a, Duration::from_secs(3)).is_ok() {
+            return Ok(format!("连接成功：{a}"));
+        }
+    }
+    Err(format!("连不上 {target}（教师端没起，或不在同一网段）"))
+}
+
+#[tauri::command]
+fn cfg_save(teacher_addr: Option<String>) -> Result<String, String> {
+    let dir = data_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let mut cfg = read_local_config(&dir);
+    cfg.teacher_addr = teacher_addr.and_then(|a| {
+        let t = a.trim().to_string();
+        if t.is_empty() {
+            None
+        } else {
+            Some(t)
+        }
+    });
+    let cfg = cfg.normalized();
+    let path = dir.join("config.json");
+    let body = serde_json::to_vec_pretty(&cfg).map_err(|e| e.to_string())?;
+    std::fs::write(&path, body).map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn cfg_service() -> String {
+    match cladm_win::service::query_state() {
+        Ok(s) => format!("cladm-studentd 服务状态：{s:?}"),
+        Err(e) => format!(
+            "无法查询服务状态：{e}\n可能尚未安装。以管理员身份运行：\n  cladm-studentd.exe --install"
+        ),
+    }
+}
+
+/// 关掉 WebView2 自带的右键菜单与开发者工具。
+///
+/// 为什么 JS 挡不住：那个菜单是 WebView2 **宿主层**的功能（刷新/另存为/检查），
+/// 不是页面里的 `contextmenu` 事件产物，页面里 `preventDefault()` 对它无效。
+/// 必须通过 COM 设置 `AreDefaultContextMenusEnabled = false`。
+fn harden_webview(w: &tauri::WebviewWindow) {
+    let _ = w.with_webview(|wv| {
+        let controller = wv.controller();
+        // SAFETY: controller 由 Tauri 持有且此刻有效；只做设置读取与写入。
+        let core = match unsafe { controller.CoreWebView2() } {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        let settings = match unsafe { core.Settings() } {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let _ = unsafe { settings.SetAreDefaultContextMenusEnabled(false) };
+        let _ = unsafe { settings.SetAreDevToolsEnabled(false) };
+    });
+}
+/// 找到同目录下的服务程序。
+fn service_exe() -> Result<std::path::PathBuf, String> {
+    let dir = std::env::current_exe()
+        .map_err(|e| e.to_string())?
+        .parent()
+        .map(|p| p.to_path_buf())
+        .ok_or_else(|| "拿不到程序目录".to_string())?;
+    let exe = dir.join("cladm-studentd.exe");
+    if !exe.exists() {
+        return Err(format!(
+            "找不到 cladm-studentd.exe（应与本程序在同一目录：{}）",
+            dir.display()
+        ));
+    }
+    Ok(exe)
+}
+
+/// 以管理员身份安装/修复服务（弹 UAC）。
+#[tauri::command]
+fn cfg_service_install() -> Result<String, String> {
+    let exe = service_exe()?;
+    let dir = data_dir();
+    let args = format!("--install --data-dir \"{}\"", dir.display());
+    cladm_win::sys::run_elevated(&exe.to_string_lossy(), &args).map_err(|e| e.to_string())?;
+    Ok("已发起提权安装，请在 UAC 提示里点「是」。装好后回到这里点「启动服务」。".into())
+}
+
+/// 以管理员身份启动服务（弹 UAC）。
+#[tauri::command]
+fn cfg_service_start() -> Result<String, String> {
+    let exe = service_exe()?;
+    cladm_win::sys::run_elevated(&exe.to_string_lossy(), "--start").map_err(|e| e.to_string())?;
+    Ok("已发起提权启动，请在 UAC 提示里点「是」。几秒后悬浮条与任务栏条应出现。".into())
+}
+
+/// 打开数据目录（不提权）。
+#[tauri::command]
+fn cfg_open_data_dir() -> Result<String, String> {
+    let dir = data_dir();
+    cladm_win::sys::open_folder(&dir.to_string_lossy()).map_err(|e| e.to_string())?;
+    Ok(dir.to_string_lossy().to_string())
+}
+
+/// 命令行开关：是否要求关闭/恢复界面。
+///
+/// `cladm-client.exe -exit`   → 关闭界面（并阻止服务与互锁把它拉回来）
+/// `cladm-client.exe -resume` → 恢复界面
+///
+/// 用参数而不是 UI：界面本身是给学生看的，不该有"关掉监控"的按钮。
+fn exit_request() -> Option<bool> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let has = |name: &str| args.iter().any(|a| a == name);
+    if has("-exit") || has("--exit") {
+        Some(true)
+    } else if has("-resume") || has("--resume") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn main() {
+    let dir = data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    cladm_win::logging::init_logging(dir.join("logs"), "client", false, false, "warn");
+
+    // 命令行关闭/恢复：不初始化 Tauri，也不弹任何窗口。
+    if let Some(off) = exit_request() {
+        let dir = data_dir();
+        if off {
+            if let Err(e) = cladm_win::sys::set_overlay_disabled(&dir, true) {
+                eprintln!("写关闭标记失败（{}）：{e}", dir.display());
+            }
+            // 光立标记不够 —— 必须把已经在跑的进程结束掉。
+            let mut killed = cladm_win::process::kill_by_exe("cladm-client.exe");
+            // 互锁用的是随机名副本，名字在名册里。
+            if let Some(r) = Roster::load(&dir) {
+                if let Some(e) = r.entry(ROLE_OVERLAY) {
+                    killed.extend(cladm_win::process::kill_by_exe(&e.file_name));
+                }
+            }
+            killed.sort_unstable();
+            killed.dedup();
+            println!("已关闭界面。");
+            println!("  数据目录：{}", dir.display());
+            println!("  标记文件：{}", cladm_win::sys::overlay_flag(&dir).display());
+            if killed.is_empty() {
+                println!("  结束进程：无（可能本来就没在运行）");
+            } else {
+                println!("  结束进程：{}", killed.len());
+                for pid in &killed {
+                    println!("    pid {pid}");
+                }
+            }
+            println!("服务与互锁不会再把它拉起；恢复用 -resume。");
+        } else {
+            match cladm_win::sys::set_overlay_disabled(&dir, false) {
+                Ok(()) => println!(
+                    "已恢复界面（{}）。几秒内会被服务或互锁重新拉起。",
+                    dir.display()
+                ),
+                Err(e) => eprintln!("清除标记失败：{e}"),
+            }
+        }
+        return;
+    }
+
+    // 被 `-exit` 关闭期间，即使是服务/互锁误拉也不启动（防止绕过标记）。
+    if std::env::args().any(|a| a == "--role") && cladm_win::sys::overlay_disabled(&dir) {
+        eprintln!(
+            "界面已被 -exit 关闭。恢复：cladm-client.exe -resume（或删除 overlay.off）"
+        );
+        return;
+    }
+
+    // WebView2 缺失或缓存目录不可写时干净退出，而不是在事件循环里 panic。
+    if let Err(e) = cladm_win::sys::check_webview_ready() {
+        tracing::error!("{e}");
+        return;
+    }
+
+    let setup_dir = dir.clone();
+    tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![
+            rollcall_state,
+            pick_name,
+            dismiss_rollcall,
+            dismissal_state,
+            cfg_state,
+            cfg_discover,
+            cfg_test,
+            cfg_save,
+            cfg_service,
+            cfg_service_install,
+            cfg_service_start,
+            cfg_open_data_dir
+        ])
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            let bridge = bridge::Bridge::start(handle);
+            let cfg = read_local_config(&setup_dir);
+
+            // 有 `--role` 说明是服务拉起的后台态：静默，只显示两个信息窗口。
+            // 没有则是人手动双击 —— 这时候必须给出配置界面，而不是毫无反应。
+            let managed = std::env::args().any(|a| a == "--role");
+            if managed {
+                start_interlock(setup_dir.clone());
+            } else {
+                if let Some(w) = app.get_webview_window("config") {
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
+                tracing::info!("以配置模式启动（未带 --role）");
+            }
+
+            if managed {
+
+            // --- 桌面层信息板：右上角，挂到壁纸层 ---
+            if let Some(w) = app.get_webview_window("desktop") {
+                match w.hwnd() {
+                    Ok(h) => {
+                        let scale = w.scale_factor().unwrap_or(1.0) as f32;
+                        match cladm_win::desktop::place_desktop(
+                            h.0 as isize,
+                            DESKTOP_W,
+                            DESKTOP_H,
+                            DESKTOP_MARGIN,
+                            scale,
+                        ) {
+                            Ok(()) => tracing::info!("桌面信息板已贴到桌面层（右上角）"),
+                            Err(e) => {
+                                // 挂不上壁纸层是常态（Windows 的 DPI 限制），
+                                // 但 place_desktop 已经按物理像素把窗口摆好了、也设了穿透，
+                                // 这里**不要再定位一次** —— 之前这里用未缩放的逻辑宽度重设位置，
+                                // 结果窗口溢出屏幕右边缘（实测 3536+429 > 3840）。
+                                tracing::warn!("未能挂到壁纸层（{e}），按普通窗口显示");
+                            }
+                        }
+                    }
+                    Err(e) => tracing::warn!("拿不到桌面层窗口句柄: {e}"),
+                }
+                if !cfg.overlay.enabled {
+                    let _ = w.hide();
+                }
+            }
+
+            // --- 任务栏停靠条 ---
+            if let Some(w) = app.get_webview_window("taskbar") {
+                match w.hwnd() {
+                    Ok(h) => {
+                        let scale = w.scale_factor().unwrap_or(1.0) as f32;
+                        let ok = cladm_win::desktop::dock_to_taskbar(
+                            h.0 as isize,
+                            TASKBAR_W,
+                            TASKBAR_MARGIN_RIGHT,
+                            scale,
+                        );
+                        tracing::info!("任务栏停靠: {ok}");
+                    }
+                    Err(e) => tracing::warn!("拿不到任务栏窗口句柄: {e}"),
+                }
+                if !cfg.overlay.enabled {
+                    let _ = w.hide();
+                }
+            }
+
+            // 任务栏会移动（改分辨率、改停靠边、自动隐藏），定期重新对齐。
+            {
+                let handle = app.handle().clone();
+                let flag_dir = setup_dir.clone();
+                std::thread::Builder::new()
+                    .name("cladm-taskbar-sync".into())
+                    .spawn(move || loop {
+                        std::thread::sleep(Duration::from_secs(2));
+                        if let Some(w) = handle.get_webview_window("taskbar") {
+                            if let Ok(h) = w.hwnd() {
+                                let scale = w.scale_factor().unwrap_or(1.0) as f32;
+                                let _ = cladm_win::desktop::dock_to_taskbar(
+                                    h.0 as isize,
+                                    TASKBAR_W,
+                                    TASKBAR_MARGIN_RIGHT,
+                                    scale,
+                                );
+                            }
+                        }
+
+                        // `-exit` 立了标记就自行退出（服务与互锁不会再拉起）。
+                        if cladm_win::sys::overlay_disabled(&flag_dir) {
+                            tracing::info!("收到关闭标记，界面退出");
+                            std::process::exit(0);
+                        }
+                    })
+                    .ok();
+            }
+
+            } else {
+                // 配置模式：把两个信息窗口藏起来，只留配置窗。
+                for label in ["desktop", "taskbar"] {
+                    if let Some(w) = app.get_webview_window(label) {
+                        let _ = w.hide();
+                    }
+                }
+            }
+
+            // 关掉 WebView2 的宿主级右键菜单（页面里的 preventDefault 拦不住它）
+            for label in ["config", "desktop", "taskbar", "rollcall", "dismissal"] {
+                if let Some(w) = app.get_webview_window(label) {
+                    harden_webview(&w);
+                }
+            }
+
+            // 下课全屏窗不许关：Alt+F4 / 关闭按钮都拦掉。
+            // 真正的关机由服务执行，这里只保证提示不会被随手点掉。
+            if let Some(dw) = app.get_webview_window("dismissal") {
+                let dw2 = dw.clone();
+                let _ = dw2.set_always_on_top(true);
+                dw.on_window_event(move |event| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                    }
+                });
+            }
+
+            app.manage(bridge);
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("启动 Tauri 应用失败");
+}
+
+fn read_local_config(dir: &PathBuf) -> cladm_proto::AgentConfig {
+    let p = dir.join("config.json");
+    std::fs::read_to_string(p)
+        .ok()
+        .and_then(|s| serde_json::from_str::<cladm_proto::AgentConfig>(&s).ok())
+        .unwrap_or_default()
+        .normalized()
+}
