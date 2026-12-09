@@ -37,6 +37,8 @@ Name: "zhcn"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 Source: "{#SrcDir}\cladm-client.exe";    DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SrcDir}\cladm-studentd.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SrcDir}\cladm-guard.exe";     DestDir: "{app}"; Flags: ignoreversion
+; 启动自检工具（取代 Test0.bat），装完可直接手动跑：cladm-hc 清单.txt
+Source: "{#SrcDir}\cladm-hc.exe";        DestDir: "{app}"; Flags: ignoreversion
 ; 浏览器扩展：第一行是扩展 ID，第二行是版本；--install 读它写注册表。
 Source: "{#ExtDir}\cladm-ext.crx"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#ExtDir}\cladm-ext.id";  DestDir: "{app}"; Flags: ignoreversion

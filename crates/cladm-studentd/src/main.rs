@@ -260,6 +260,76 @@ fn install_extension(program_dir: &std::path::Path) {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_dir(name: &str) -> std::path::PathBuf {
+        // 优先放工作区：受限环境下系统临时目录可能不可写。
+        let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp");
+        let p = base.join(name);
+        if std::fs::create_dir_all(&p).is_ok() {
+            return p;
+        }
+        let p = std::env::temp_dir().join(name);
+        let _ = std::fs::create_dir_all(&p);
+        p
+    }
+
+    fn write_sidecar(dir: &std::path::Path, body: &str, with_crx: bool) {
+        let _ = std::fs::create_dir_all(dir);
+        std::fs::write(dir.join("cladm-ext.id"), body).unwrap();
+        if with_crx {
+            std::fs::write(dir.join("cladm-ext.crx"), b"Cr24").unwrap();
+        } else {
+            let _ = std::fs::remove_file(dir.join("cladm-ext.crx"));
+        }
+    }
+
+    #[test]
+    fn sidecar_parses_id_and_version() {
+        let d = test_dir("cladm-sidecar-ok");
+        write_sidecar(&d, "dndlidhnhbjljgchkomhhojpfpgncgii\n3.0\n", true);
+        let got = extension_sidecar(&d).expect("应解析成功");
+        assert_eq!(got.0, "dndlidhnhbjljgchkomhhojpfpgncgii");
+        assert_eq!(got.1, "3.0");
+    }
+
+    #[test]
+    fn sidecar_defaults_version_when_missing() {
+        let d = test_dir("cladm-sidecar-nov");
+        write_sidecar(&d, "dndlidhnhbjljgchkomhhojpfpgncgii\n", true);
+        let got = extension_sidecar(&d).expect("应解析成功");
+        assert_eq!(got.1, "1.0", "缺版本行时用默认值");
+    }
+
+    #[test]
+    fn sidecar_needs_crx_present() {
+        // 只有 ID 没有 crx：登记了也没用，必须当成"没装扩展"。
+        let d = test_dir("cladm-sidecar-nocrx");
+        write_sidecar(&d, "dndlidhnhbjljgchkomhhojpfpgncgii\n3.0\n", false);
+        assert!(extension_sidecar(&d).is_none());
+    }
+
+    #[test]
+    fn sidecar_rejects_malformed_id() {
+        // 扩展 ID 必须是 32 位 a-p；写错就宁可跳过，也不要往注册表里塞垃圾键。
+        for (name, body) in [
+            ("short", "abc\n3.0\n"),
+            ("upper", "DNDLIDHNHBJLJGCHKOMHHOJPFPGNCGII\n3.0\n"),
+            ("digits", "dndlidhnhbjljgchkomhhojpfpgncg01\n3.0\n"),
+            ("empty", "\n"),
+        ] {
+            let d = test_dir(&format!("cladm-sidecar-bad-{name}"));
+            write_sidecar(&d, body, true);
+            assert!(
+                extension_sidecar(&d).is_none(),
+                "{name} 形态的 ID 应被拒绝"
+            );
+        }
+    }
+}
+
 /// 卸载：删服务 + 清扩展注册表键 + 清拦截策略键。
 fn uninstall() -> Result<()> {
     cladm_win::service::uninstall()?;
