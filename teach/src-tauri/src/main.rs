@@ -468,6 +468,75 @@ fn has_flag(name: &str) -> bool {
 /// 防火墙规则的显示名（安装与卸载用同一个前缀）。
 const FIREWALL_RULE_NAME: &str = "cladm-teach 入站";
 
+/// 建托盘图标与菜单。返回是否建成（决定要不要拦关闭事件）。
+///
+/// 菜单两项：**显示主窗口**、**退出**。左键单击托盘图标 = 显示窗口，
+/// 右键（或系统默认）弹菜单。
+fn setup_tray(app: &tauri::App) -> bool {
+    use tauri::menu::{MenuBuilder, MenuItemBuilder};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    fn show_main(app: &tauri::AppHandle) {
+        if let Some(w) = app.get_webview_window("main") {
+            let _ = w.show();
+            let _ = w.unminimize();
+            let _ = w.set_focus();
+        }
+    }
+
+    let built = (|| -> tauri::Result<()> {
+        let show = MenuItemBuilder::with_id("show", "显示主窗口").build(app)?;
+        let quit = MenuItemBuilder::with_id("quit", "退出 cladm 教师端").build(app)?;
+        let menu = MenuBuilder::new(app).items(&[&show, &quit]).build()?;
+
+        let mut builder = TrayIconBuilder::with_id("cladm-teach-tray")
+            .tooltip("cladm 教师端（后台收数据中）")
+            .menu(&menu)
+            .show_menu_on_left_click(false)
+            .on_menu_event(|app, event| match event.id().as_ref() {
+                "show" => show_main(app),
+                "quit" => {
+                    tracing::info!("托盘菜单：退出");
+                    app.exit(0);
+                }
+                _ => {}
+            })
+            .on_tray_icon_event(|tray, event| {
+                if let TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } = event
+                {
+                    show_main(tray.app_handle());
+                }
+            });
+
+        // 托盘必须有图标；取窗口默认图标，取不到就不建托盘（宁可没有静默模式，
+        // 也不要建一个看不见也点不到的托盘）。
+        match app.default_window_icon().cloned() {
+            Some(icon) => {
+                builder = builder.icon(icon);
+            }
+            None => {
+                tracing::warn!("拿不到窗口图标，不建托盘（教师端将无法缩到托盘运行）");
+                return Ok(());
+            }
+        }
+
+        builder.build(app)?;
+        Ok(())
+    })();
+
+    match built {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!("建托盘失败（{e}），教师端将无法缩到托盘运行");
+            false
+        }
+    }
+}
+
 /// 安装期由 Inno 以管理员身份调用：按**程序**放行入站 TCP/UDP。
 ///
 /// 为什么按程序：三个端口都是协商的，按端口写规则下次启动就失效。
@@ -611,6 +680,28 @@ fn main() {
             if let Some(w) = app.get_webview_window("main") {
                 harden_webview(&w);
                 let _ = w.set_focus();
+            }
+
+            // 托盘：静默运行时教师端缩在托盘里继续收数据。
+            // 托盘建不起来时**不能**拦关闭事件 —— 否则窗口关了就没法再打开。
+            let tray_ok = setup_tray(app);
+            if tray_ok {
+                if let Some(w) = app.get_webview_window("main") {
+                    let w2 = w.clone();
+                    w.on_window_event(move |event| {
+                        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                            // 点关闭 = 缩到托盘，不是退出。真正退出走托盘菜单。
+                            api.prevent_close();
+                            let _ = w2.hide();
+                        }
+                    });
+                }
+                if has_flag("--tray") {
+                    if let Some(w) = app.get_webview_window("main") {
+                        let _ = w.hide();
+                        tracing::info!("以托盘模式启动（--tray）：窗口隐藏，后台继续收数据");
+                    }
+                }
             }
             Ok(())
         })
