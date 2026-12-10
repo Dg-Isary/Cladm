@@ -12,7 +12,10 @@ pub mod roster;
 
 pub const PROTO_VERSION: u32 = 1;
 
-/// 默认教师端监听端口。沿用旧 `student_logger` 扩展里写死的 5100，避免扩展与旧脚本失效。
+/// 手工配置 `teacher_addr` 时只写了主机、没写端口的兜底端口。
+///
+/// 正常情况下用不到：端口由教师端协商，并通过发现应答告诉学生端。
+/// 这个值只在老师手工填地址又漏了端口时生效。
 pub const DEFAULT_TEACHER_PORT: u16 = 5100;
 /// 教师端发现端口（UDP）。学生端广播询问，教师端应答。
 pub const DEFAULT_DISCOVER_PORT: u16 = 5102;
@@ -32,8 +35,6 @@ pub const EXT_CONFIG_PORT_RANGE: (u16, u16) = (5120, 5129);
 pub const EXT_CONFIG_PATH: &str = "/cladm/ext-config";
 /// 扩展上报浏览记录的路径（POST）。记录由学生端服务转进统一信道。
 pub const EXT_BROWSE_PATH: &str = "/cladm/browse";
-/// 默认教师端地址（旧扩展里写死的 192.168.128.240）。
-pub const DEFAULT_TEACHER_HOST: &str = "192.168.128.240";
 
 // ---------------------------------------------------------------------------
 // 座位身份
@@ -778,7 +779,7 @@ pub struct AgentConfig {
     /// spool 目录。学生机有还原时，这里应指向不受还原保护的分区。
     #[serde(default)]
     pub spool_dir: Option<String>,
-    /// 教师端地址，形如 `192.168.128.240:5100`。
+    /// 教师端地址，形如 `192.168.1.10:8022`（端口以教师端控制台显示的为准）。
     #[serde(default)]
     pub teacher_addr: Option<String>,
     /// 主机号覆盖；留空用主机名。
@@ -796,7 +797,7 @@ impl AgentConfig {
         //
         // 以前这里是 `if teacher_addr 为空 → 填入写死地址`。后果是每一条配置路径
         // （默认、读盘、教师端下发）都带着地址，学生端的"广播自动发现"永远轮不到，
-        // 而且那个地址的端口还是错的（5100 是扩展口，不是回传口）。
+        // 而且那个地址的端口是写死的，而教师端端口是协商出来的。
         // 现在 `None` 就是正常状态，含义是"靠发现拿地址"。
         if let Some(addr) = self.teacher_addr.as_ref() {
             // 只做清洗：空白视为未设置。

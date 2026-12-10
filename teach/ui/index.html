@@ -159,8 +159,8 @@
 
           <fieldset>
             <legend>学生端连接</legend>
-            <label class="row">教师端地址 <input id="cfg-teacher" placeholder="192.168.128.240:5101" /></label>
-            <p class="hint">学生端出厂不带规则，也不写死地址；这里填的值会在下发的策略里带给已连接的学生机。</p>
+            <label class="row">教师端地址 <input id="cfg-teacher" placeholder="留空 = 自动发现" /></label>
+            <p class="hint">学生端出厂不带规则，也不写死地址。留空时学生端靠 UDP 广播找这台机器；只有广播不通时才需要填，格式为「IP:端口」，端口以本控制台顶部显示的学生端端口为准。</p>
           </fieldset>
 
           <div class="actions">
