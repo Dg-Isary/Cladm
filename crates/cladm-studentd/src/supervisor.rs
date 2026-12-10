@@ -108,6 +108,15 @@ pub fn run(hub: Arc<Hub>) {
             continue;
         };
 
+        // 紧急停止：安装目录里出现 cladm.stop 就立刻退出（不自救、不重启）。
+        if cladm_win::sys::kill_switch_present() {
+            tracing::warn!(
+                "检测到 {}，服务紧急停止",
+                cladm_win::sys::KILL_SWITCH_FILE
+            );
+            std::process::exit(0);
+        }
+
         // 姓名到点就断（保留时长由教师端策略决定；0 = 一直保留）。
         hub.expire_display_name();
 

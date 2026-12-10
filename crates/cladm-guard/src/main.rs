@@ -72,6 +72,19 @@ fn main() {
 
     let stop = Arc::new(AtomicBool::new(false));
 
+    // 紧急停止监视：安装目录出现 cladm.stop 就直接结束本进程。
+    // （keymon / watch 都靠这个；不做成"等 stop"是为了不改动各自的循环结构。）
+    std::thread::Builder::new()
+        .name("cladm-killswitch".into())
+        .spawn(|| loop {
+            std::thread::sleep(Duration::from_millis(1500));
+            if cladm_win::sys::kill_switch_present() {
+                tracing::warn!("检测到 {}，守护进程紧急停止", cladm_win::sys::KILL_SWITCH_FILE);
+                std::process::exit(0);
+            }
+        })
+        .ok();
+
     // 互锁：名册不全时不做（服务会重建名册再拉起我们），免得互相空转。
     match Roster::load(&data_dir) {
         Some(roster) if roster.is_complete() => {

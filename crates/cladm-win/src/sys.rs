@@ -205,6 +205,32 @@ mod tests {
     }
 
     #[test]
+    fn kill_switch_sits_next_to_the_exe() {
+        let p = kill_switch_path().expect("应能取到 exe 所在目录");
+        assert_eq!(p.file_name().unwrap(), KILL_SWITCH_FILE);
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(
+            p.parent().unwrap(),
+            exe.parent().unwrap(),
+            "标记必须与 exe 同目录（安装目录）"
+        );
+    }
+
+    #[test]
+    fn kill_switch_roundtrip() {
+        let p = kill_switch_path().unwrap();
+        let _ = std::fs::remove_file(&p);
+        assert!(!kill_switch_present(), "干净状态下不应有标记");
+
+        std::fs::write(&p, b"stop\n").unwrap();
+        assert!(kill_switch_present(), "放下标记后应能读到");
+
+        assert!(clear_kill_switch(), "清除应返回 true（确实删掉了）");
+        assert!(!kill_switch_present(), "清除后不应再有标记");
+        assert!(!clear_kill_switch(), "重复清除应返回 false");
+    }
+
+    #[test]
     fn os_description_is_meaningful() {
         let d = os_description();
         assert!(d.len() > 3, "系统描述不应为空: {d}");
@@ -311,6 +337,36 @@ pub fn overlay_flag(data_dir: &std::path::Path) -> std::path::PathBuf {
 /// 旧版本把标记放在数据目录根；读的时候兼容一下，免得升级后旧标记失效。
 fn legacy_overlay_flag(data_dir: &std::path::Path) -> std::path::PathBuf {
     data_dir.join("overlay.off")
+}
+
+/// 紧急停止标记的文件名（放在**安装目录**，与各进程自己的 exe 同级）。
+///
+/// 为什么放安装目录：ACL 加固后学生只有读 + 执行权限，**造不出这个文件**
+/// （造出来就能杀掉全部监控）；管理员/SYSTEM 随手就能放。
+pub const KILL_SWITCH_FILE: &str = "cladm.stop";
+
+/// 紧急停止标记的路径（本进程 exe 所在目录下的 `cladm.stop`）。
+pub fn kill_switch_path() -> Option<std::path::PathBuf> {
+    std::env::current_exe()
+        .ok()?
+        .parent()
+        .map(|p| p.join(KILL_SWITCH_FILE))
+}
+
+/// 是否存在紧急停止标记 —— 存在就意味着"立刻自杀"。
+pub fn kill_switch_present() -> bool {
+    kill_switch_path().map(|p| p.exists()).unwrap_or(false)
+}
+
+/// 清除紧急停止标记（**只在服务正常启动时调用**）。返回是否真的删掉了一个。
+///
+/// 语义：管理员放下标记 = 要求全部停掉；之后重新启动服务 = 恢复正常运行，
+/// 所以正常启动要先把标记清掉。
+pub fn clear_kill_switch() -> bool {
+    match kill_switch_path() {
+        Some(p) => std::fs::remove_file(&p).is_ok(),
+        None => false,
+    }
 }
 
 /// **全局停止**标记：要求互锁三进程与服务守护全部自行退出。

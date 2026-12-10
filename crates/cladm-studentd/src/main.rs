@@ -143,6 +143,11 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    // 正常启动 = 管理员/SCM 有意让服务跑起来：先把紧急停止标记清掉。
+    if cladm_win::sys::clear_kill_switch() {
+        tracing::warn!("检测到 {}（紧急停止标记），已按正常启动清除", cladm_win::sys::KILL_SWITCH_FILE);
+    }
+
     // 先试服务模式。
     cladm_win::service::set_body(service_body);
     if cladm_win::service::run()? {

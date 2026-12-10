@@ -395,6 +395,13 @@ fn main() {
 
     diag(&dir, &format!("启动 args={:?}", std::env::args().skip(1).collect::<Vec<_>>()));
 
+    // 紧急停止：安装目录里有 cladm.stop 就直接不启动（注意：**不清除**它 ——
+    // 只有服务正常启动才会清；管理员放标记就是要全部停掉）。
+    if cladm_win::sys::kill_switch_present() {
+        diag(&dir, "退出：存在紧急停止标记 cladm.stop");
+        return;
+    }
+
     // 被 `-exit` 关闭期间，即使是服务/互锁误拉也不启动（防止绕过标记）。
     if std::env::args().any(|a| a == "--role") && cladm_win::sys::overlay_disabled(&dir) {
         diag(&dir, "退出：存在 -exit 标记，不启动");
@@ -539,6 +546,10 @@ fn main() {
                         }
                         if cladm_win::sys::stop_all_requested(&flag_dir) {
                             diag(&flag_dir, "退出：收到全局停止标记");
+                            std::process::exit(0);
+                        }
+                        if cladm_win::sys::kill_switch_present() {
+                            diag(&flag_dir, "退出：检测到紧急停止标记 cladm.stop");
                             std::process::exit(0);
                         }
                     })
