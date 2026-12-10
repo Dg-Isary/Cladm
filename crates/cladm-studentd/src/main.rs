@@ -143,9 +143,13 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    // 正常启动 = 管理员/SCM 有意让服务跑起来：先把紧急停止标记清掉。
+    // 正常启动 = 管理员/SCM 有意让服务跑起来：先把两个标记清掉。
+    // （stop-all 可能是上一次"教师远程重启/关机"留下的，重启后应当自动恢复。）
     if cladm_win::sys::clear_kill_switch() {
         tracing::warn!("检测到 {}（紧急停止标记），已按正常启动清除", cladm_win::sys::KILL_SWITCH_FILE);
+    }
+    if let Err(e) = cladm_win::sys::set_stop_all(&paths.root, false) {
+        tracing::warn!("清除全局停止标记失败（可忽略）：{e}");
     }
 
     // 先试服务模式。

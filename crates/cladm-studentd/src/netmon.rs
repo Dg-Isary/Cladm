@@ -21,7 +21,13 @@ use crate::hub::Hub;
 /// 教师端失联多少秒后单独告警（此时本机网络是好的）。
 const TEACHER_LOST_ALERT: Duration = Duration::from_secs(30);
 
+/// 启动后这段时间内不判定断网。
+///
+/// 开机瞬间网卡/路由常常还没就绪，会误报"网线断开"，而且之后再也等不到恢复事件。
+const STARTUP_GRACE: Duration = Duration::from_secs(20);
+
 pub fn run(hub: Arc<Hub>) {
+    let started = Instant::now();
     let mut fail_streak: u32 = 0;
     let mut down_since: Option<Instant> = None;
     let mut teacher_lost_since: Option<Instant> = None;
@@ -50,7 +56,27 @@ pub fn run(hub: Arc<Hub>) {
         let snap = netinfo::snapshot(do_probe, gateway_override);
         let media_ok = snap.media_ok();
         let gateway_ok = snap.gateway_reachable != Some(false);
-        let healthy = media_ok && gateway_ok;
+
+        // 交叉验证：教师端链路是通的，就说明网络**能用**。
+        //
+        // 机房常见的坑：没有网关（或网关不在本机路由表里）时
+        // has_route 永远是 false，会被判成"网线断开"而且永不恢复 ——
+        // 可教师端明明连着。链路能通就是最硬的证据。
+        let teacher_ok = hub.teacher_connected.load(Ordering::Relaxed);
+        let healthy = (media_ok && gateway_ok) || teacher_ok;
+        if !media_ok && teacher_ok {
+            tracing::debug!("本机判定无默认路由/介质异常，但教师端链路正常 → 不算断网");
+        }
+
+        // 启动宽限：这段时间不判定、不计数。
+        if started.elapsed() < STARTUP_GRACE {
+            {
+                let mut link = hub.link.lock().unwrap_or_else(|p| p.into_inner());
+                *link = snap;
+            }
+            std::thread::sleep(Duration::from_millis(net.sample_ms.max(200)));
+            continue;
+        }
 
         {
             let mut link = hub.link.lock().unwrap_or_else(|p| p.into_inner());

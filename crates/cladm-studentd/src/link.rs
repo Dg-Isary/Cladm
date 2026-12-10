@@ -328,17 +328,21 @@ fn handle_command(hub: &Arc<Hub>, cmd: Command) {
             }
         }
         Command::Restart { delay_secs } => {
-            hub.record(cladm_proto::Event::Tamper {
-                what: "教师远程重启".into(),
-                detail: format!("{delay_secs} 秒后重启"),
+            hub.record(cladm_proto::Event::TeacherPower {
+                action: "restart".into(),
+                delay_secs,
             });
+            // 机器马上要重启：让互锁三进程先停，别在关机过程中反复拉起界面
+            // （日志里那串"悬浮界面被重启第 2/3/4 次"就是这么来的）。
+            let _ = cladm_win::sys::set_stop_all(&hub.paths.root, true);
             let _ = cladm_win::sys::power_action(true, delay_secs);
         }
         Command::Shutdown { delay_secs } => {
-            hub.record(cladm_proto::Event::Tamper {
-                what: "教师远程关机".into(),
-                detail: format!("{delay_secs} 秒后关机"),
+            hub.record(cladm_proto::Event::TeacherPower {
+                action: "shutdown".into(),
+                delay_secs,
             });
+            let _ = cladm_win::sys::set_stop_all(&hub.paths.root, true);
             let _ = cladm_win::sys::power_action(false, delay_secs);
         }
         Command::HealthCheck { entries } => {

@@ -171,6 +171,10 @@ pub fn push_roll_reject(
 
 /// 到本机时间点了：弹全屏下课提示。
 pub fn push_dismissal(plan: &cladm_proto::DismissPlan) {
+    // 全屏提示由界面进程弹；界面不在就等于"静默关机"，老师必须知道。
+    if connected_clients() == 0 {
+        tracing::warn!("下课提示无法显示：界面进程未连接");
+    }
     broadcast(&ServerMsg::Dismissal {
         session_id: plan.session_id,
         ordinal: plan.ordinal,

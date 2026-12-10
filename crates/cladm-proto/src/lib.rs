@@ -232,6 +232,14 @@ pub enum Event {
         matched: bool,
     },
     /// 教师直接指定/清空了该座位的姓名。
+    /// 教师端下发的重启/关机。
+    ///
+    /// 这是**老师自己做的**，不是篡改 —— 之前记成 `Tamper` 会污染"24h 告警"。
+    TeacherPower {
+        /// "restart" 或 "shutdown"。
+        action: String,
+        delay_secs: u32,
+    },
     NameAssigned {
         name: Option<String>,
     },
@@ -326,7 +334,9 @@ impl Event {
             Event::DismissalScheduled { .. }
             | Event::DismissalFired { .. }
             | Event::DismissalCancelled { .. } => "dismissal",
-            Event::AgentStarted { .. } | Event::ConfigApplied { .. } => "lifecycle",
+            Event::AgentStarted { .. }
+            | Event::ConfigApplied { .. }
+            | Event::TeacherPower { .. } => "lifecycle",
         }
     }
 
@@ -424,6 +434,10 @@ impl Event {
                 format!("悬浮界面被重启第 {} 次（{}）", count, reason)
             }
             Event::Tamper { what, detail } => format!("篡改：{} — {}", what, detail),
+            Event::TeacherPower { action, delay_secs } => {
+                let what = if action == "restart" { "重启" } else { "关机" };
+                format!("教师远程{what} — {delay_secs} 秒后执行")
+            }
             Event::HealthCheckStart { total } => format!("开始启动自检，共 {} 项", total),
             Event::HealthCheck {
                 name, ok, detail, ..

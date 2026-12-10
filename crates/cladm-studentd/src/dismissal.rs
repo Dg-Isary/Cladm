@@ -22,6 +22,13 @@ const TICK_MS: u64 = 100;
 
 /// 排入一次下课。会顶替同机上尚未跑完的旧场次。
 pub fn start(hub: &Arc<Hub>, plan: DismissPlan) {
+    // 全屏提示由界面进程弹。界面不在就等于"静默关机"，老师必须看到。
+    if crate::ipc::connected_clients() == 0 {
+        hub.record(Event::Tamper {
+            what: "下课提示未显示".into(),
+            detail: "界面进程未连接，学生看不到全屏提示".into(),
+        });
+    }
     let plan = plan.normalized();
     let session_id = plan.session_id;
 
