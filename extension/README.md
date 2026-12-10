@@ -1,27 +1,33 @@
 # cladm 浏览记录采集
 
-**装好就能上报，不需要人填任何地址。**
+**扩展只和本机 cladm 服务说话，不直连教师端。装好就能用，不需要人填任何地址。**
 
-教师端的上报端口是**协商**出来的（避开被占用的端口），每台机器、每次启动都可能不同，
-所以"让老师手填地址"这条路走不通。改成由学生端服务自动下发：
-
-```
-学生端服务  ──  127.0.0.1:5120~5129  GET /cladm/ext-config
-                     │
-                     ▼
-        {"server":"http://<教师机>:<端口>/log","seat_id":"st01","enabled":true}
-                     │
-                     ▼
-              浏览器扩展（MV3 / 油猴）自动开始上报
+```text
+扩展 ──POST /cladm/browse──▶ 学生端服务 ──AgentMsg::Browse──▶ 教师端
+       GET  /cladm/ext-config      （统一信道：spool + 重传 + 去重）
 ```
 
-端点只绑回环地址，局域网里别的机器碰不到。
+本机服务在 `127.0.0.1:5120~5129` 里挑一个端口，提供两个接口：
+
+| 接口 | 用途 |
+|---|---|
+| `GET /cladm/ext-config` | 返回 `{"relay":"http://127.0.0.1:5120/cladm/browse","seat_id":"st01","enabled":true}` |
+| `POST /cladm/browse` | 收一条浏览记录（JSON），返回 `{"ok":true}` |
+
+只绑回环地址，局域网里别的机器碰不到。
+
+## 为什么不让扩展直连教师端
+
+* **数据不怕还原**：扩展自己的重试队列在 `chrome.storage`，而浏览器配置在 C 盘 ——
+  还原会清掉它。交给服务后进 `spool.ndjson`（数据目录在 D 盘，不还原）。
+* **机号不可伪造**：教师端从已认证的 TCP 连接取 `seat_id`，不信扩展自报的。
+* **少一个对外端口**：教师端不再为扩展开 HTTP 端口，也就没有 CORS / 混合内容那套。
 
 ## 方式一：MV3 扩展（推荐，随学生端安装包装好）
 
 `extension/` → 打包成 `extension/dist/cladm-ext.crx`。
 
-**安装不需要人操作**：学生端安装包会把 `.crx` 登记进注册表的"外部安装"键
+**安装不需要人操作**：学生端安装包把 `.crx` 登记进注册表的"外部安装"键
 （`HKLM\SOFTWARE\Google\Chrome\Extensions\<ID>` 与 Edge 对应的键，32 位浏览器读
 `WOW6432Node`），Chrome/Edge 下次启动自动装上。扩展 ID 由打包密钥决定
 （`dndlidhnhbjljgchkomhhojpfpgncgii`），所以**密钥不能换**。
@@ -33,10 +39,9 @@
 | 主框架导航 | `webNavigation.onCommitted`，过滤 iframe 噪声 |
 | SPA 路由 | `onHistoryStateUpdated`，抖音/B 站/网课切页不漏 |
 | 标题 | 导航后追加一次 `tabs.get`；标题晚到时补发更正记录 |
-| 去重 | 每条带稳定 `record_id`，重试不会写两条 |
-| 重试 | 持久化队列 + `alarms` 兜底，断网/教师端没起也不丢 |
-| 自动配置 | 轮询本机配置端点；每分钟补一次，教师端换端口也能跟上 |
-| 机号 | 由服务下发（比教师端按 IP 猜可靠） |
+| 去重 | 每条带稳定 `record_id`，教师端按它去重，重试不会写两条 |
+| 重试 | 扩展侧仍有队列（服务没起时用）；服务起来后由 spool 负责重传 |
+| 自动配置 | 轮询本机配置接口；每分钟补一次 |
 
 **已知限制**：`referrer` 在 MV3 里拿不到（无内容脚本时没有 `document.referrer`），
 该字段为空。需要来源信息的场合用油猴版。
@@ -44,14 +49,11 @@
 ## 方式二：油猴脚本（分发最省事）
 
 `tampermonkey/cladm-logger.user.js`：装 Tampermonkey 后打开该文件即可。
-
-同样**自动取配置**（用 `GM_xmlhttpRequest` 读本机配置端点），
-所以脚本里 `SERVER` 留空也能工作；服务没起来时才需要手填。
+同样走本机 relay，**不需要填地址**。
 
 **为什么必须用 `GM_xmlhttpRequest`**：脚本跑在页面里，直接 `fetch` 到 `http://`
-的教师端会被浏览器两重拦截 —— https 页面请求 http 接口是**混合内容**，
-跨源还叠加 **CORS**。`GM_xmlhttpRequest` 由 Tampermonkey 代发才能绕过去
-（读本机配置端点也是同一个道理）。
+会被浏览器两重拦截 —— https 页面请求 http 接口是**混合内容**，跨源还叠加 **CORS**。
+`GM_xmlhttpRequest` 由 Tampermonkey 代发才能绕过去（读本机配置接口也是同一个道理）。
 
 ### 两种方式怎么选
 
@@ -76,9 +78,9 @@ Copy-Item target\ext-stage.crx extension\dist\cladm-ext.crx
 node extension\tools\compute-id.js
 ```
 
-## 接口约定
+## 记录格式
 
-`POST /log`，`Content-Type: application/json`：
+`POST /cladm/browse`，`Content-Type: application/json`：
 
 ```json
 {
@@ -87,12 +89,13 @@ node extension\tools\compute-id.js
   "title": "页面标题",
   "referrer": "https://from.example/",
   "browser": "chrome",
-  "seat_id": "st01",
   "tab_id": 12,
   "record_id": "12-1a2b3c4d-1796000000000"
 }
 ```
 
-- `url` 必填；其余字段可缺省（兼容旧版只发 `{"url": "..."}` 的扩展）。
-- `record_id` 相同的重复上报会被数据库唯一索引忽略，因此重试是幂等的。
-- 成功返回 `200 {"ok":true}`。
+- `url` 必填且非空；其余字段可缺省，`ts_ms` 缺省时由服务补当前时间。
+- **不要填 `seat_id`**：教师端从连接取，扩展自报的不作数。
+- `record_id` 相同的重复记录会被教师端唯一索引忽略，因此重试是幂等的；
+  留空也不会误去重（唯一索引把空值排除在外）。
+- 成功返回 `200 {"ok":true}`；JSON 不合法或缺 `url` 返回 `400`。

@@ -2,21 +2,19 @@
 // @name         cladm 浏览记录上报（油猴版）
 // @namespace    cladm.local
 // @version      1.0
-// @description  上报本机浏览的链接与标题到教师端。需要 Tampermonkey。
+// @description  把本机浏览的链接与标题交给本机 cladm 服务，由它转发给教师端。需要 Tampermonkey。
 // @match        *://*/*
 // @grant        GM_xmlhttpRequest
-// @connect      *
+// @connect      127.0.0.1
 // @run-at       document-idle
 // ==/UserScript==
 
 (function () {
   "use strict";
 
-  // 教师端端口是**协商**的（不是固定 5100），所以这里留空：
-  // 正常情况下由本机服务的配置端点自动下发（见下方 pollLocalConfig）。
-  // 服务没起来时才需要手填，形如 http://10.0.0.2:2198/log。
-  let SERVER = "";
-  let seatId = "";
+  // 不直连教师端：记录交给本机 cladm 服务，由它走统一信道转发。
+  // 地址不需要人填 —— 启动后自动向本机服务的配置端点取（见 pollLocalConfig）。
+  let RELAY = "";
   const QUEUE_KEY = "cladm_tm_queue";
   const DEDUPE_MS = 4000;
 
@@ -28,7 +26,7 @@
   let lastTs = 0;
 
   /**
-   * 向本机服务要教师端上报地址与机号。
+   * 向本机服务要上报地址。
    *
    * 必须用 GM_xmlhttpRequest：页面里直接 fetch http://127.0.0.1 会被
    * 混合内容/CORS 拦掉，和上报是同一个道理。
@@ -45,9 +43,8 @@
         onload: (r) => {
           try {
             const data = JSON.parse(r.responseText);
-            if (data && typeof data.server === "string" && data.server) {
-              SERVER = data.server;
-              if (typeof data.seat_id === "string") seatId = data.seat_id;
+            if (data && typeof data.relay === "string" && data.relay) {
+              RELAY = data.relay;
               return done && done(true);
             }
           } catch (e) {
@@ -93,7 +90,7 @@
     // 混合内容拦截（https 页面 → http 接口）和 CORS 双杀。
     GM_xmlhttpRequest({
       method: "POST",
-      url: SERVER,
+      url: RELAY,
       headers: { "Content-Type": "application/json" },
       data: JSON.stringify(rec),
       timeout: 8000,
@@ -104,7 +101,7 @@
   }
 
   function flush() {
-    if (!SERVER) return; // 还没拿到地址就先攒着
+    if (!RELAY) return; // 还没发现本机服务就先攒着
     const q = loadQueue();
     if (!q.length) return;
     post(q[0], (ok) => {
@@ -133,8 +130,6 @@
         title: document.title || "",
         referrer: document.referrer || "",
         browser: "tampermonkey",
-        // 机号由本机服务下发；没拿到时留空，由教师端兜底。
-        seat_id: seatId || "",
         tab_id: 0,
         record_id: `${hash32(url)}-${now}`,
       };

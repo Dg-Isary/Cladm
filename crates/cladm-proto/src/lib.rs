@@ -30,6 +30,8 @@ pub const DISCOVER_PORT_RANGE: (u16, u16) = (5102, 5112);
 pub const EXT_CONFIG_PORT_RANGE: (u16, u16) = (5120, 5129);
 /// 扩展配置端点的路径。
 pub const EXT_CONFIG_PATH: &str = "/cladm/ext-config";
+/// 扩展上报浏览记录的路径（POST）。记录由学生端服务转进统一信道。
+pub const EXT_BROWSE_PATH: &str = "/cladm/browse";
 /// 默认教师端地址（旧扩展里写死的 192.168.128.240）。
 pub const DEFAULT_TEACHER_HOST: &str = "192.168.128.240";
 
@@ -1012,15 +1014,9 @@ pub enum AgentMsg {
 pub enum TeacherMsg {
     /// 握手成功，附带当前策略版本，学生端据此决定是否要等待 Config。
     ///
-    /// `http_port` 是教师端**扩展上报**通道的实际端口。学生端要把它交给浏览器扩展，
-    /// 否则扩展只能靠老师手填地址 —— 端口是协商的，手填必然对不上。
-    /// 旧版教师端不带这个字段，所以默认 None。
-    Welcome {
-        proto: u32,
-        config_rev: u64,
-        #[serde(default)]
-        http_port: Option<u16>,
-    },
+    /// 浏览记录走学生端与教师端之间的**统一信道**（`AgentMsg::Browse`），
+    /// 所以这里不再需要告诉学生端"扩展该往哪个 HTTP 端口上报"。
+    Welcome { proto: u32, config_rev: u64 },
     Config { config: AgentConfig },
     Command { command: Command },
 }

@@ -123,8 +123,6 @@ async function refreshStats() {
     const parts = [];
     if (s.agentPort) parts.push(`<span class="ok">学生端 :${s.agentPort}</span>`);
     else parts.push(`<span class="bad">学生端端口未绑定</span>`);
-    if (s.httpPort) parts.push(`<span class="ok">扩展 :${s.httpPort}</span>`);
-    else parts.push(`<span class="bad">扩展端口未绑定</span>`);
     $("ports").innerHTML = parts.join("");
   } catch (e) {
     console.error(e);

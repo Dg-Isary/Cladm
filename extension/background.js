@@ -6,17 +6,14 @@
 // 2. **没标题**：旧版只发 url。现在在页面提交后补一次标题，标题后到时再补一条更正。
 // 3. **没来源**：现在带 referrer（能从 chrome.webNavigation 的 documentLifecycle 拿到的场合）。
 // 4. **重复入库**：每条记录带稳定的 record_id，教师端按它去重，重试不会写两条。
-// 5. **服务地址写死**：地址存在 chrome.storage，改配置不用重新打包。
+// 5. **服务地址写死**：现在不直连教师端了 —— 扩展只把记录交给本机 cladm 服务，
+//    由它走统一信道（spool + 重传 + 去重）发给教师端。
 //
 // 设计取舍：标题可能晚于导航事件到达，所以导航后等一小段时间再取；
 // 若仍为空则先上报，标题到达后发一条 `record_id + ":u"` 的更正记录。
 
-// 不写死任何地址：教师端的端口是**协商**出来的，每台机器都不一样。
-// 正常情况下也不需要人填 —— 本机服务会在 127.0.0.1 上提供配置端点，
-// 扩展启动后自动去取（见下方 pollLocalConfig）。
-// 万一服务没起来（绿色试跑），可以手动写进 chrome.storage 兜底：
-//   chrome.storage.local.set({cladm_cfg: {server: "http://10.0.0.2:2198/log", enabled: true}})
-const DEFAULT_SERVER = "";
+// 没有任何地址需要人填：本机服务在 127.0.0.1 上提供配置与上报接口，
+// 扩展启动后自动发现（见下方 pollLocalConfig）。
 const QUEUE_KEY = "cladm_queue";
 const CFG_KEY = "cladm_cfg";
 const MAX_QUEUE = 2000;
@@ -28,7 +25,7 @@ const LOCAL_PORTS = [5120, 5121, 5122, 5123, 5124, 5125, 5126, 5127, 5128, 5129]
 const LOCAL_PATH = "/cladm/ext-config";
 const LOCAL_POLL_MINUTES = 1;
 
-let cfg = { server: DEFAULT_SERVER, enabled: true, browser: "chrome", seat_id: "" };
+let cfg = { relay: "", enabled: true, browser: "chrome" };
 let queue = [];
 let flushing = false;
 
@@ -141,8 +138,7 @@ function capture(details, reason) {
       title,
       referrer: "",
       browser: cfg.browser,
-      // 机号由本机服务下发（比教师端按 IP 猜可靠）；没拿到时留空，由教师端兜底。
-      seat_id: cfg.seat_id || "",
+      // 机号不归扩展管：教师端从已认证的连接取，扩展自报的不可信。
       tab_id: tabId,
       record_id: recordId,
     });
@@ -161,7 +157,6 @@ async function captureTitle(tabId, title, url) {
     title,
     referrer: "",
     browser: cfg.browser,
-    seat_id: cfg.seat_id || "",
     tab_id: tabId,
     record_id: `${prev.recordId}:u`,
   });
@@ -182,7 +177,7 @@ chrome.tabs.onRemoved.addListener((tabId) => lastSent.delete(tabId));
 // ---------------------------------------------------------------------------
 
 async function postOne(rec) {
-  const res = await fetch(cfg.server, {
+  const res = await fetch(cfg.relay, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(rec),
@@ -192,7 +187,7 @@ async function postOne(rec) {
 }
 
 async function flush() {
-  if (!cfg.server) return;
+  if (!cfg.relay) return; // 还没发现本机服务，先攒着
   if (flushing || queue.length === 0 || !cfg.enabled) return;
   flushing = true;
   try {
@@ -258,12 +253,8 @@ async function pollLocalConfig() {
     if (!data || typeof data !== "object") continue;
 
     let changed = false;
-    if (typeof data.server === "string" && data.server && data.server !== cfg.server) {
-      cfg.server = data.server;
-      changed = true;
-    }
-    if (typeof data.seat_id === "string" && data.seat_id && data.seat_id !== cfg.seat_id) {
-      cfg.seat_id = data.seat_id;
+    if (typeof data.relay === "string" && data.relay && data.relay !== cfg.relay) {
+      cfg.relay = data.relay;
       changed = true;
     }
     if (typeof data.enabled === "boolean" && data.enabled !== cfg.enabled) {
@@ -272,7 +263,7 @@ async function pollLocalConfig() {
     }
     if (changed) {
       await saveCfg();
-      console.log("cladm 已自动配置", { server: cfg.server, seat_id: cfg.seat_id });
+      console.log("cladm 已自动配置", { relay: cfg.relay });
     }
     return true;
   }
@@ -281,12 +272,11 @@ async function pollLocalConfig() {
 
 // 让老师能看到当前状态：点图标时把队列长度与配置打到控制台。
 chrome.action.onClicked.addListener(() => {
-  console.log("cladm 上报状态", { server: cfg.server, enabled: cfg.enabled, queued: queue.length });
-  if (!cfg.server) {
+  console.log("cladm 上报状态", { relay: cfg.relay, enabled: cfg.enabled, queued: queue.length });
+  if (!cfg.relay) {
     console.warn(
-      "cladm 还没拿到教师端地址。确认本机 cladm-studentd 服务在运行；" +
-        "它会在 127.0.0.1:5120~5129 提供配置端点。临时兜底可手动写入：" +
-        'chrome.storage.local.set({cladm_cfg:{server:"http://IP:端口/log", enabled:true}})',
+      "cladm 还没发现本机服务。确认 cladm-studentd 在运行 —— " +
+        "它会在 127.0.0.1:5120~5129 提供配置与上报接口。",
     );
   }
 });

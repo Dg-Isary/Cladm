@@ -59,7 +59,9 @@ vm.runInContext(src, sandbox, { filename: "background.js" });
   await new Promise((r) => setTimeout(r, 2500));
   const cfg = store["cladm_cfg"] || null;
   console.log("storage.cladm_cfg =", JSON.stringify(cfg));
-  const ok = cfg && typeof cfg.server === "string" && cfg.server.startsWith("http://");
-  console.log(ok ? "PASS：扩展自动拿到了上报地址" : "FAIL：扩展没有拿到上报地址");
+  // 现在扩展只认本机 relay，不再有"教师端地址"。
+  const ok =
+    cfg && typeof cfg.relay === "string" && cfg.relay.startsWith("http://127.0.0.1:");
+  console.log(ok ? "PASS：扩展自动拿到了本机 relay 地址" : "FAIL：扩展没有拿到 relay 地址");
   process.exit(ok ? 0 : 1);
 })();

@@ -65,13 +65,6 @@ pub fn run(hub: Arc<Hub>) {
             }
         };
 
-        // 记下教师机主机与（发现应答里带的）扩展上报端口，
-        // 握手成功后会被 Welcome 里的权威值覆盖。
-        hub.set_teacher_host(&addr);
-        if let Some(p) = crate::discover::cached_http() {
-            hub.set_teacher_http_port(p);
-        }
-
         match connect(&addr) {
             Ok(stream) => {
                 // 连上的对端与"以为的教师端"IP 不一致 → 记一条可疑信号。
@@ -260,17 +253,8 @@ fn read_loop(mut stream: TcpStream, tx: Sender<Inbound>, stop: Arc<std::sync::at
 
 fn handle_teacher_msg(hub: &Arc<Hub>, msg: TeacherMsg) {
     match msg {
-        TeacherMsg::Welcome {
-            proto,
-            config_rev,
-            http_port,
-        } => {
+        TeacherMsg::Welcome { proto, config_rev } => {
             tracing::info!("教师端握手成功，协议 v{proto}，策略 r{config_rev}");
-            // 扩展上报端口以握手为准（发现应答里也带，但握手是权威值）。
-            if let Some(p) = http_port {
-                hub.set_teacher_http_port(p);
-                tracing::info!("扩展上报地址：{:?}", hub.teacher_report_url());
-            }
         }
         TeacherMsg::Config { config } => {
             let rev = config.rev;
@@ -431,7 +415,6 @@ mod tests {
         data.extend_from_slice(&encode_line(&TeacherMsg::Welcome {
             proto: 1,
             config_rev: 3,
-            http_port: Some(2198),
         }));
         data.extend_from_slice(&encode_line(&TeacherMsg::Config {
             config: cfg.clone(),
@@ -442,14 +425,9 @@ mod tests {
         let msgs = parse_all(&data);
         assert_eq!(msgs.len(), 3);
         match &msgs[0] {
-            TeacherMsg::Welcome {
-                proto,
-                config_rev,
-                http_port,
-            } => {
+            TeacherMsg::Welcome { proto, config_rev } => {
                 assert_eq!(*proto, 1);
                 assert_eq!(*config_rev, 3);
-                assert_eq!(*http_port, Some(2198));
             }
             other => panic!("期望 Welcome，得到 {other:?}"),
         }

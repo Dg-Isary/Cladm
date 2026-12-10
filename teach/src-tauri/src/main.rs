@@ -2,7 +2,6 @@
 //!
 //! 一个进程里同时是：
 //! * **TCP** 学生端接入点（握手/心跳/事件/浏览记录上行，策略与指令下行）
-//! * **HTTP** 浏览器扩展上报点（`POST /log`）
 //! * **UDP** 发现应答（学生端靠它找到本机，所以 IP 不写死）
 //! * 本地 SQLite 归档 + Tauri 前端
 //!
@@ -47,10 +46,8 @@ struct AppState {
 #[derive(Default, Clone, serde::Serialize)]
 struct ListenerStatus {
     agent_port: Option<u16>,
-    http_port: Option<u16>,
     discover_port: Option<u16>,
     agent_error: Option<String>,
-    http_error: Option<String>,
     discover_error: Option<String>,
 }
 
@@ -91,7 +88,6 @@ fn stats(state: tauri::State<'_, AppState>) -> Value {
     if let Value::Object(ref mut m) = v {
         m.insert("online".into(), Value::from(state.registry.online_count()));
         m.insert("agentPort".into(), Value::from(state.listeners_hint().agent_port));
-        m.insert("httpPort".into(), Value::from(state.listeners_hint().http_port));
         m.insert(
             "retentionDays".into(),
             Value::from(store::retention_days()),
@@ -439,15 +435,13 @@ fn run_headless(root: PathBuf) {
         registry: registry.clone(),
         policy: policy.clone(),
         roll: Arc::new(Mutex::new(server::RollSession::default())),
-        // 端口绑定后由 ports::bind 回填。
-        http_port: std::sync::atomic::AtomicU16::new(0),
     });
 
     // 端口全部靠协商：不占用任何固定端口，实际端口写进发现应答告诉学生端。
     let bound = ports::bind(ctx, &root);
-    match (&bound.agent, &bound.http, &bound.discover) {
-        (Some(a), Some(h), Some(d)) => {
-            println!("headless 就绪：学生端回传 TCP {a}，扩展上报 HTTP {h}，发现应答 UDP {d}")
+    match (&bound.agent, &bound.discover) {
+        (Some(a), Some(d)) => {
+            println!("headless 就绪：学生端回传 TCP {a}，发现应答 UDP {d}")
         }
         _ => println!("headless 启动异常：{bound_errors:?}", bound_errors = bound.errors),
     }
@@ -455,9 +449,8 @@ fn run_headless(root: PathBuf) {
         tracing::warn!("{e}");
     }
     tracing::info!(
-        "无界面模式启动：学生端 {:?}，扩展 {:?}，发现 {:?}，数据目录 {}",
+        "无界面模式启动：学生端 {:?}，发现 {:?}，数据目录 {}",
         bound.agent,
-        bound.http,
         bound.discover,
         root.display()
     );
@@ -587,23 +580,19 @@ fn main() {
                 registry: setup_registry.clone(),
                 policy: setup_policy.clone(),
                 roll: roll.clone(),
-                // 端口绑定后由 ports::bind 回填。
-                http_port: std::sync::atomic::AtomicU16::new(0),
             });
 
             let mut status = ListenerStatus::default();
             // 三个端口全部协商：不写死任何固定端口。
             let bound = ports::bind(ctx, &setup_root);
             status.agent_port = bound.agent;
-            status.http_port = bound.http;
             status.discover_port = bound.discover;
             for e in &bound.errors {
                 tracing::warn!("{e}");
             }
             tracing::info!(
-                "教师端已启动：学生端回传 {:?}，扩展上报 {:?}，发现应答 {:?}，数据目录 {}",
+                "教师端已启动：学生端回传 {:?}，发现应答 {:?}，数据目录 {}",
                 bound.agent,
-                bound.http,
                 bound.discover,
                 setup_root.display()
             );
