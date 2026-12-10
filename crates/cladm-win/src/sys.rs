@@ -313,6 +313,40 @@ fn legacy_overlay_flag(data_dir: &std::path::Path) -> std::path::PathBuf {
     data_dir.join("overlay.off")
 }
 
+/// **全局停止**标记：要求互锁三进程与服务守护全部自行退出。
+///
+/// 为什么必须有：互锁的三个进程会互相拉起，而且它们的 `stop` 标志
+/// 原本没有任何地方会置位 —— 杀掉一个，另外两个立刻把它拉回来，
+/// 表现就是"停不掉、卸不干净"。有了这个标记，停止/卸载时先立标记，
+/// 大家看到就自己退，不再互相拉起。
+///
+/// 放在 `control` 目录（学生可写），三个进程都读得到。
+pub fn stop_all_flag(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join(CONTROL_DIR).join("stop-all")
+}
+
+/// 是否已要求全局停止。
+pub fn stop_all_requested(data_dir: &std::path::Path) -> bool {
+    stop_all_flag(data_dir).exists()
+}
+
+/// 设置/清除全局停止标记。
+pub fn set_stop_all(data_dir: &std::path::Path, on: bool) -> std::io::Result<()> {
+    let flag = stop_all_flag(data_dir);
+    if on {
+        if let Some(parent) = flag.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&flag, b"stop requested\n")
+    } else {
+        match std::fs::remove_file(&flag) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
 /// 界面是否被要求关闭。
 pub fn overlay_disabled(data_dir: &std::path::Path) -> bool {
     overlay_flag(data_dir).exists() || legacy_overlay_flag(data_dir).exists()

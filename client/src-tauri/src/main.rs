@@ -537,6 +537,10 @@ fn main() {
                             tracing::info!("收到关闭标记，界面退出");
                             std::process::exit(0);
                         }
+                        if cladm_win::sys::stop_all_requested(&flag_dir) {
+                            diag(&flag_dir, "退出：收到全局停止标记");
+                            std::process::exit(0);
+                        }
                     })
                     .ok();
             }

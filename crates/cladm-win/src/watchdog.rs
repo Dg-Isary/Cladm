@@ -71,6 +71,10 @@ pub fn restore_from_backup(e: &RosterEntry) -> Result<()> {
 
 /// 确保某个同伴在运行；返回是否真的执行了拉起。
 pub fn ensure_peer(e: &RosterEntry, data_dir: &Path) -> Result<bool> {
+    if crate::sys::stop_all_requested(data_dir) {
+        // 全局停止中：谁也不要再拉谁。
+        return Ok(false);
+    }
     if e.role == cladm_proto::roster::ROLE_OVERLAY && crate::sys::overlay_disabled(data_dir) {
         // 被 `-exit` 要求关闭：不要再把它拉回来
         return Ok(false);
@@ -152,6 +156,14 @@ pub fn run_mesh(roster: Roster, self_role: String, data_dir: PathBuf, stop: Arc<
 
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(next_interval(&roster));
+
+        // 全局停止：置位 stop 并退出循环 —— 本进程随之结束，
+        // 这样 keymon / watch / overlay 都不会再互相拉起。
+        if crate::sys::stop_all_requested(&data_dir) {
+            tracing::info!("检测到全局停止标记，{self_role} 退出互锁");
+            stop.store(true, Ordering::Relaxed);
+            break;
+        }
 
         for peer in roster.peers(&self_role) {
             if peer_running(peer) {

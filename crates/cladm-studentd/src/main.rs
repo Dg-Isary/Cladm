@@ -44,6 +44,9 @@ struct Args {
     /// 停止并卸载服务（需管理员）
     #[arg(long)]
     uninstall: bool,
+    /// 只停互锁三进程（立全局停止标记 + 按名册结束），不停服务
+    #[arg(long)]
+    stop_all: bool,
     /// 启动已安装的服务
     #[arg(long)]
     start: bool,
@@ -88,7 +91,12 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if args.uninstall {
-        uninstall()?;
+        uninstall(&paths)?;
+        return Ok(());
+    }
+    if args.stop_all {
+        stop_all(&paths);
+        println!("已要求全部停止（服务仍在，可用 --stop 停服务，或 --uninstall 卸载）");
         return Ok(());
     }
     if args.start {
@@ -330,8 +338,36 @@ mod tests {
     }
 }
 
-/// 卸载：删服务 + 清扩展注册表键 + 清拦截策略键。
-fn uninstall() -> Result<()> {
+/// 按名册把互锁的随机名副本全部结束掉。
+///
+/// 为什么必须按名册：互锁三进程在安装时被改成随机文件名，
+/// `taskkill /IM cladm-client.exe` 这类按固定名的杀法打不到它们。
+fn kill_roster_processes(paths: &Paths) {
+    if let Some(r) = cladm_proto::roster::Roster::load(&paths.root) {
+        for e in &r.entries {
+            let killed = cladm_win::process::kill_by_exe(&e.file_name);
+            if !killed.is_empty() {
+                println!("已结束 {}（{}）：{:?}", e.role, e.file_name, killed);
+            }
+        }
+    }
+}
+
+/// 全局停止：立标记（互锁三进程看到就自行退出）+ 按名册杀残留。
+fn stop_all(paths: &Paths) {
+    if let Err(e) = cladm_win::sys::set_stop_all(&paths.root, true) {
+        println!("写全局停止标记失败（可忽略）：{e}");
+    } else {
+        println!("已立全局停止标记：{}", cladm_win::sys::stop_all_flag(&paths.root).display());
+    }
+    // 给它们一点时间自行退出，再兜底杀。
+    std::thread::sleep(Duration::from_millis(1500));
+    kill_roster_processes(paths);
+}
+
+/// 卸载：先全局停止，再删服务 + 清扩展注册表键 + 清拦截策略键。
+fn uninstall(paths: &Paths) -> Result<()> {
+    stop_all(paths);
     cladm_win::service::uninstall()?;
     println!("服务已卸载");
 
@@ -431,6 +467,9 @@ fn service_body(rx: Receiver<cladm_win::service::ServiceEvent>) {
             | Ok(ServiceEvent::Shutdown)
             | Ok(ServiceEvent::Preshutdown) => {
                 tracing::info!("收到停止指令");
+                // 服务停了，互锁三进程也要停 —— 否则它们会互相拉起，
+                // 表现为"服务停了但界面还在、还卸不干净"。
+                let _ = cladm_win::sys::set_stop_all(&paths.root, true);
                 break;
             }
             Ok(ServiceEvent::SessionChange { reason, session_id }) => {

@@ -60,6 +60,7 @@ Filename: "{app}\cladm-studentd.exe"; \
 
 [UninstallRun]
 ; 顺序重要：先停服务，再让 Rust 清注册表与扩展键，最后杀残留进程。
+Filename: "{app}\cladm-studentd.exe"; Parameters: "--stop-all --data-dir ""{code:GetDataDir}"""; Flags: runhidden waituntilterminated; RunOnceId: "StopAll"
 Filename: "{sys}\sc.exe"; Parameters: "stop cladm-studentd";   Flags: runhidden waituntilterminated; RunOnceId: "StopSvc"
 Filename: "{app}\cladm-studentd.exe"; Parameters: "--uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "RustUninstall"
 Filename: "{sys}\taskkill.exe"; Parameters: "/f /im cladm-client.exe";  Flags: runhidden; RunOnceId: "KillClient"
