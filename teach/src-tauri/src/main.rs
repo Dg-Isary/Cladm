@@ -376,6 +376,20 @@ fn cancel_dismissal(state: tauri::State<'_, AppState>, session_id: u64) -> usize
 // 导出
 // ---------------------------------------------------------------------------
 
+/// 上机记录：点名占用的「座位 ↔ 姓名」，按 30 分钟分桶。
+#[tauri::command]
+fn attendance(
+    state: tauri::State<'_, AppState>,
+    hours: Option<f64>,
+    limit: Option<i64>,
+) -> Result<Value, String> {
+    let from = store::ago(std::time::Duration::from_secs_f64(
+        (hours.unwrap_or(24.0)).clamp(0.05, 24.0 * 400.0),
+    ));
+    let rows = st(state.store.attendance(from, limit.unwrap_or(500)))?;
+    Ok(Value::Array(rows))
+}
+
 #[tauri::command]
 fn export_csv(
     state: tauri::State<'_, AppState>,
@@ -391,6 +405,7 @@ fn export_csv(
             st(state.store.export_browse_csv(from))?,
         ),
         "events" => ("事件日志", st(state.store.export_events_csv(from))?),
+        "attendance" => ("上机记录", st(state.store.export_attendance_csv(from))?),
         other => return Err(format!("未知导出类型: {other}")),
     };
     let dir = state.root.join("exports");
@@ -639,7 +654,8 @@ fn main() {
             assign_name,
             start_dismissal,
             cancel_dismissal,
-            export_csv
+            export_csv,
+            attendance
         ])
         .setup(move |app| {
             // 界面命令与服务器共用同一份点名场次状态。

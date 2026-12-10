@@ -15,6 +15,54 @@ use cladm_win::netinfo::LinkSnapshot;
 use crate::config::Paths;
 use crate::spool::Spool;
 
+/// 姓名落盘文件名（数据目录，**不还原**）。
+const DISPLAY_NAME_FILE: &str = "display-name.json";
+
+/// 本次开机的时刻（毫秒时间戳）。
+///
+/// 用"现在 - 已开机时长"算。两次调用之间会有几百毫秒抖动，
+/// 所以比较时给 2 分钟容差；真重启会差出几小时以上，不会误判。
+fn boot_epoch_ms() -> i64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    now - cladm_win::sys::uptime_secs() as i64 * 1000
+}
+
+fn load_display_name(root: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(root.join(DISPLAY_NAME_FILE)).ok()?;
+    let v: serde_json::Value = cladm_proto::parse_json_tolerant(&text)?;
+    let boot = v.get("boot_ms")?.as_i64()?;
+    if (boot - boot_epoch_ms()).abs() > 120_000 {
+        // 开机时刻对不上 = 重启过（或文件是别的机器写的）：按约定清空。
+        tracing::info!("检测到开机时刻变化，清空锁定的姓名");
+        let _ = std::fs::remove_file(root.join(DISPLAY_NAME_FILE));
+        return None;
+    }
+    let name = v.get("name")?.as_str()?.trim().to_string();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+fn save_display_name(root: &std::path::Path, name: Option<&str>) {
+    let path = root.join(DISPLAY_NAME_FILE);
+    match name {
+        Some(n) => {
+            let body = serde_json::json!({ "name": n, "boot_ms": boot_epoch_ms() });
+            if let Err(e) = std::fs::write(&path, body.to_string()) {
+                tracing::warn!("写姓名落盘失败: {e}");
+            }
+        }
+        None => {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 pub struct Hub {
     pub paths: Paths,
     /// 当前生效策略。教师端下发后整体替换。
@@ -59,6 +107,8 @@ impl Hub {
     pub fn new(paths: Paths, cfg: AgentConfig, spool: Spool, stop: Arc<AtomicBool>) -> Self {
         let seat = resolve_seat(&cfg);
         let rev = cfg.rev;
+        // 姓名要先读出来（paths 马上会被移进结构体）。
+        let persisted_name = load_display_name(&paths.root);
         Self {
             paths,
             cfg: RwLock::new(cfg),
@@ -76,7 +126,7 @@ impl Hub {
             cond: Condvar::new(),
             ipc_epoch: AtomicU32::new(0),
             seq: AtomicU64::new(0),
-            display_name: RwLock::new(None),
+            display_name: RwLock::new(persisted_name),
             active_rollcall: Mutex::new(None),
             active_dismissal: Mutex::new(None),
         }
@@ -219,6 +269,9 @@ impl Hub {
     }
 
     /// 设置（或清除）本座位显示的姓名，返回是否真的变了。
+    ///
+    /// 落盘到数据目录：服务重启后仍然保留，**只有真正重启电脑才清空**
+    /// （靠比对开机时刻判定，见 `load_display_name`）。
     pub fn set_display_name(&self, name: Option<String>) -> bool {
         let next = name
             .map(|n| n.trim().to_string())
@@ -227,8 +280,9 @@ impl Hub {
         if *cur == next {
             return false;
         }
-        *cur = next;
+        *cur = next.clone();
         drop(cur);
+        save_display_name(&self.paths.root, next.as_deref());
         self.ipc_epoch.fetch_add(1, Ordering::SeqCst);
         true
     }
@@ -436,6 +490,46 @@ mod tests {
         hub.end_rollcall();
         assert!(!hub.rollcall_active(1));
         assert_eq!(hub.rollcall_mode(1), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn display_name_persists_across_restart_but_not_reboot() {
+        let (hub, dir) = test_hub();
+        assert!(hub.set_display_name(Some("张三".into())));
+        let file = dir.join(DISPLAY_NAME_FILE);
+        assert!(file.exists(), "姓名应落盘");
+
+        // 同一个开机周期内重新构造 Hub（= 服务重启）：姓名还在。
+        let paths = Paths::new(&dir);
+        let spool = Spool::open(&dir).unwrap();
+        let again = Hub::new(
+            paths,
+            default_config(),
+            spool,
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(again.display_name().as_deref(), Some("张三"), "服务重启应保留");
+
+        // 把落盘文件里的开机时刻改成一个很久以前的值（= 模拟重启过）：必须清空。
+        let mut v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        v["boot_ms"] = serde_json::json!(0);
+        std::fs::write(&file, v.to_string()).unwrap();
+        assert_eq!(load_display_name(&dir), None, "重启后应清空");
+        assert!(!file.exists(), "过期的落盘文件应顺手删掉");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clearing_name_removes_the_file() {
+        let (hub, dir) = test_hub();
+        hub.set_display_name(Some("李四".into()));
+        let file = dir.join(DISPLAY_NAME_FILE);
+        assert!(file.exists());
+        hub.set_display_name(None);
+        assert!(!file.exists(), "清除姓名应同时删掉落盘文件");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -348,6 +348,58 @@ impl Store {
         Ok(to_csv(&["时间", "座位", "域名", "链接", "标题", "浏览器"], &rows))
     }
 
+    /// 上机记录的分桶宽度：30 分钟。
+    ///
+    /// 老师的要求：实际上课约 40 分钟，用 30 分钟一档既能区隔相邻两节课，
+    /// 又不会把一节课切得太碎。
+    pub const ATTENDANCE_BUCKET_MS: i64 = 30 * 60 * 1000;
+
+    /// 上机记录：点名占用的「座位 ↔ 姓名」，按 30 分钟分桶（新的在前）。
+    pub fn attendance(&self, from_ms: i64, limit: i64) -> Result<Vec<serde_json::Value>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT (ts / ?2) * ?2 AS bucket, seat, name, ts, session_id
+             FROM roll_claims WHERE ts >= ?1 ORDER BY ts DESC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![from_ms, Self::ATTENDANCE_BUCKET_MS, limit], |r| {
+            let bucket: i64 = r.get(0)?;
+            Ok(serde_json::json!({
+                "bucketMs": bucket,
+                "bucketEndMs": bucket + Self::ATTENDANCE_BUCKET_MS,
+                "seat": r.get::<_, String>(1)?,
+                "name": r.get::<_, String>(2)?,
+                "ts": r.get::<_, i64>(3)?,
+                "sessionId": r.get::<_, i64>(4)?,
+            }))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 导出上机记录为 CSV（带时段起止，方便老师按节课核对）。
+    pub fn export_attendance_csv(&self, from_ms: i64) -> Result<String> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT (ts / ?2) * ?2 AS bucket, seat, name, ts, session_id
+             FROM roll_claims WHERE ts >= ?1 ORDER BY ts",
+        )?;
+        let rows = stmt.query_map(params![from_ms, Self::ATTENDANCE_BUCKET_MS], |r| {
+            let bucket: i64 = r.get(0)?;
+            Ok(vec![
+                fmt_ts(bucket),
+                fmt_ts(bucket + Self::ATTENDANCE_BUCKET_MS),
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                fmt_ts(r.get::<_, i64>(3)?),
+                r.get::<_, i64>(4)?.to_string(),
+            ])
+        })?;
+        let rows: Vec<Vec<String>> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(to_csv(
+            &["时段起", "时段止", "座位", "姓名", "提交时间", "点名场次"],
+            &rows,
+        ))
+    }
+
     // ---- 点名占用 ----
 
     /// 尝试占用一个名字。返回 true 表示本次成功占用；
@@ -623,6 +675,51 @@ mod tests {
         let (s, dir) = store("claim3");
         assert!(s.try_claim(1, "张三", "st01").unwrap());
         assert!(s.try_claim(2, "张三", "st01").unwrap(), "新场次应重新可占");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attendance_groups_by_30_minute_buckets() {
+        let (s, dir) = store("att");
+        // 手工指定时间戳：同一档两条、下一档一条。
+        let base = 1_800_000 * 1000; // 整档边界
+        {
+            let conn = s.lock();
+            conn.execute(
+                "INSERT INTO roll_claims (session_id, name, seat, ts) VALUES (1,'张三','st01',?1)",
+                params![base + 60_000],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO roll_claims (session_id, name, seat, ts) VALUES (1,'李四','st02',?1)",
+                params![base + 900_000],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO roll_claims (session_id, name, seat, ts) VALUES (2,'王五','st03',?1)",
+                params![base + 1_800_000 + 1_000],
+            )
+            .unwrap();
+        }
+
+        let rows = s.attendance(0, 100).unwrap();
+        assert_eq!(rows.len(), 3);
+        // 新的在前：最后一条落在下一档。
+        assert_eq!(rows[0]["name"], "王五");
+        assert_eq!(rows[0]["bucketMs"].as_i64().unwrap(), base + 1_800_000);
+        // 档宽必须是 30 分钟。
+        let b0 = rows[0]["bucketMs"].as_i64().unwrap();
+        assert_eq!(
+            rows[0]["bucketEndMs"].as_i64().unwrap() - b0,
+            Store::ATTENDANCE_BUCKET_MS
+        );
+        // 前两条同档。
+        assert_eq!(rows[1]["bucketMs"].as_i64().unwrap(), base);
+        assert_eq!(rows[2]["bucketMs"].as_i64().unwrap(), base);
+
+        let csv = s.export_attendance_csv(0).unwrap();
+        assert!(csv.starts_with("时段起,时段止,座位,姓名,提交时间,点名场次"));
+        assert!(csv.contains("张三") && csv.contains("王五"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

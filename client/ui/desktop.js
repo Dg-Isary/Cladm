@@ -12,6 +12,7 @@ const el = {
   hostname: document.getElementById("hostname"),
   dot: document.getElementById("dot"),
   notice: document.getElementById("notice"),
+  hint: document.getElementById("hint"),
 };
 
 let noticeTimer = null;
@@ -30,6 +31,14 @@ function renderSeat(seat, shortId) {
   setText(el.hostname, seat?.hostname, "—");
   el.dot.className = "dot " + (seat ? "ok" : "warn");
   el.dot.title = seat ? "已连上服务" : "尚未收到服务推送";
+}
+
+/** 常驻提示：教师端策略里带，一直显示；清空就隐藏。 */
+function renderHint(hint) {
+  if (!el.hint) return;
+  const h = (hint || "").trim();
+  el.hint.textContent = h;
+  el.hint.hidden = h === "";
 }
 
 function renderName(name) {
@@ -56,7 +65,10 @@ function showNotice(text, timeoutSecs) {
 
 (async () => {
   try {
-    await event?.listen("overlay", (e) => renderSeat(e.payload?.seat ?? null, e.payload?.shortId));
+    await event?.listen("overlay", (e) => {
+      renderSeat(e.payload?.seat ?? null, e.payload?.shortId);
+      renderHint(e.payload?.overlay?.hint);
+    });
     await event?.listen("display-name", (e) => renderName(e.payload?.name));
     await event?.listen("teacher-message", (e) =>
       showNotice(e.payload?.text, e.payload?.timeoutSecs),

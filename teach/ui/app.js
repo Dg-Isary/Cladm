@@ -295,6 +295,86 @@ function openRestart() {
 }
 
 // ---- 点名 ----
+
+/**
+ * CSV 导入：把文件里的第一列填进名单框。
+ *
+ * 零依赖：解析全在浏览器里做，不引入任何 Rust crate。
+ * 编码上先按 UTF-8 严格解，失败就按 GBK —— Excel 在中文 Windows 上
+ * 导出的 CSV 默认是 GBK，不处理会全是乱码。
+ */
+function parseRosterCsv(text) {
+  const out = [];
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.replace(/^\u{feff}/, "").trim();
+    if (!line) continue;
+    // 只取第一列；支持双引号包裹（Excel 遇到逗号会自动加引号）。
+    let cell = "";
+    if (line.startsWith('"')) {
+      const end = line.indexOf('"', 1);
+      cell = end > 0 ? line.slice(1, end) : line.slice(1);
+    } else {
+      cell = line.split(",")[0];
+    }
+    cell = cell.trim();
+    if (!cell) continue;
+    out.push(cell);
+  }
+  // 第一行是表头就丢掉（"姓名"/"name"/"学生" 之类）。
+  if (out.length > 0 && /^(姓名|名字|学生|name|student)$/i.test(out[0])) {
+    out.shift();
+  }
+  // 去重，保留首次出现的顺序。
+  return [...new Set(out)];
+}
+
+function decodeRosterBuffer(buf) {
+  const bytes = new Uint8Array(buf);
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    try {
+      return new TextDecoder("gbk").decode(bytes);
+    } catch {
+      return new TextDecoder("utf-8").decode(bytes);
+    }
+  }
+}
+
+function bindRosterImport() {
+  const btn = $("rc-import");
+  const file = $("rc-file");
+  const note = $("rc-import-note");
+  const area = $("rc-names");
+  if (!btn || !file || !area) return;
+
+  btn.addEventListener("click", () => file.click());
+  file.addEventListener("change", async () => {
+    const f = file.files && file.files[0];
+    if (!f) return;
+    try {
+      const text = decodeRosterBuffer(await f.arrayBuffer());
+      const names = parseRosterCsv(text);
+      if (names.length === 0) {
+        return toast("这个文件里没读到名字（只认第一列）", true);
+      }
+      // 追加而不是覆盖：老师可能已经手填了一部分。
+      const existing = area.value
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const merged = [...new Set([...existing, ...names])];
+      area.value = merged.join("\n");
+      if (note) note.textContent = `已导入 ${names.length} 个名字，名单共 ${merged.length} 个`;
+      toast(`已导入 ${names.length} 个名字`);
+    } catch (e) {
+      toast(`导入失败: ${e}`, true);
+    } finally {
+      file.value = ""; // 允许重复导入同一个文件
+    }
+  });
+}
+
 function openRollcall() {
   openDialog(`
     <h2>点名</h2>
@@ -309,9 +389,15 @@ function openRollcall() {
     </div>
     <p class="note" id="rc-hint">名单（每行一个名字，仅「从名单选择」需要）</p>
     <textarea id="rc-names" rows="7" spellcheck="false" placeholder="张三&#10;李四&#10;王五"></textarea>
+    <div class="row">
+      <button id="rc-import" type="button">导入 CSV</button>
+      <input id="rc-file" type="file" accept=".csv,.txt,text/csv" hidden />
+      <span class="note" id="rc-import-note">也可以直接从 Excel 复制一列粘贴进来</span>
+    </div>
     ${dialogFoot("dlg-ok", "发起点名")}
   `);
   bindCancel();
+  bindRosterImport();
   $("dlg-ok").addEventListener("click", async () => {
     const mode = $("rc-mode").value;
     const names = $("rc-names")
@@ -433,6 +519,7 @@ async function loadConfig() {
     $("cfg-net-after").value = Math.round((c.net?.restart_after_ms ?? 180000) / 1000);
     $("cfg-key-stuck").value = c.key?.stuck_ms ?? 3000;
 
+    $("cfg-ov-hint").value = c.overlay?.hint ?? "";
     $("cfg-ov-x").value = c.overlay?.offset_x ?? 12;
     $("cfg-ov-y").value = c.overlay?.offset_y ?? 8;
 
@@ -468,6 +555,7 @@ async function saveConfig() {
   c.net.restart_after_ms = Math.max(60, Number($("cfg-net-after").value) || 180) * 1000;
   c.key.stuck_ms = Math.max(500, Number($("cfg-key-stuck").value) || 3000);
 
+  c.overlay.hint = $("cfg-ov-hint").value.trim();
   c.overlay.offset_x = Number($("cfg-ov-x").value) || 0;
   c.overlay.offset_y = Number($("cfg-ov-y").value) || 0;
 
@@ -492,6 +580,30 @@ async function saveConfig() {
   }
 }
 
+async function refreshAttendance() {
+  try {
+    const rows = await invoke("attendance", {
+      hours: Number($("at-hours").value),
+      limit: 500,
+    });
+    const tbody = $("at-table").querySelector("tbody");
+    tbody.innerHTML =
+      rows
+        .map(
+          (r) => `<tr>
+          <td class="mono">${fmtTime(r.bucketMs)} ~ ${fmtTime(r.bucketEndMs).slice(11)}</td>
+          <td>${esc(r.seat)}</td>
+          <td>${esc(r.name)}</td>
+          <td class="mono">${fmtTime(r.ts)}</td>
+          <td class="mono">${esc(r.sessionId)}</td>
+        </tr>`,
+        )
+        .join("") || `<tr><td colspan="5" class="empty">这段时间没有点名记录</td></tr>`;
+  } catch (e) {
+    toast(`读取上机记录失败: ${e}`, true);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 导航与事件绑定
 // ---------------------------------------------------------------------------
@@ -507,6 +619,7 @@ $("tabs").addEventListener("click", (e) => {
     .forEach((s) => s.classList.toggle("active", s.id === `tab-${activeTab}`));
   if (activeTab === "events") refreshEvents();
   if (activeTab === "browse") refreshBrowse();
+  if (activeTab === "attendance") refreshAttendance();
   if (activeTab === "settings") loadConfig();
 });
 
@@ -541,6 +654,18 @@ $("btn-lock").addEventListener("click", async () => {
 });
 
 $("ev-refresh").addEventListener("click", refreshEvents);
+$("at-refresh").addEventListener("click", refreshAttendance);
+$("at-export").addEventListener("click", async () => {
+  try {
+    const path = await invoke("export_csv", {
+      kind: "attendance",
+      hours: Number($("at-hours").value),
+    });
+    toast(`已导出: ${path}`);
+  } catch (e) {
+    toast(`导出失败: ${e}`, true);
+  }
+});
 $("br-refresh").addEventListener("click", refreshBrowse);
 $("ev-seat").addEventListener("keydown", (e) => e.key === "Enter" && refreshEvents());
 $("br-kw").addEventListener("keydown", (e) => e.key === "Enter" && refreshBrowse());
@@ -582,6 +707,7 @@ setInterval(async () => {
 setInterval(() => {
   if (activeTab === "events") refreshEvents();
   if (activeTab === "browse") refreshBrowse();
+  if (activeTab === "attendance") refreshAttendance();
 }, 6000);
 
 (async () => {

@@ -746,6 +746,12 @@ pub struct OverlayPolicy {
     pub hover_opacity: u8,
     /// 是否显示 IP。
     pub show_ip: bool,
+    /// 教师端设的**常驻提示**（例如"本节课：自习"）。
+    ///
+    /// 与临时消息（`Command::Message`，到时自动消失）是两回事：
+    /// 这个会一直显示在信息板上，直到教师改掉或清空。
+    #[serde(default)]
+    pub hint: String,
 }
 
 impl Default for OverlayPolicy {
@@ -758,6 +764,7 @@ impl Default for OverlayPolicy {
             idle_opacity: 62,
             hover_opacity: 96,
             show_ip: true,
+            hint: String::new(),
         }
     }
 }

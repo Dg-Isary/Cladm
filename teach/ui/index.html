@@ -27,6 +27,7 @@
       <button data-tab="seats" class="active">座位</button>
       <button data-tab="events">事件</button>
       <button data-tab="browse">浏览</button>
+      <button data-tab="attendance">上机记录</button>
       <button data-tab="settings">策略</button>
     </nav>
 
@@ -115,6 +116,29 @@
         </div>
       </section>
 
+      <!-- 上机记录 -->
+      <section id="tab-attendance" class="tab">
+        <div class="toolbar">
+          <select id="at-hours">
+            <option value="1">最近 1 小时</option>
+            <option value="24" selected>最近 24 小时</option>
+            <option value="168">最近 7 天</option>
+            <option value="720">最近 30 天</option>
+          </select>
+          <button id="at-refresh" class="ghost">刷新</button>
+          <button id="at-export" class="ghost">导出 CSV</button>
+          <span class="note">按 30 分钟一档分组；实际上课约 40 分钟，一档能区隔相邻两节课。</span>
+        </div>
+        <div class="tablewrap">
+          <table id="at-table">
+            <thead>
+              <tr><th style="width:150px">时段</th><th style="width:80px">座位</th><th style="width:120px">姓名</th><th style="width:150px">提交时间</th><th>场次</th></tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+
       <!-- 策略 -->
       <section id="tab-settings" class="tab">
         <div class="settings">
@@ -153,6 +177,7 @@
           <fieldset>
             <legend>悬浮条</legend>
             <p class="hint">右上信息板与任务栏条常驻，不可关闭。</p>
+<label class="row">常驻提示 <input id="cfg-ov-hint" placeholder="例如：本节课自习（留空=不显示）" /></label>
             <label class="row">水平偏移 <input id="cfg-ov-x" type="number" value="12" /></label>
             <label class="row">垂直偏移 <input id="cfg-ov-y" type="number" value="8" /></label>
           </fieldset>
