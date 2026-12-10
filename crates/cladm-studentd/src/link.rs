@@ -253,8 +253,17 @@ fn read_loop(mut stream: TcpStream, tx: Sender<Inbound>, stop: Arc<std::sync::at
 
 fn handle_teacher_msg(hub: &Arc<Hub>, msg: TeacherMsg) {
     match msg {
-        TeacherMsg::Welcome { proto, config_rev } => {
+        TeacherMsg::Welcome {
+            proto,
+            config_rev,
+            name,
+        } => {
             tracing::info!("教师端握手成功，协议 v{proto}，策略 r{config_rev}");
+            // 教师端是权威：它说有就显示，它说没有就清掉。
+            // 学生机被还原清掉本地文件后，重连就能把姓名拿回来。
+            if hub.set_display_name(name.clone()) {
+                tracing::info!("按教师端权威更新姓名：{:?}", name);
+            }
         }
         TeacherMsg::Config { config } => {
             let rev = config.rev;
@@ -346,6 +355,12 @@ fn handle_command(hub: &Arc<Hub>, cmd: Command) {
         Command::StopRollCall { session_id } => {
             crate::ipc::push_rollcall_stop(hub, session_id);
         }
+        Command::ClearName => {
+            // 教师发起了下一次点名：上一次锁定的姓名作废。
+            if hub.set_display_name(None) {
+                tracing::info!("教师端要求清空姓名（新的一次上机）");
+            }
+        }
         Command::AssignName { name } => {
             // 教师更正姓名：直接改显示姓名，不需要学生操作。
             if hub.set_display_name(name.clone()) {
@@ -415,6 +430,7 @@ mod tests {
         data.extend_from_slice(&encode_line(&TeacherMsg::Welcome {
             proto: 1,
             config_rev: 3,
+            name: Some("张三".into()),
         }));
         data.extend_from_slice(&encode_line(&TeacherMsg::Config {
             config: cfg.clone(),
@@ -425,9 +441,14 @@ mod tests {
         let msgs = parse_all(&data);
         assert_eq!(msgs.len(), 3);
         match &msgs[0] {
-            TeacherMsg::Welcome { proto, config_rev } => {
+            TeacherMsg::Welcome {
+                proto,
+                config_rev,
+                name,
+            } => {
                 assert_eq!(*proto, 1);
                 assert_eq!(*config_rev, 3);
+                assert_eq!(name.as_deref(), Some("张三"));
             }
             other => panic!("期望 Welcome，得到 {other:?}"),
         }

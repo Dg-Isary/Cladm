@@ -520,6 +520,7 @@ async function loadConfig() {
     $("cfg-key-stuck").value = c.key?.stuck_ms ?? 3000;
 
     $("cfg-ov-hint").value = c.overlay?.hint ?? "";
+    $("cfg-name-ttl").value = c.name_ttl_hours ?? 12;
     $("cfg-ov-x").value = c.overlay?.offset_x ?? 12;
     $("cfg-ov-y").value = c.overlay?.offset_y ?? 8;
 
@@ -556,6 +557,7 @@ async function saveConfig() {
   c.key.stuck_ms = Math.max(500, Number($("cfg-key-stuck").value) || 3000);
 
   c.overlay.hint = $("cfg-ov-hint").value.trim();
+  c.name_ttl_hours = Math.max(0, Number($("cfg-name-ttl").value) || 0);
   c.overlay.offset_x = Number($("cfg-ov-x").value) || 0;
   c.overlay.offset_y = Number($("cfg-ov-y").value) || 0;
 

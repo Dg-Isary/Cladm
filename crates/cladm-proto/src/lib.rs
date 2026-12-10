@@ -770,7 +770,7 @@ impl Default for OverlayPolicy {
 }
 
 /// 教师端下发给学生端的完整策略集合。
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct AgentConfig {
     #[serde(default)]
     pub rev: u64,
@@ -795,6 +795,38 @@ pub struct AgentConfig {
     /// 主机号覆盖；留空用主机名。
     #[serde(default)]
     pub seat_id_override: Option<String>,
+    /// 点名锁定的姓名保留多久（小时）。0 = 一直保留。
+    ///
+    /// 姓名落盘在数据目录（不还原），所以**重启不会清空**；
+    /// 只有超过这个时长才断（"保持到下次上机，超时后才断"）。
+    #[serde(default = "default_name_ttl_hours")]
+    pub name_ttl_hours: u32,
+}
+
+/// 默认保留 12 小时：够撑完一天的上机，又能在第二天上课前自动断开。
+fn default_name_ttl_hours() -> u32 {
+    12
+}
+
+/// 手写 `Default`（而不是 derive）：`name_ttl_hours` 的默认值必须是 12，
+/// 而 serde 的 `default = "..."` 只管反序列化，管不到 `Default::default()`。
+/// 其余字段与 derive 的结果保持一致，避免改变既有行为。
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            rev: 0,
+            net_enabled: false,
+            net: NetPolicy::default(),
+            eclass: EclassPolicy::default(),
+            key: KeyPolicy::default(),
+            block: BlockPolicy::default(),
+            overlay: OverlayPolicy::default(),
+            spool_dir: None,
+            teacher_addr: None,
+            seat_id_override: None,
+            name_ttl_hours: default_name_ttl_hours(),
+        }
+    }
 }
 
 impl AgentConfig {
@@ -989,6 +1021,10 @@ pub enum Command {
     StopRollCall { session_id: u64 },
     /// 教师更正姓名（学生手写错字、选错人时用）。这不是一种发起方式，只是纠错。
     AssignName { name: Option<String> },
+    /// 清空学生端显示的姓名。
+    ///
+    /// 教师发起点名 = 新的一次上机，上一次锁定的姓名作废。
+    ClearName,
     /// 冒泡式下课：按 `ordinal` 错峰关机/重启。
     StartDismissal { plan: DismissPlan },
     /// 取消本场下课（尚未执行的那部分）。
@@ -1027,7 +1063,16 @@ pub enum TeacherMsg {
     ///
     /// 浏览记录走学生端与教师端之间的**统一信道**（`AgentMsg::Browse`），
     /// 所以这里不再需要告诉学生端"扩展该往哪个 HTTP 端口上报"。
-    Welcome { proto: u32, config_rev: u64 },
+    Welcome {
+        proto: u32,
+        config_rev: u64,
+        /// 教师端认定的「这个座位现在是谁」。
+        ///
+        /// 教师端是姓名的权威方：学生机被还原清掉本地文件后，重连就能拿回来。
+        /// `None` 表示当前没有生效的姓名（学生端应清空显示）。
+        #[serde(default)]
+        name: Option<String>,
+    },
     Config { config: AgentConfig },
     Command { command: Command },
 }

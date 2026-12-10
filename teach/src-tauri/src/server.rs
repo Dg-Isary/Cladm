@@ -93,9 +93,13 @@ fn handle_agent(ctx: Arc<Ctx>, stream: TcpStream) {
 
     // 首次连接即下发策略 —— 学生端出厂不带规则，这是它拿到规则的地方。
     let cfg = ctx.policy.get();
+    // 教师端是姓名的权威方：把当前场次里这个座位占的名字告诉学生端，
+    // 学生机即使被还原清掉了本地文件，重连也能把姓名拿回来。
+    let name = ctx.store.current_name_of(&seat_id).ok().flatten();
     let _ = tx.try_send(encode_line(&TeacherMsg::Welcome {
         proto: PROTO_VERSION,
         config_rev: cfg.rev,
+        name,
     }));
     let _ = tx.try_send(encode_line(&TeacherMsg::Config {
         config: cfg.clone(),

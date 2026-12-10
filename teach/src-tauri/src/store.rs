@@ -101,7 +101,13 @@ impl Store {
                 ts         INTEGER NOT NULL,
                 PRIMARY KEY (session_id, name)
             );
-            CREATE INDEX IF NOT EXISTS idx_claims_seat ON roll_claims(session_id, seat);",
+            CREATE INDEX IF NOT EXISTS idx_claims_seat ON roll_claims(session_id, seat);
+
+            -- 点名场次：用来判断哪一次上机是当前生效的。
+            CREATE TABLE IF NOT EXISTS roll_sessions (
+                session_id INTEGER PRIMARY KEY,
+                started_ts INTEGER NOT NULL
+            );",
         )?;
 
         let store = Self {
@@ -448,6 +454,50 @@ impl Store {
     }
 
     /// 清理超期事件与浏览记录。
+    /// 登记一个新的点名场次（= 新的一次上机）。旧场次的占用随之作废。
+    pub fn start_roll_session(&self, session_id: u64) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT OR REPLACE INTO roll_sessions (session_id, started_ts) VALUES (?1, ?2)",
+            params![session_id as i64, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// 当前生效场次里，这个座位占着的名字。
+    ///
+    /// 只认**最新场次**：教师发起下一次点名后，上一次的锁定就不再作数。
+    pub fn current_name_of(&self, seat: &str) -> Result<Option<String>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT c.name FROM roll_claims c
+             JOIN (SELECT MAX(session_id) AS sid FROM roll_sessions) s
+               ON c.session_id = s.sid
+             WHERE c.seat = ?1 LIMIT 1",
+        )?;
+        let mut rows = stmt.query(params![seat])?;
+        match rows.next()? {
+            Some(r) => Ok(Some(r.get::<_, String>(0)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// 教师更正姓名：把当前场次里这个座位的占用改成指定名字（None = 清空）。
+    pub fn set_claim_for_seat(&self, session_id: u64, seat: &str, name: Option<&str>) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "DELETE FROM roll_claims WHERE session_id=?1 AND seat=?2",
+            params![session_id as i64, seat],
+        )?;
+        if let Some(n) = name {
+            conn.execute(
+                "INSERT OR IGNORE INTO roll_claims (session_id, name, seat, ts) VALUES (?1,?2,?3,?4)",
+                params![session_id as i64, n, seat, now_ms()],
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn prune(&self) -> Result<usize> {
         let cutoff = now_ms() - RETENTION_DAYS * 86_400_000;
         let conn = self.lock();
@@ -720,6 +770,36 @@ mod tests {
         let csv = s.export_attendance_csv(0).unwrap();
         assert!(csv.starts_with("时段起,时段止,座位,姓名,提交时间,点名场次"));
         assert!(csv.contains("张三") && csv.contains("王五"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn current_name_follows_latest_session_only() {
+        let (s, dir) = store("cur");
+        // 场次 1：st01 占住「张三」
+        s.start_roll_session(1).unwrap();
+        assert!(s.try_claim(1, "张三", "st01").unwrap());
+        assert_eq!(s.current_name_of("st01").unwrap().as_deref(), Some("张三"));
+        assert_eq!(s.current_name_of("st02").unwrap(), None, "没占过的座位应为空");
+
+        // 教师发起下一次点名 = 新的一次上机：旧占用立刻作废。
+        s.start_roll_session(2).unwrap();
+        assert_eq!(
+            s.current_name_of("st01").unwrap(),
+            None,
+            "新场次开始后旧姓名不应再生效"
+        );
+
+        // 新场次里重新占名后才生效。
+        assert!(s.try_claim(2, "李四", "st01").unwrap());
+        assert_eq!(s.current_name_of("st01").unwrap().as_deref(), Some("李四"));
+
+        // 教师更正姓名也要落到占用表，否则学生机还原后会把旧名字拿回来。
+        s.set_claim_for_seat(2, "st01", Some("王五")).unwrap();
+        assert_eq!(s.current_name_of("st01").unwrap().as_deref(), Some("王五"));
+        s.set_claim_for_seat(2, "st01", None).unwrap();
+        assert_eq!(s.current_name_of("st01").unwrap(), None);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -221,6 +221,15 @@ fn start_rollcall(
         roll.names = names.clone();
         roll.mode = mode;
     }
+    // 登记场次（= 新的一次上机），并让所有学生端清空上一次锁定的姓名。
+    if let Err(e) = state.store.start_roll_session(session) {
+        tracing::warn!("登记点名场次失败: {e}");
+    }
+    let cleared = state.registry.broadcast(&TeacherMsg::Command {
+        command: Command::ClearName,
+    });
+    tracing::info!("新的一次上机：已通知 {cleared} 台清空旧姓名");
+
     let sent = state.registry.broadcast(&TeacherMsg::Command {
         command: Command::StartRollCall {
             session_id: session,
@@ -246,10 +255,17 @@ fn assign_name(
     name: Option<String>,
 ) -> Result<usize, String> {
     let msg = TeacherMsg::Command {
-        command: Command::AssignName { name },
+        command: Command::AssignName { name: name.clone() },
     };
+    // 更正也要落到教师端的占用表，否则学生机还原后会把旧名字拿回来。
+    let session = state.roll.lock().unwrap_or_else(|p| p.into_inner()).session_id;
     let mut ok = 0;
     for s in &seats {
+        if session != 0 {
+            if let Err(e) = state.store.set_claim_for_seat(session, s, name.as_deref()) {
+                tracing::warn!("更正姓名落库失败({s}): {e}");
+            }
+        }
         if state.registry.send_to(s, &msg) {
             ok += 1;
         }

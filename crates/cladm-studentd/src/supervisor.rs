@@ -108,6 +108,9 @@ pub fn run(hub: Arc<Hub>) {
             continue;
         };
 
+        // 姓名到点就断（保留时长由教师端策略决定；0 = 一直保留）。
+        hub.expire_display_name();
+
         match roster.clone() {
             Some(r) if r.is_complete() => {
                 for entry in &r.entries {

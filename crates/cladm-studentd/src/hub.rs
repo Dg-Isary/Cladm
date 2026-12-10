@@ -18,41 +18,44 @@ use crate::spool::Spool;
 /// 姓名落盘文件名（数据目录，**不还原**）。
 const DISPLAY_NAME_FILE: &str = "display-name.json";
 
-/// 本次开机的时刻（毫秒时间戳）。
-///
-/// 用"现在 - 已开机时长"算。两次调用之间会有几百毫秒抖动，
-/// 所以比较时给 2 分钟容差；真重启会差出几小时以上，不会误判。
-fn boot_epoch_ms() -> i64 {
-    let now = std::time::SystemTime::now()
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    now - cladm_win::sys::uptime_secs() as i64 * 1000
+        .unwrap_or(0)
 }
 
-fn load_display_name(root: &std::path::Path) -> Option<String> {
-    let text = std::fs::read_to_string(root.join(DISPLAY_NAME_FILE)).ok()?;
+/// 保留时长换算成毫秒；0 表示"一直保留"。
+pub fn ttl_ms(hours: u32) -> i64 {
+    hours as i64 * 3_600_000
+}
+
+/// 读回落盘的姓名与写入时刻。
+///
+/// **不再按开机时刻清空**：姓名要保持到下次上机，只有超过保留时长才断。
+/// `ttl_ms` 为 0 时永不因超时而清空。
+fn load_display_name(root: &std::path::Path, ttl: i64) -> Option<(String, i64)> {
+    let path = root.join(DISPLAY_NAME_FILE);
+    let text = std::fs::read_to_string(&path).ok()?;
     let v: serde_json::Value = cladm_proto::parse_json_tolerant(&text)?;
-    let boot = v.get("boot_ms")?.as_i64()?;
-    if (boot - boot_epoch_ms()).abs() > 120_000 {
-        // 开机时刻对不上 = 重启过（或文件是别的机器写的）：按约定清空。
-        tracing::info!("检测到开机时刻变化，清空锁定的姓名");
-        let _ = std::fs::remove_file(root.join(DISPLAY_NAME_FILE));
-        return None;
-    }
     let name = v.get("name")?.as_str()?.trim().to_string();
     if name.is_empty() {
-        None
-    } else {
-        Some(name)
+        return None;
     }
+    let ts = v.get("ts_ms").and_then(|x| x.as_i64()).unwrap_or(0);
+    if ttl > 0 && now_ms() - ts > ttl {
+        tracing::info!("姓名已超过保留时长（{} 小时），清空", ttl / 3_600_000);
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    Some((name, ts))
 }
 
 fn save_display_name(root: &std::path::Path, name: Option<&str>) {
     let path = root.join(DISPLAY_NAME_FILE);
     match name {
         Some(n) => {
-            let body = serde_json::json!({ "name": n, "boot_ms": boot_epoch_ms() });
+            let body = serde_json::json!({ "name": n, "ts_ms": now_ms() });
             if let Err(e) = std::fs::write(&path, body.to_string()) {
                 tracing::warn!("写姓名落盘失败: {e}");
             }
@@ -95,6 +98,8 @@ pub struct Hub {
     // ---- 点名 ----
     /// 本座位当前显示的姓名（点名结果或教师手写）。
     pub display_name: RwLock<Option<String>>,
+    /// 姓名写入时刻（毫秒），用于按保留时长过期。
+    pub display_name_ts: RwLock<i64>,
     /// 正在进行的点名场次与其弹窗形态；`None` 表示没有点名在跑。
     pub active_rollcall: Mutex<Option<(u64, RollMode)>>,
     /// 正在排队的下课场次与它的取消令牌。
@@ -108,7 +113,11 @@ impl Hub {
         let seat = resolve_seat(&cfg);
         let rev = cfg.rev;
         // 姓名要先读出来（paths 马上会被移进结构体）。
-        let persisted_name = load_display_name(&paths.root);
+        let ttl = ttl_ms(cfg.name_ttl_hours);
+        let (persisted_name, persisted_ts) = match load_display_name(&paths.root, ttl) {
+            Some((n, ts)) => (Some(n), ts),
+            None => (None, 0),
+        };
         Self {
             paths,
             cfg: RwLock::new(cfg),
@@ -127,6 +136,7 @@ impl Hub {
             ipc_epoch: AtomicU32::new(0),
             seq: AtomicU64::new(0),
             display_name: RwLock::new(persisted_name),
+            display_name_ts: RwLock::new(persisted_ts),
             active_rollcall: Mutex::new(None),
             active_dismissal: Mutex::new(None),
         }
@@ -282,7 +292,40 @@ impl Hub {
         }
         *cur = next.clone();
         drop(cur);
+        *self
+            .display_name_ts
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = if next.is_some() { now_ms() } else { 0 };
         save_display_name(&self.paths.root, next.as_deref());
+        self.ipc_epoch.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
+    /// 姓名超过保留时长就清空。返回是否真的清了。
+    ///
+    /// 由守护循环定期调用；清空时 bump `ipc_epoch`，界面会自动收到新状态。
+    pub fn expire_display_name(&self) -> bool {
+        let ttl = ttl_ms(self.config().name_ttl_hours);
+        if ttl <= 0 {
+            return false; // 0 = 一直保留
+        }
+        if self.display_name().is_none() {
+            return false;
+        }
+        let ts = *self
+            .display_name_ts
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        if now_ms() - ts <= ttl {
+            return false;
+        }
+        tracing::info!("姓名超过保留时长（{} 小时），清空", self.config().name_ttl_hours);
+        *self.display_name.write().unwrap_or_else(|p| p.into_inner()) = None;
+        *self
+            .display_name_ts
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = 0;
+        save_display_name(&self.paths.root, None);
         self.ipc_epoch.fetch_add(1, Ordering::SeqCst);
         true
     }
@@ -494,13 +537,13 @@ mod tests {
     }
 
     #[test]
-    fn display_name_persists_across_restart_but_not_reboot() {
+    fn display_name_survives_restart_and_expires_after_ttl() {
         let (hub, dir) = test_hub();
         assert!(hub.set_display_name(Some("张三".into())));
         let file = dir.join(DISPLAY_NAME_FILE);
         assert!(file.exists(), "姓名应落盘");
 
-        // 同一个开机周期内重新构造 Hub（= 服务重启）：姓名还在。
+        // 重新构造 Hub（= 服务重启）：姓名还在，重启电脑也不清（不按开机时刻判断）。
         let paths = Paths::new(&dir);
         let spool = Spool::open(&dir).unwrap();
         let again = Hub::new(
@@ -511,14 +554,43 @@ mod tests {
         );
         assert_eq!(again.display_name().as_deref(), Some("张三"), "服务重启应保留");
 
-        // 把落盘文件里的开机时刻改成一个很久以前的值（= 模拟重启过）：必须清空。
+        // 把落盘时间戳改成很久以前（= 超过保留时长）：必须清空。
         let mut v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-        v["boot_ms"] = serde_json::json!(0);
+        v["ts_ms"] = serde_json::json!(0);
         std::fs::write(&file, v.to_string()).unwrap();
-        assert_eq!(load_display_name(&dir), None, "重启后应清空");
+        assert_eq!(
+            load_display_name(&dir, ttl_ms(12)),
+            None,
+            "超过保留时长应清空"
+        );
         assert!(!file.exists(), "过期的落盘文件应顺手删掉");
 
+        // 保留时长为 0 = 一直保留：再旧也不清。
+        std::fs::write(
+            &file,
+            serde_json::json!({ "name": "李四", "ts_ms": 0 }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            load_display_name(&dir, ttl_ms(0)).map(|(n, _)| n).as_deref(),
+            Some("李四"),
+            "ttl=0 应一直保留"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expire_display_name_clears_after_ttl() {
+        let (hub, dir) = test_hub();
+        hub.set_display_name(Some("王五".into()));
+        // 刚写入：不过期。
+        assert!(!hub.expire_display_name(), "刚写入不应过期");
+        // 把时间戳推到很久以前：过期并清空。
+        *hub.display_name_ts.write().unwrap() = 0;
+        assert!(hub.expire_display_name(), "超时后应清空");
+        assert_eq!(hub.display_name(), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -182,6 +182,12 @@
             <label class="row">垂直偏移 <input id="cfg-ov-y" type="number" value="8" /></label>
           </fieldset>
 
+      <fieldset>
+        <legend>点名</legend>
+        <label class="row">姓名保留（小时） <input id="cfg-name-ttl" type="number" min="0" value="12" /></label>
+        <p class="hint">姓名以教师端为准；学生机本地只做缓存，超过这个时长才断。0 = 一直保留。</p>
+      </fieldset>
+
           <fieldset>
             <legend>学生端连接</legend>
             <label class="row">教师端地址 <input id="cfg-teacher" placeholder="留空 = 自动发现" /></label>
