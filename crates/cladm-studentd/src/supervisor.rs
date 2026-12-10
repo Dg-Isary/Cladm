@@ -18,9 +18,12 @@ use cladm_proto::Event;
 
 use crate::hub::Hub;
 use crate::roster_gen;
+use cladm_proto::roster::ROLE_KEYMON;
 
 /// 降级模式下使用的界面进程名（名册不可用时）。
 pub const CLIENT_EXE: &str = "cladm-client.exe";
+/// 降级模式下使用的守护进程名（卡键采集）。
+pub const GUARD_EXE: &str = "cladm-guard.exe";
 
 /// 会话切换（登录/解锁）时置位，让守护循环立即检查一次。
 static FORCE_CHECK: AtomicBool = AtomicBool::new(false);
@@ -43,6 +46,16 @@ pub fn on_session_change(reason: u32) {
 /// 降级路径：名册不可用时至少把界面拉起来。
 pub fn client_path(hub: &Arc<Hub>) -> std::path::PathBuf {
     roster_gen::fallback_client_path(&hub.paths)
+}
+
+/// 降级路径：与自身同目录的 `cladm-guard.exe`（卡键采集）。
+fn guard_path() -> Option<std::path::PathBuf> {
+    let p = std::env::current_exe().ok()?.parent()?.join(GUARD_EXE);
+    if p.exists() {
+        Some(p)
+    } else {
+        None
+    }
 }
 
 /// 每个角色被服务拉起的次数，用于识别"反复被杀"。
@@ -70,6 +83,8 @@ pub fn run(hub: Arc<Hub>) {
     let mut stats = LaunchStats::new();
     let mut roster: Option<Roster> = None;
     let mut next_roster_attempt = Instant::now();
+    // 降级只提示一次，避免每轮刷屏。
+    let mut degraded_logged = false;
 
     while !hub.stop.load(Ordering::SeqCst) {
         // 名册不全就一直重试；失败时走降级模式，至少保证界面在。
@@ -137,7 +152,18 @@ pub fn run(hub: Arc<Hub>) {
                 }
             }
             _ => {
-                // 降级：只拉界面。
+                // 降级：名册不可用。
+                //
+                // **不能只拉界面** —— 那样卡键采集会完全失效，而且没人知道
+                // （老师只会觉得"长按没反应"）。所以降级 = 界面 + keymon。
+                // 用固定文件名，因此只有一个 guard 实例，is_running 判断是准确的。
+                if !degraded_logged {
+                    degraded_logged = true;
+                    tracing::warn!(
+                        "名册不可用，进入降级模式：用固定文件名拉起界面与键盘采集（互锁暂缺）"
+                    );
+                }
+
                 if !cladm_win::process::is_running(CLIENT_EXE) {
                     let exe = client_path(&hub);
                     // 必须带 --role：客户端靠它区分"服务拉起的静默态"与"用户双击的配置态"。
@@ -163,6 +189,30 @@ pub fn run(hub: Arc<Hub>) {
                                 tracing::warn!("降级模式拉起界面失败: {e}");
                             }
                         }
+                    }
+                }
+
+                // 键盘采集：卡键监测是核心需求，降级时也不能丢。
+                if !cladm_win::process::is_running(GUARD_EXE) {
+                    if let Some(exe) = guard_path() {
+                        let args = format!(
+                            "--role {ROLE_KEYMON} --data-dir {}",
+                            hub.paths.root.display()
+                        );
+                        match cladm_win::session::launch_in_session(
+                            session,
+                            &exe.to_string_lossy(),
+                            &args,
+                            None,
+                        ) {
+                            Ok(pid) => {
+                                let n = stats.bump(ROLE_KEYMON);
+                                tracing::info!("降级模式拉起键盘采集 pid={pid}（第 {n} 次）");
+                            }
+                            Err(e) => tracing::warn!("降级模式拉起键盘采集失败: {e}"),
+                        }
+                    } else {
+                        tracing::warn!("找不到 {GUARD_EXE}，卡键监测无法启动");
                     }
                 }
             }

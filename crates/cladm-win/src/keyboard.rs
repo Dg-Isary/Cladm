@@ -60,6 +60,11 @@ struct Shared {
     sink: Mutex<Option<Box<dyn Fn(KeyEvent) + Send + Sync>>>,
     running: AtomicBool,
     hook: AtomicIsize,
+    /// 策略里的 `key.enabled`：关掉时不判定。
+    ///
+    /// 钩子**仍然装着**（这样老师一打开就立刻生效，不用重装钩子），
+    /// 只是不做卡键判定。
+    enabled: AtomicBool,
 }
 
 fn shared() -> &'static Arc<Shared> {
@@ -71,8 +76,19 @@ fn shared() -> &'static Arc<Shared> {
             sink: Mutex::new(None),
             running: AtomicBool::new(false),
             hook: AtomicIsize::new(0),
+            enabled: AtomicBool::new(true),
         })
     })
+}
+
+/// 按策略开/关卡键判定（默认开）。
+pub fn set_enabled(on: bool) {
+    shared().enabled.store(on, Ordering::SeqCst);
+}
+
+/// 卡键判定当前是否开启。
+pub fn is_enabled() -> bool {
+    shared().enabled.load(Ordering::Relaxed)
 }
 
 /// 虚拟键码到可读名字。只覆盖常用键，其余给 `VK_0x..`。
@@ -225,6 +241,20 @@ pub fn start(cfg: WatchConfig, sink: impl Fn(KeyEvent) + Send + Sync + 'static) 
             let s = shared();
             while s.running.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(100));
+
+                // 策略关掉了卡键判定：不报，但把已按下的键重新计时，
+                // 免得老师刚打开就立刻收到一条"按住 10 分钟"的误报。
+                if !s.enabled.load(Ordering::Relaxed) {
+                    if let Ok(mut keys) = s.keys.lock() {
+                        let now = Instant::now();
+                        for st in keys.values_mut() {
+                            st.down_at = now;
+                            st.repeats = 0;
+                        }
+                    }
+                    continue;
+                }
+
                 let (stuck_ms, ignore) = {
                     let c = s.cfg.lock().unwrap();
                     (c.stuck_ms, c.ignore_keys.clone())
@@ -351,5 +381,15 @@ mod tests {
     fn not_running_before_start() {
         assert!(!is_running());
         assert!(currently_down_keys().is_empty() || true);
+    }
+
+    #[test]
+    fn enabled_defaults_on_and_follows_the_switch() {
+        // 策略里的 key.enabled 必须真的能关掉判定。
+        assert!(is_enabled(), "默认应开启");
+        set_enabled(false);
+        assert!(!is_enabled());
+        set_enabled(true);
+        assert!(is_enabled(), "恢复后应重新开启");
     }
 }

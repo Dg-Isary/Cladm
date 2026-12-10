@@ -25,6 +25,12 @@ pub fn start(stop: Arc<std::sync::atomic::AtomicBool>) {
             STUCK_MS.store(key.stuck_ms as i64, Ordering::Relaxed);
             SUSPECT_WINDOW_MS.store(key.suspect_window_ms, Ordering::Relaxed);
             SUSPECT_COUNT.store(key.suspect_count.max(2), Ordering::Relaxed);
+            // 策略里的开关必须真的生效 —— 以前这里完全没看 key.enabled，
+            // 老师关掉卡键监测照样会收到上报。
+            keyboard::set_enabled(key.enabled);
+            if !key.enabled {
+                tracing::info!("策略已关闭卡键判定");
+            }
             keyboard::set_config(WatchConfig {
                 stuck_ms: key.stuck_ms,
                 ignore_keys: key.ignore_keys,
@@ -98,8 +104,9 @@ pub fn start(stop: Arc<std::sync::atomic::AtomicBool>) {
             last_beat = Instant::now();
             let down = keyboard::currently_down_keys();
             tracing::info!(
-                "键盘采集心跳：钩子{}，当前按下 {}",
+                "键盘采集心跳：钩子{}，判定{}，当前按下 {}",
                 if keyboard::is_running() { "正常" } else { "未运行" },
+                if keyboard::is_enabled() { "开启" } else { "已关闭" },
                 if down.is_empty() {
                     "无".to_string()
                 } else {
