@@ -59,6 +59,16 @@ impl Registry {
 
         let now = Instant::now();
         if let Ok(mut m) = self.inner.lock() {
+            if let Some(old) = m.get(&seat.seat_id) {
+                // 同名冲突：要么两台机器撞了座位号，要么同一台重连。
+                // 无论哪种，被顶掉的那条连接会失效，必须让老师看得见。
+                tracing::warn!(
+                    "座位号 {} 冲突：已有连接（主机名 {}）将被新连接（主机名 {}）顶替",
+                    seat.seat_id,
+                    old.seat.hostname,
+                    seat.hostname
+                );
+            }
             m.insert(
                 seat.seat_id.clone(),
                 SeatLink {

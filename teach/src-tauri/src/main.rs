@@ -179,7 +179,7 @@ fn apply_config(state: tauri::State<'_, AppState>, config: AgentConfig) -> Resul
     let cfg = st(state.policy.apply(config))?;
     // 立即推给所有在线座位（离线座位会在下次握手时拿到）。
     let sent = state.registry.broadcast(&TeacherMsg::Config {
-        config: cfg.clone(),
+        config: server::strip_seat_override(cfg.clone()),
     });
     tracing::info!("策略 r{} 已下发到 {sent} 台在线座位", cfg.rev);
     Ok(cfg.rev)

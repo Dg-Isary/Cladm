@@ -440,6 +440,30 @@ fn spawn_subsystems(hub: &Arc<Hub>) -> Vec<std::thread::JoinHandle<()>> {
 }
 
 /// 服务的业务体：由 SCM 的服务主函数调用。
+/// 停止/关机前尽力把 spool 里积压的消息送出去。
+///
+/// 只在链路已连上时做；最多等 4 秒，超时就放弃（事件仍留在 spool，
+/// 下次开机连上教师端后照常补发）。
+fn flush_before_exit(hub: &Arc<Hub>) {
+    let pending = hub.spool.pending_bytes();
+    if pending == 0 {
+        return;
+    }
+    if !hub.teacher_connected.load(Ordering::Relaxed) {
+        tracing::info!("停止前有 {pending} 字节待发，但教师端未连接，留待下次补发");
+        return;
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    while std::time::Instant::now() < deadline && hub.spool.pending_bytes() > 0 {
+        hub.wake_link();
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    tracing::info!(
+        "停止前回传完成，剩余待发 {} 字节",
+        hub.spool.pending_bytes()
+    );
+}
+
 fn service_body(rx: Receiver<cladm_win::service::ServiceEvent>) {
     use cladm_win::service::ServiceEvent;
 
@@ -472,6 +496,11 @@ fn service_body(rx: Receiver<cladm_win::service::ServiceEvent>) {
             | Ok(ServiceEvent::Shutdown)
             | Ok(ServiceEvent::Preshutdown) => {
                 tracing::info!("收到停止指令");
+                // 关机/停止前尽力把积压的事件送出去（最多等 4 秒）。
+                //
+                // 否则这些事件只能留在本机 spool 里，学生机关着的时候
+                // 教师端一条也看不到 —— 表现为"关机了就查不到事件"。
+                flush_before_exit(&hub);
                 // 服务停了，互锁三进程也要停 —— 否则它们会互相拉起，
                 // 表现为"服务停了但界面还在、还卸不干净"。
                 let _ = cladm_win::sys::set_stop_all(&paths.root, true);

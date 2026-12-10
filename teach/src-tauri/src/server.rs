@@ -104,8 +104,9 @@ fn handle_agent(ctx: Arc<Ctx>, stream: TcpStream) {
         config_rev: cfg.rev,
         name,
     }));
+    // 座位号覆盖是每台机器自己的设置，不能广播给所有学生（否则全体抢同一个座位号）。
     let _ = tx.try_send(encode_line(&TeacherMsg::Config {
-        config: cfg.clone(),
+        config: strip_seat_override(cfg.clone()),
     }));
     tracing::info!("座位 {seat_id} 已接入（策略 r{}）", cfg.rev);
 
@@ -120,6 +121,12 @@ fn handle_agent(ctx: Arc<Ctx>, stream: TcpStream) {
                 }
                 match decode_line::<AgentMsg>(text) {
                     Some(AgentMsg::Hello { seat }) => {
+                tracing::info!(
+                    "座位 {} 已连接（主机名 {}，IP {}）",
+                    seat.seat_id,
+                    seat.hostname,
+                    seat.ip
+                );
                         // 重连时可能再来一次 Hello，更新档案即可。
                         let _ = ctx.store.upsert_seat(&seat);
                         ctx.registry.touch(&seat.seat_id, None);
@@ -390,4 +397,18 @@ mod discovery_tests {
         let mut buf = [0u8; 64];
         assert!(sock.recv_from(&mut buf).is_err(), "不应应答无关报文");
     }
+}
+
+/// 下发前剥离 `seat_id_override`：它是**单台机器**的设置，广播出去会让所有学生机
+/// 抢同一个座位号 —— 教师端注册表按座位号做 key，会互相顶掉，
+/// 结果是点名/锁屏/消息投不进去，事件与浏览记录也一起丢。
+pub fn strip_seat_override(mut cfg: cladm_proto::AgentConfig) -> cladm_proto::AgentConfig {
+    if cfg.seat_id_override.is_some() {
+        tracing::warn!(
+            "策略里的座位号覆盖 {:?} 已剥离（不下发）",
+            cfg.seat_id_override
+        );
+        cfg.seat_id_override = None;
+    }
+    cfg
 }

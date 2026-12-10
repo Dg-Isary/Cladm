@@ -148,7 +148,25 @@ impl Hub {
     }
 
     /// 整体替换策略，返回是否有变化。
-    pub fn set_config(&self, new: AgentConfig) -> bool {
+    ///
+    /// **座位号只认本机**：教师端下发的策略里如果带了 `seat_id_override`，
+    /// 那是别的机器的设置，绝不能套到本机头上 —— 否则所有学生机会抢同一个
+    /// 座位号，教师端注册表按座位号做 key、互相顶掉，
+    /// 结果就是点名/锁屏/消息投不进去、事件与浏览记录也一起丢。
+    pub fn set_config(&self, mut new: AgentConfig) -> bool {
+        let local_override = self
+            .cfg
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .seat_id_override
+            .clone();
+        if new.seat_id_override.is_some() && new.seat_id_override != local_override {
+            tracing::warn!(
+                "忽略下发的座位号覆盖 {:?}（座位号只认本机配置）",
+                new.seat_id_override
+            );
+        }
+        new.seat_id_override = local_override;
         let new = new.normalized();
         let changed = {
             let cur = self.cfg.read().unwrap_or_else(|p| p.into_inner());
@@ -157,7 +175,7 @@ impl Hub {
         if changed {
             *self.cfg.write().unwrap_or_else(|p| p.into_inner()) = new.clone();
             self.config_rev.store(new.rev, Ordering::SeqCst);
-            // 座位号可能被教师端重新指定
+            // 座位号不会被下发改动，但 IP 可能变了，所以仍然重解析一次。
             let seat = resolve_seat(&new);
             *self.seat.write().unwrap_or_else(|p| p.into_inner()) = seat;
             self.ipc_epoch.fetch_add(1, Ordering::SeqCst);
@@ -422,7 +440,24 @@ fn resolve_seat(cfg: &AgentConfig) -> SeatInfo {
         .as_deref()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| hostname.clone());
+        .unwrap_or_else(|| hostname.clone())
+        .trim()
+        .to_string();
+    // 座位号绝不能为空：教师端注册表按它做 key，空值会让所有机器撞在一起。
+    let seat_id = if seat_id.is_empty() {
+        let mac = cladm_win::netinfo::primary_mac();
+        let fallback = mac.replace([':', '-'], "").to_lowercase();
+        let fallback = if fallback.is_empty() {
+            format!("unknown-{}", std::process::id())
+        } else {
+            format!("unknown-{fallback}")
+        };
+        tracing::warn!("座位号为空，退回 {fallback}");
+        fallback
+    } else {
+        seat_id
+    };
+    tracing::info!("本机座位号 {}（主机名 {}）", seat_id, hostname);
     let ip = cladm_win::netinfo::primary_ipv4()
         .map(|i| i.to_string())
         .unwrap_or_default();
@@ -475,12 +510,51 @@ mod tests {
     }
 
     #[test]
-    fn override_changes_seat_id() {
+    fn pushed_override_never_changes_seat_id() {
+        // 教师端下发的策略里带座位号覆盖 —— 那是**别的机器**的设置，
+        // 绝不能套到本机：否则所有学生机抢同一个座位号，教师端注册表互相顶掉，
+        // 点名/锁屏/消息投不进去，事件与浏览记录也一起丢。
         let (hub, dir) = test_hub();
+        let before = hub.seat_info().seat_id;
+
         let mut cfg = default_config();
         cfg.seat_id_override = Some("st07".into());
-        assert!(hub.set_config(cfg));
-        assert_eq!(hub.seat_info().seat_id, "st07");
+        cfg.key.stuck_ms = 4321; // 带上别的变化，确认策略确实被应用
+        assert!(hub.set_config(cfg), "策略本身有变化，应报告已变更");
+
+        assert_eq!(
+            hub.seat_info().seat_id,
+            before,
+            "下发的座位号覆盖必须被忽略"
+        );
+        assert_eq!(hub.config().key.stuck_ms, 4321, "其余策略应照常生效");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_override_survives_a_push() {
+        // 本机自己配的覆盖值（开机时读进 Hub）不能被下发的策略冲掉。
+        let dir = std::env::temp_dir().join(format!("cladm-hub-local-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths::new(&dir);
+        paths.ensure().unwrap();
+        let mut local = default_config();
+        local.seat_id_override = Some("st07".into());
+        let hub = Hub::new(
+            paths,
+            local,
+            Spool::open(&dir).unwrap(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(hub.seat_info().seat_id, "st07", "本机覆盖应生效");
+
+        // 教师端推来的策略带了个不同的覆盖值：必须被忽略。
+        let mut pushed = default_config();
+        pushed.seat_id_override = Some("st99".into());
+        pushed.key.stuck_ms = 1234;
+        hub.set_config(pushed);
+        assert_eq!(hub.seat_info().seat_id, "st07", "本机覆盖不能被下发冲掉");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
