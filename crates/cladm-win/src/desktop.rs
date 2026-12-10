@@ -345,25 +345,84 @@ pub fn tray_notify_rect() -> Option<(i32, i32, i32, i32)> {
     }
 }
 
+/// 停靠计划（纯函数，便于测试）。
+///
+/// 返回 `None` 表示**这次别动**：任务栏或托盘矩形不可信时（展开隐藏图标、
+/// 任务栏重建等瞬间 `TrayNotifyWnd` 的矩形会变得离谱），宁可保持原位，
+/// 也不要把它挪到屏幕外 —— 那看起来就是"任务栏条不见了"。
+pub fn plan_dock(
+    taskbar: (i32, i32, i32, i32),
+    tray: Option<(i32, i32, i32, i32)>,
+    width: i32,
+    margin_right: i32,
+    scale: f32,
+) -> Option<(i32, i32, i32, i32)> {
+    let (left, top, right, bottom) = taskbar;
+    let tb_w = right - left;
+    let tb_h = bottom - top;
+    // 任务栏矩形必须像样：太窄/太扁说明正在重建或读到了别的窗口。
+    if tb_w < 200 || tb_h < 16 {
+        return None;
+    }
+    let height = tb_h.max(24);
+    let s = dpi_scale(scale);
+    let want = (width as f32 * s).round() as i32;
+    let w = want.clamp(120, (tb_w - 80).max(120)).min(tb_w);
+    if w <= 0 {
+        return None;
+    }
+
+    // 托盘矩形可信才贴着它左侧；不可信就退到任务栏右端。
+    let tray_left = match tray {
+        Some((tl, tt, tr, tb)) if tr > tl && tb > tt && (tb - tt) >= 8 && tl >= left && tr <= right + 8 => {
+            Some(tl)
+        }
+        _ => None,
+    };
+    let x_right = right - w - margin_right;
+    let x = match tray_left {
+        Some(tl) => {
+            let cand = tl - w - margin_right;
+            if cand >= left {
+                cand
+            } else {
+                x_right
+            }
+        }
+        None => x_right,
+    };
+
+    // 结果必须落在任务栏范围内，否则宁可不动。
+    if x < left || x + w > right || height <= 0 {
+        return None;
+    }
+    Some((x, top, w, height))
+}
+
 /// 把窗口贴到任务栏右端停靠：与任务栏同高、垂直居中。
 ///
 /// Win11 不允许真正的子窗口嵌入，所以这是"视觉上融入任务栏"的方案：
 /// 尺寸与位置都跟随任务栏，任务栏一动这里就跟着动。
+///
+/// 矩形不可信时**保持原位不动**（见 `plan_dock`）。
 pub fn dock_to_taskbar(hwnd: isize, width: i32, margin_right: i32, scale: f32) -> bool {
-    let Some((left, top, right, bottom)) = taskbar_rect() else {
-        return false;
-    };
-    // 任务栏在屏幕顶部还是底部都能算：直接取它的高。
-    let height = (bottom - top).max(24);
-    let s = dpi_scale(scale);
-    let w = ((width as f32 * s).round() as i32).min((right - left) - 80).max(120);
+    dock_to_taskbar_ex(hwnd, width, margin_right, scale).0
+}
 
-    // 优先紧贴托盘左侧；找不到托盘才退到最右端。
-    let x = match tray_notify_rect() {
-        Some((tl, _, _, _)) if tl > left + w => tl - w - margin_right,
-        _ => right - w - margin_right,
+/// 同 `dock_to_taskbar`，额外返回一句说明（给诊断日志用）。
+pub fn dock_to_taskbar_ex(
+    hwnd: isize,
+    width: i32,
+    margin_right: i32,
+    scale: f32,
+) -> (bool, &'static str) {
+    let Some(tb) = taskbar_rect() else {
+        return (false, "找不到任务栏");
     };
-    let y = top;
+    let Some((x, y, w, height)) = plan_dock(tb, tray_notify_rect(), width, margin_right, scale)
+    else {
+        return (false, "任务栏/托盘矩形不可信，保持原位");
+    };
 
     unsafe {
         let target = HWND(hwnd as *mut _);
@@ -387,10 +446,10 @@ pub fn dock_to_taskbar(hwnd: isize, width: i32, margin_right: i32, scale: f32) -
             && (cur.bottom - cur.top) == height
             && IsWindowVisible(target).as_bool()
         {
-            return true;
+            return (true, "位置未变");
         }
 
-        SetWindowPos(
+        let ok = SetWindowPos(
             target,
             Some(HWND_TOPMOST),
             x,
@@ -399,7 +458,8 @@ pub fn dock_to_taskbar(hwnd: isize, width: i32, margin_right: i32, scale: f32) -
             height,
             SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
         )
-        .is_ok()
+        .is_ok();
+        (ok, if ok { "已停靠" } else { "SetWindowPos 失败" })
     }
 }
 
@@ -414,6 +474,51 @@ mod tests {
         assert!(r.is_some(), "应能找到 Shell_TrayWnd");
         let (l, t, rr, b) = r.unwrap();
         assert!(rr > l && b > t, "任务栏矩形应有正面积: {:?}", (l, t, rr, b));
+    }
+
+    #[test]
+    fn plan_dock_uses_tray_when_trustworthy() {
+        // 1920 宽的任务栏，托盘从 1700 开始：条子贴托盘左侧。
+        let tb = (0, 1032, 1920, 1080);
+        let tray = Some((1700, 1032, 1900, 1080));
+        let (x, y, w, h) = plan_dock(tb, tray, 232, 8, 1.0).expect("应能算出位置");
+        assert_eq!(x, 1700 - 232 - 8);
+        assert_eq!(y, 1032);
+        assert_eq!(w, 232);
+        assert_eq!(h, 48);
+    }
+
+    #[test]
+    fn plan_dock_falls_back_when_tray_is_bogus() {
+        let tb = (0, 1032, 1920, 1080);
+        // 展开隐藏图标时可能读到这种离谱矩形：面积为负 / 跑到任务栏外。
+        for tray in [
+            Some((1700, 1032, 1600, 1080)),
+            Some((5000, 1032, 5100, 1080)),
+            Some((1700, 1032, 1700, 1080)),
+            None,
+        ] {
+            let got = plan_dock(tb, tray, 232, 8, 1.0).expect("托盘不可信应退回右端");
+            assert_eq!(got.0, 1920 - 232 - 8, "应退回任务栏右端: {tray:?}");
+        }
+    }
+
+    #[test]
+    fn plan_dock_refuses_to_move_on_bogus_taskbar() {
+        // 任务栏重建的瞬间：矩形没有意义 → 宁可不动（返回 None）。
+        assert!(plan_dock((0, 0, 10, 4), None, 232, 8, 1.0).is_none());
+        assert!(plan_dock((0, 1032, 1920, 1034), None, 232, 8, 1.0).is_none());
+        // 算出来的位置跑到任务栏左边（右边距大得离谱）也要拒绝。
+        assert!(plan_dock((0, 1032, 1920, 1080), None, 232, 5000, 1.0).is_none());
+    }
+
+    #[test]
+    fn plan_dock_falls_back_when_tray_is_too_far_left() {
+        // 托盘贴在任务栏最左边：贴它左侧会跑到屏幕外 → 退回右端。
+        let tb = (0, 1032, 400, 1080);
+        let tray = Some((210, 1032, 400, 1080));
+        let (x, _, w, _) = plan_dock(tb, tray, 232, 8, 1.0).expect("应退回右端而不是拒绝");
+        assert_eq!(x, 400 - w - 8);
     }
 
     #[test]

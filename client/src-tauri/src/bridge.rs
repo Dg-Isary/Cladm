@@ -25,6 +25,9 @@ use tauri::{AppHandle, Emitter, Manager};
 
 type Writer = Arc<Mutex<File>>;
 
+/// 是否已经收到过服务配置（诊断用）。
+static GOT_CONFIG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub struct Bridge {
     app: AppHandle,
     /// 与服务的连接写端。未连接时为 None，事件直接丢弃（钩子不能阻塞）。
@@ -67,6 +70,21 @@ impl Bridge {
     }
 
     fn connect_loop(self: Arc<Self>) {
+        let mut attempts: u32 = 0;
+
+        // 6 秒内没收到服务配置就记一条：界面此时会一直显示 "--"。
+        let watchdog = self.clone();
+        std::thread::Builder::new()
+            .name("cladm-client-cfgwatch".into())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_secs(6));
+                if !GOT_CONFIG.load(std::sync::atomic::Ordering::Relaxed) {
+                    crate::diag_global("6 秒内未收到服务配置（界面会显示 --）");
+                }
+                let _ = &watchdog;
+            })
+            .ok();
+
         loop {
             // 服务可能还没起来（开机顺序），带重试。
             match pipe::connect(
@@ -81,6 +99,7 @@ impl Bridge {
                     }
                     *self.connected.lock().unwrap_or_else(|p| p.into_inner()) = true;
                     tracing::info!("已连接服务 IPC");
+                    crate::diag_global("IPC 已连接服务");
 
                     let hello = ClientToService::Hello {
                         pid: Some(std::process::id()),
@@ -119,8 +138,14 @@ impl Bridge {
                     }
                     *self.connected.lock().unwrap_or_else(|p| p.into_inner()) = false;
                 }
-                Err(_) => {
-                    // 连不上就安静等下一轮，避免刷日志。
+                Err(e) => {
+                    // 连不上**不能静默**：界面会一直显示 "--"，
+                    // 老师只看到"机号不显示"，看不到原因。
+                    // 第 1 次与之后每 10 次记一条，避免刷日志。
+                    attempts += 1;
+                    if attempts == 1 || attempts % 10 == 0 {
+                        crate::diag_global(&format!("IPC 连接失败（第 {attempts} 次）：{e}"));
+                    }
                     std::thread::sleep(Duration::from_secs(1));
                 }
             }
@@ -144,6 +169,12 @@ impl Bridge {
     fn handle(&self, msg: ServiceToClient) {
         match msg {
             ServiceToClient::Config { seat, overlay, key } => {
+                if !GOT_CONFIG.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    crate::diag_global(&format!(
+                        "收到服务配置：seat_id={} hostname={}",
+                        seat.seat_id, seat.hostname
+                    ));
+                }
                 // 策略里的悬浮条偏移已不再生效：两个窗口的位置由 main.rs 按
                 // 固定规则摆放（右上角 / 托盘左侧），常驻且不可关。
                 // 卡键阈值下发到 keymon 进程由它自己消费；界面进程只保留一份用于展示。

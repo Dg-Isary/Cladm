@@ -227,6 +227,7 @@ pub fn run(hub: Arc<Hub>) {
 
 pub(crate) fn handle_conn(hub: &Arc<Hub>, mut conn: pipe::Connection) {
     let id = register(conn.writer());
+    tracing::info!("IPC 客户端接入（{id}），当前在线 {} 个", connected_clients());
     // 接入即推一次配置，界面不用等下一次策略变更。
     push_config(hub);
 

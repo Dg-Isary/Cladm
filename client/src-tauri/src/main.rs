@@ -329,6 +329,16 @@ fn diag(dir: &std::path::Path, what: &str) {
     }
 }
 
+/// 诊断日志目录（启动时设一次，供 bridge 等没有 dir 的地方写日志）。
+static DIAG_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// 不带目录的诊断写入（给 bridge / panic hook 用）。
+pub fn diag_global(what: &str) {
+    if let Some(dir) = DIAG_DIR.get() {
+        diag(dir, what);
+    }
+}
+
 /// 命令行开关：是否要求关闭/恢复界面。
 ///
 /// `cladm-client.exe -exit`   → 关闭界面（并阻止服务与互锁把它拉回来）
@@ -393,7 +403,13 @@ fn main() {
         return;
     }
 
+    let _ = DIAG_DIR.set(dir.clone());
     diag(&dir, &format!("启动 args={:?}", std::env::args().skip(1).collect::<Vec<_>>()));
+
+    // 崩溃也要留痕：否则真机上"界面闪退"什么都查不到。
+    std::panic::set_hook(Box::new(|info| {
+        diag_global(&format!("PANIC: {info}"));
+    }));
 
     // 紧急停止：安装目录里有 cladm.stop 就直接不启动（注意：**不清除**它 ——
     // 只有服务正常启动才会清；管理员放标记就是要全部停掉）。
