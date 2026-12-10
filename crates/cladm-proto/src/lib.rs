@@ -731,6 +731,9 @@ pub const LEGACY_BLOCK_TEMPLATE: [&str; 5] = [
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct OverlayPolicy {
+    /// **已作废**：两个悬浮条常驻，这个开关不再生效。
+    /// 字段保留只为兼容已经下发的旧配置（反序列化不报错）。
+    #[serde(default)]
     pub enabled: bool,
     /// 是否显示主机号。
     pub show_seat: bool,

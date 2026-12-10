@@ -100,7 +100,6 @@ pub fn run(hub: Arc<Hub>) {
         }
 
         let forced = FORCE_CHECK.swap(false, Ordering::SeqCst);
-        let cfg = hub.config();
 
         let Some(session) = cladm_win::session::preferred_session() else {
             tracing::debug!("当前没有可用的用户会话，暂不拉起进程");
@@ -112,11 +111,10 @@ pub fn run(hub: Arc<Hub>) {
         match roster.clone() {
             Some(r) if r.is_complete() => {
                 for entry in &r.entries {
-                    // 界面被策略关掉、或被 `-exit` 明确要求关闭时不拉它；
+                    // 悬浮条**常驻**，不看策略开关；只有 `-exit` 明确要求关闭时不拉。
                     // 键鼠采集与看门照常。
                     if entry.role == ROLE_OVERLAY
-                        && (!cfg.overlay.enabled
-                            || cladm_win::sys::overlay_disabled(&hub.paths.root))
+                        && cladm_win::sys::overlay_disabled(&hub.paths.root)
                     {
                         continue;
                     }
@@ -128,7 +126,7 @@ pub fn run(hub: Arc<Hub>) {
             }
             _ => {
                 // 降级：只拉界面。
-                if cfg.overlay.enabled && !cladm_win::process::is_running(CLIENT_EXE) {
+                if !cladm_win::process::is_running(CLIENT_EXE) {
                     let exe = client_path(&hub);
                     // 必须带 --role：客户端靠它区分"服务拉起的静默态"与"用户双击的配置态"。
                     // 少了这个参数，降级路径会当着学生的面弹出配置窗口。

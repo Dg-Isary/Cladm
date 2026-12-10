@@ -433,7 +433,6 @@ async function loadConfig() {
     $("cfg-net-after").value = Math.round((c.net?.restart_after_ms ?? 180000) / 1000);
     $("cfg-key-stuck").value = c.key?.stuck_ms ?? 3000;
 
-    $("cfg-ov-enabled").checked = !!c.overlay?.enabled;
     $("cfg-ov-x").value = c.overlay?.offset_x ?? 12;
     $("cfg-ov-y").value = c.overlay?.offset_y ?? 8;
 
@@ -469,7 +468,6 @@ async function saveConfig() {
   c.net.restart_after_ms = Math.max(60, Number($("cfg-net-after").value) || 180) * 1000;
   c.key.stuck_ms = Math.max(500, Number($("cfg-key-stuck").value) || 3000);
 
-  c.overlay.enabled = $("cfg-ov-enabled").checked;
   c.overlay.offset_x = Number($("cfg-ov-x").value) || 0;
   c.overlay.offset_y = Number($("cfg-ov-y").value) || 0;
 

@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,17 +22,6 @@ pub struct DismissalInfo {
 use cladm_win::pipe;
 use tauri::{AppHandle, Emitter, Manager};
 
-/// 悬浮条距任务栏右边缘的水平偏移。
-static OFFSET_X: AtomicI32 = AtomicI32::new(12);
-/// 悬浮条距任务栏上边缘的垂直偏移（负值表示进入任务栏内部）。
-static OFFSET_Y: AtomicI32 = AtomicI32::new(8);
-
-pub fn offsets() -> (i32, i32) {
-    (
-        OFFSET_X.load(Ordering::Relaxed),
-        OFFSET_Y.load(Ordering::Relaxed),
-    )
-}
 
 type Writer = Arc<Mutex<File>>;
 
@@ -156,12 +144,11 @@ impl Bridge {
     fn handle(&self, msg: ServiceToClient) {
         match msg {
             ServiceToClient::Config { seat, overlay, key } => {
-                OFFSET_X.store(overlay.offset_x, Ordering::Relaxed);
-                OFFSET_Y.store(overlay.offset_y, Ordering::Relaxed);
+                // 策略里的悬浮条偏移已不再生效：两个窗口的位置由 main.rs 按
+                // 固定规则摆放（右上角 / 托盘左侧），常驻且不可关。
                 // 卡键阈值下发到 keymon 进程由它自己消费；界面进程只保留一份用于展示。
                 *self.key_policy.lock().unwrap_or_else(|p| p.into_inner()) = key;
 
-                self.apply_window(&overlay);
                 self.emit_overlay(&seat, &overlay);
             }
             ServiceToClient::Message {
@@ -368,28 +355,6 @@ impl Bridge {
             .pending_rollcall
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = None;
-    }
-
-    /// 按策略显示/隐藏并重新摆放窗口。
-    fn apply_window(&self, overlay: &OverlayPolicy) {
-        let Some(win) = self.app.get_webview_window("overlay") else {
-            return;
-        };
-        if !overlay.enabled {
-            let _ = win.hide();
-            return;
-        }
-        let _ = win.show();
-        use tauri::Manager as _;
-        // 尺寸由前端 set_expanded 控制，这里只校正位置。
-        let size = win
-            .inner_size()
-            .map(|s| (s.width as i32, s.height as i32))
-            .unwrap_or((148, 38));
-        if let Ok(hwnd) = win.hwnd() {
-            let (ox, oy) = offsets();
-            cladm_win::window::place_bottom_right(hwnd.0 as isize, size.0, size.1, ox, oy);
-        }
     }
 
     fn emit_overlay(&self, seat: &SeatInfo, overlay: &OverlayPolicy) {

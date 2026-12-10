@@ -375,6 +375,15 @@ fn main() {
         return;
     }
 
+    // 配置界面**只给管理员**：学生双击本程序不该看到任何窗口。
+    // 平时两个悬浮条由服务带 `--role` 拉起，不走这条路径。
+    // （学生如果有管理员权限，那是权限模型的边界，见文档"已知限制"。）
+    if !std::env::args().any(|a| a == "--role") && !cladm_win::process::is_elevated() {
+        eprintln!("cladm 学生端已在运行（右上信息板 + 任务栏条）。");
+        eprintln!("配置界面需要管理员权限：右键 cladm-client.exe → 以管理员身份运行。");
+        return;
+    }
+
     // WebView2 缺失或缓存目录不可写时干净退出，而不是在事件循环里 panic。
     if let Err(e) = cladm_win::sys::check_webview_ready() {
         tracing::error!("{e}");
@@ -400,10 +409,9 @@ fn main() {
         .setup(move |app| {
             let handle = app.handle().clone();
             let bridge = bridge::Bridge::start(handle);
-            let cfg = read_local_config(&setup_dir);
 
-            // 有 `--role` 说明是服务拉起的后台态：静默，只显示两个信息窗口。
-            // 没有则是人手动双击 —— 这时候必须给出配置界面，而不是毫无反应。
+            // 有 `--role` 说明是服务拉起的后台态（静默，不弹任何窗口）；
+            // 没有则是管理员手动打开配置界面（非管理员在 main 里就被挡掉了）。
             let managed = std::env::args().any(|a| a == "--role");
             if managed {
                 start_interlock(setup_dir.clone());
@@ -412,12 +420,11 @@ fn main() {
                     let _ = w.show();
                     let _ = w.set_focus();
                 }
-                tracing::info!("以配置模式启动（未带 --role）");
+                tracing::info!("以配置模式启动（管理员，未带 --role）");
             }
 
-            if managed {
-
-            // --- 桌面层信息板：右上角，挂到壁纸层 ---
+            // 两个悬浮条**常驻**：不管谁启动本程序都摆好（策略里的开关已作废）。
+            // --- 桌面层信息板：右上角 ---
             if let Some(w) = app.get_webview_window("desktop") {
                 match w.hwnd() {
                     Ok(h) => {
@@ -441,9 +448,6 @@ fn main() {
                     }
                     Err(e) => tracing::warn!("拿不到桌面层窗口句柄: {e}"),
                 }
-                if !cfg.overlay.enabled {
-                    let _ = w.hide();
-                }
             }
 
             // --- 任务栏停靠条 ---
@@ -460,9 +464,6 @@ fn main() {
                         tracing::info!("任务栏停靠: {ok}");
                     }
                     Err(e) => tracing::warn!("拿不到任务栏窗口句柄: {e}"),
-                }
-                if !cfg.overlay.enabled {
-                    let _ = w.hide();
                 }
             }
 
@@ -508,14 +509,6 @@ fn main() {
                     .ok();
             }
 
-            } else {
-                // 配置模式：把两个信息窗口藏起来，只留配置窗。
-                for label in ["desktop", "taskbar"] {
-                    if let Some(w) = app.get_webview_window(label) {
-                        let _ = w.hide();
-                    }
-                }
-            }
 
             // 关掉 WebView2 的宿主级右键菜单（页面里的 preventDefault 拦不住它）
             for label in ["config", "desktop", "taskbar", "rollcall", "dismissal"] {
