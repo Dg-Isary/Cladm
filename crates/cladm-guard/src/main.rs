@@ -67,7 +67,8 @@ fn main() {
         &format!("guard-{role}"),
         false,
         false,
-        "warn",
+        // info：卡键链路的"钩子装上了吗/判定到卡键了吗"必须看得见。
+        "info",
     );
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -105,6 +106,7 @@ fn main() {
     }
 
     if role == ROLE_KEYMON {
+        tracing::info!("keymon 启动 pid={}", std::process::id());
         keymon::start(stop);
         return;
     }

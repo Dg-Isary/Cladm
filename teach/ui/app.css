@@ -154,6 +154,64 @@ textarea { width: 100%; resize: vertical; font-family: Consolas, monospace; }
 .seatcard:hover { background: var(--panel2); }
 .seatcard.online { border-left-color: var(--ok); }
 .seatcard.offline { border-left-color: #475569; opacity: 0.72; }
+/* 离线档案（来自数据库，可删除）：虚线框 + 更暗，一眼能和在线机器分开。 */
+.seatcard.known {
+  border-style: dashed;
+  border-left-style: solid;
+  opacity: 0.55;
+  filter: grayscale(0.6);
+}
+.seatcard.known .id { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.seatcard .forget {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid rgba(248, 113, 113, 0.5);
+  background: transparent;
+  color: var(--bad);
+  cursor: pointer;
+}
+.seatcard .forget:hover { background: rgba(248, 113, 113, 0.15); }
+.legend {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0 8px;
+  font-size: 11px;
+  color: var(--dim);
+}
+.legend .chip { margin-left: 8px; }
+.legend .note { display: block; width: 100%; margin-top: 4px; line-height: 1.7; }
+/* 离线档案（来自数据库，可删除）：虚线框 + 更暗，一眼能和在线机器分开。 */
+.seatcard.known {
+  border-style: dashed;
+  border-left-style: solid;
+  opacity: 0.55;
+  filter: grayscale(0.6);
+}
+.seatcard.known .id { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.seatcard .forget {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid rgba(248, 113, 113, 0.5);
+  background: transparent;
+  color: var(--bad);
+  cursor: pointer;
+}
+.seatcard .forget:hover { background: rgba(248, 113, 113, 0.15); }
+.legend {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0 8px;
+  font-size: 11px;
+  color: var(--dim);
+}
+.legend .chip { margin-left: 6px; }
+.legend .note { margin-left: 10px; }
 .seatcard.sel { border-color: var(--accent); background: rgba(96, 165, 250, 0.12); }
 
 .seatcard .id { font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; }
@@ -169,6 +227,9 @@ textarea { width: 100%; resize: vertical; font-family: Consolas, monospace; }
   color: var(--dim);
 }
 .chip.ok { color: var(--ok); border-color: rgba(52, 211, 153, 0.45); }
+/* 开关类：蓝=开，灰=关。刻意不用红 —— 没启用不是故障。 */
+.chip.on { color: #93c5fd; border-color: rgba(147, 197, 253, 0.5); }
+.chip.off { color: #94a3b8; border-color: rgba(148, 163, 184, 0.35); }
 .chip.bad { color: var(--bad); border-color: rgba(248, 113, 113, 0.45); }
 .chip.warn { color: var(--warn); border-color: rgba(251, 191, 36, 0.45); }
 

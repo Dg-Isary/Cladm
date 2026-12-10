@@ -41,6 +41,15 @@ pub fn start(stop: Arc<std::sync::atomic::AtomicBool>) {
         ignore_keys: vec!["Unknown".to_string()],
     };
 
+    tracing::info!(
+        "键盘采集启动：阈值 {} ms，忽略 {:?}",
+        cfg.stuck_ms,
+        cfg.ignore_keys
+    );
+    if keyboard::is_running() {
+        tracing::debug!("键盘钩子此前已在运行");
+    }
+
     if let Err(e) = keyboard::start(cfg, move |ev: KeyEvent| {
         sink_client.send(&ClientToService::KeyStuck {
             vk: ev.vk,
@@ -69,10 +78,34 @@ pub fn start(stop: Arc<std::sync::atomic::AtomicBool>) {
         }
     }) {
         tracing::error!("安装键盘钩子失败: {e}");
+    } else {
+        // 钩子是在内部线程里异步安装的，这里等一下再判，避免误报"未就绪"。
+        std::thread::sleep(Duration::from_millis(300));
+        if keyboard::is_running() {
+            tracing::info!("键盘钩子已就绪");
+        } else {
+            // spawn 成功但钩子没装上：这是"卡键永远不报"的典型原因。
+            tracing::error!("键盘钩子未就绪（SetWindowsHookEx 可能失败）");
+        }
     }
 
     // 保持进程存活；钩子本身在 cladm-win 内部线程里跑消息循环。
+    // 每 60 秒记一条心跳：能一眼看出钩子在不在工作、当前按着哪些键。
+    let mut last_beat = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(500));
+        if last_beat.elapsed() >= Duration::from_secs(60) {
+            last_beat = Instant::now();
+            let down = keyboard::currently_down_keys();
+            tracing::info!(
+                "键盘采集心跳：钩子{}，当前按下 {}",
+                if keyboard::is_running() { "正常" } else { "未运行" },
+                if down.is_empty() {
+                    "无".to_string()
+                } else {
+                    down.join("+")
+                }
+            );
+        }
     }
 }

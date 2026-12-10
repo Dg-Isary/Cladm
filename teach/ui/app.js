@@ -33,6 +33,15 @@ function fmtTime(ms) {
   return `${d.getMonth() + 1}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
+/// 把"多少毫秒前"说成人话。
+function fmtAgo(ms) {
+  const s = Math.max(0, Math.round((ms ?? 0) / 1000));
+  if (s < 60) return `${s} 秒前`;
+  if (s < 3600) return `${Math.round(s / 60)} 分钟前`;
+  if (s < 86400) return `${Math.round(s / 3600)} 小时前`;
+  return `${Math.round(s / 86400)} 天前`;
+}
+
 function esc(v) {
   return String(v ?? "").replace(/[&<>"']/g, (c) =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c],
@@ -52,9 +61,27 @@ function updateSelInfo() {
 // 座位
 // ---------------------------------------------------------------------------
 
-function flagChip(label, state) {
+/**
+ * 健康状态标签：绿=正常 / 红=异常 / 灰=暂无心跳数据。
+ *
+ * 只用于**真的有好坏之分**的东西（在线、网络）。
+ */
+function healthChip(label, state) {
   const cls = state === true ? "ok" : state === false ? "bad" : "";
   return `<span class="chip ${cls}">${esc(label)}</span>`;
+}
+
+/**
+ * 开关状态标签：蓝=开 / 灰=关。
+ *
+ * 「极域」「拦截」是**功能开关**，不是健康状态 —— 没开不代表出故障。
+ * 以前它们也用红/绿，红色会让人以为机器坏了，其实只是这节课没启用。
+ */
+function toggleChip(label, on) {
+  const known = on === true || on === false;
+  const cls = !known ? "off" : on ? "on" : "off";
+  const text = !known ? `${label} ?` : `${label} ${on ? "开" : "关"}`;
+  return `<span class="chip ${cls}">${esc(text)}</span>`;
 }
 
 function renderSeats() {
@@ -76,15 +103,25 @@ function renderSeats() {
       const spoolChip =
         spool > 0 ? `<span class="chip warn">待传 ${spool}</span>` : "";
 
-      return `<div class="seatcard ${online ? "online" : "offline"} ${isSel ? "sel" : ""}" data-seat="${esc(id)}">
-        <div class="id">${esc(id)}</div>
+      // 离线档案：来自数据库，没有心跳数据；给"最后在线"时间与删除按钮。
+      const known = !!s.known;
+      const lastSeen = known
+        ? `<div class="meta">最后在线：${fmtAgo(s.lastSeenMsAgo)}</div>`
+        : "";
+      const forgetBtn = known
+        ? `<button class="forget" data-forget="${esc(id)}" title="把这台离线机器从名单里删掉">删除</button>`
+        : "";
+
+      return `<div class="seatcard ${online ? "online" : "offline"} ${known ? "known" : ""} ${isSel ? "sel" : ""}" data-seat="${esc(id)}">
+        <div class="id"><span>${esc(id)}</span>${forgetBtn}</div>
         <div class="name">${esc(name)}</div>
         <div class="meta">${esc(s.ip || "—")}${s.hostname && s.hostname !== id ? " · " + esc(s.hostname) : ""}</div>
+        ${lastSeen}
         <div class="flags">
-          ${flagChip(online ? "在线" : "离线", online)}
-          ${flagChip("网络", linkOk)}
-          ${flagChip("极域", s.eclassAlive)}
-          ${flagChip("拦截", s.blockEnabled)}
+          ${healthChip(online ? "在线" : "离线", online)}
+          ${healthChip("网络", linkOk)}
+          ${toggleChip("极域", s.eclassAlive)}
+          ${toggleChip("拦截", s.blockEnabled)}
           ${spoolChip}
         </div>
       </div>`;
@@ -92,12 +129,32 @@ function renderSeats() {
     .join("");
 
   grid.querySelectorAll(".seatcard").forEach((card) => {
-    card.addEventListener("click", () => {
+    card.addEventListener("click", (ev) => {
+      if (ev.target.closest("[data-forget]")) return; // 删除按钮自己处理
       const id = card.dataset.seat;
+      if (card.classList.contains("known")) {
+        // 离线机器下发了也没人收。
+        return toast("这台机器已离线，不能下发指令（可点「删除」移出名单）", true);
+      }
       if (selected.has(id)) selected.delete(id);
       else selected.add(id);
       updateSelInfo();
       renderSeats();
+    });
+  });
+
+  grid.querySelectorAll("[data-forget]").forEach((btn) => {
+    btn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      const id = btn.dataset.forget;
+      try {
+        await invoke("forget_seat", { seatId: id });
+        selected.delete(id);
+        toast(`已删除离线机器 ${id}`);
+        refreshSeats();
+      } catch (e) {
+        toast(`删除失败: ${e}`, true);
+      }
     });
   });
 }

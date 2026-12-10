@@ -200,6 +200,33 @@ impl Store {
         Ok(())
     }
 
+    /// 已知座位档案（**含已离线的**），用于在看板里显示离线机器。
+    pub fn known_seats(&self) -> Result<Vec<serde_json::Value>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT seat, hostname, ip, mac, os, first_seen, last_seen
+             FROM seats ORDER BY seat",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(serde_json::json!({
+                "seatId": r.get::<_, String>(0)?,
+                "hostname": r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                "ip": r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                "mac": r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                "os": r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                "firstSeen": r.get::<_, i64>(5)?,
+                "lastSeen": r.get::<_, i64>(6)?,
+            }))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 从档案里删掉一台机器（离线机器不再显示）。返回删了几行。
+    pub fn forget_seat(&self, seat_id: &str) -> Result<usize> {
+        let conn = self.lock();
+        Ok(conn.execute("DELETE FROM seats WHERE seat=?1", params![seat_id])?)
+    }
+
     /// 查询事件。空字符串表示不过滤。
     pub fn query_events(
         &self,
@@ -799,6 +826,36 @@ mod tests {
         assert_eq!(s.current_name_of("st01").unwrap().as_deref(), Some("王五"));
         s.set_claim_for_seat(2, "st01", None).unwrap();
         assert_eq!(s.current_name_of("st01").unwrap(), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn known_seats_survive_and_can_be_forgotten() {
+        let (s, dir) = store("known");
+        let seat = SeatInfo {
+            seat_id: "st17".into(),
+            hostname: "PC17".into(),
+            ip: "10.0.0.17".into(),
+            mac: "aa-bb".into(),
+            user: "u".into(),
+            os: "win".into(),
+            agent_version: "0.1.0".into(),
+        };
+        s.upsert_seat(&seat).unwrap();
+
+        // 断线后仍在档案里（在线表里已经没有它了）。
+        let known = s.known_seats().unwrap();
+        assert_eq!(known.len(), 1);
+        assert_eq!(known[0]["seatId"], "st17");
+        assert_eq!(known[0]["hostname"], "PC17");
+        assert!(known[0]["lastSeen"].as_i64().unwrap() > 0);
+
+        // 可以删除。
+        assert_eq!(s.forget_seat("st17").unwrap(), 1);
+        assert!(s.known_seats().unwrap().is_empty());
+        // 重复删除不报错，只是 0 行。
+        assert_eq!(s.forget_seat("st17").unwrap(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

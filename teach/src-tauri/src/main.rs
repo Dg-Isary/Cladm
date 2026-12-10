@@ -81,9 +81,67 @@ fn st<T: serde::Serialize>(r: anyhow::Result<T>) -> Result<T, String> {
 // 查询类
 // ---------------------------------------------------------------------------
 
+/// 座位列表：**在线的在前，离线的在后**。
+///
+/// 离线机器来自数据库里的座位档案（连接断开后内存注册表里就没有了，
+/// 但档案还在），带 `known: true` 标记，前端据此区分显示并允许删除。
 #[tauri::command]
 fn seats(state: tauri::State<'_, AppState>) -> Value {
-    Value::Array(state.registry.snapshot())
+    let mut rows = state.registry.snapshot();
+    let online_ids: std::collections::HashSet<String> = rows
+        .iter()
+        .filter_map(|v| v["seatId"].as_str().map(|s| s.to_string()))
+        .collect();
+
+    let now = store::now_ms();
+    for k in state.store.known_seats().unwrap_or_default() {
+        let id = k["seatId"].as_str().unwrap_or("").to_string();
+        if id.is_empty() || online_ids.contains(&id) {
+            continue;
+        }
+        let last = k["lastSeen"].as_i64().unwrap_or(0);
+        rows.push(serde_json::json!({
+            "seatId": id,
+            "hostname": k["hostname"],
+            "ip": k["ip"],
+            "mac": k["mac"],
+            "os": k["os"],
+            "version": Value::Null,
+            "online": false,
+            "known": true,
+            "lastSeenMsAgo": (now - last).max(0) as u64,
+            "uptimeSecs": 0,
+            "link": Value::Null,
+            "eclassAlive": Value::Null,
+            "blockEnabled": Value::Null,
+            "pendingSpool": Value::Null,
+            "clientAlive": Value::Null,
+            "configRev": Value::Null,
+        }));
+    }
+
+    rows.sort_by(|a, b| {
+        let ka = (a["online"] == Value::Bool(false), a["seatId"].as_str().unwrap_or(""));
+        let kb = (b["online"] == Value::Bool(false), b["seatId"].as_str().unwrap_or(""));
+        ka.cmp(&kb)
+    });
+    Value::Array(rows)
+}
+
+/// 删除一台**离线**机器的档案。在线的不允许删（否则会把活着的连接一起踢掉）。
+#[tauri::command]
+fn forget_seat(state: tauri::State<'_, AppState>, seat_id: String) -> Result<usize, String> {
+    if state
+        .registry
+        .snapshot()
+        .iter()
+        .any(|v| v["seatId"].as_str() == Some(seat_id.as_str()))
+    {
+        return Err("这台机器还在线，不能删除".into());
+    }
+    let n = st(state.store.forget_seat(&seat_id))?;
+    tracing::info!("已从档案删除离线机器 {seat_id}（{n} 行）");
+    Ok(n)
 }
 
 #[tauri::command]
@@ -724,7 +782,8 @@ fn main() {
             export_csv,
             attendance,
             get_settings,
-            apply_settings
+            apply_settings,
+            forget_seat
         ])
         .setup(move |app| {
             // 界面命令与服务器共用同一份点名场次状态。

@@ -209,6 +209,7 @@ pub fn start(cfg: WatchConfig, sink: impl Fn(KeyEvent) + Send + Sync + 'static) 
                 }
             };
             shared().hook.store(hook.0 as isize, Ordering::SeqCst);
+            shared().running.store(true, Ordering::SeqCst);
             tracing::info!("全局键盘钩子已安装");
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
@@ -250,6 +251,12 @@ pub fn start(cfg: WatchConfig, sink: impl Fn(KeyEvent) + Send + Sync + 'static) 
                             continue;
                         }
                         st.reported = true;
+                        tracing::info!(
+                            "判定卡键：{} 已按住 {} ms（重复 {} 次）",
+                            name,
+                            held,
+                            st.repeats
+                        );
                         hits.push(KeyEvent {
                             vk: *vk,
                             key_name: name,

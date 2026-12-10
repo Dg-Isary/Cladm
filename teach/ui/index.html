@@ -46,6 +46,19 @@
           <button id="btn-rollcall" class="primary">点名</button>
           <button id="btn-dismiss" class="warn">下课关机</button>
         </div>
+        <div class="legend">
+          <span class="chip ok">绿</span>正常
+          <span class="chip bad">红</span>异常
+          <span class="chip on">蓝</span>功能已开启
+          <span class="chip off">灰</span>功能未开启 / 无数据
+          <span class="chip warn">黄</span>事件待补传
+          <span class="note">
+            <b>在线</b>＝已连上教师端　<b>网络</b>＝本机链路（绿正常／红异常）　
+            <b>极域</b>＝极域进程在跑(<b>开</b>)或没跑(<b>关</b>)　
+            <b>拦截</b>＝游戏拦截策略开着(<b>开</b>)或关着(<b>关</b>)
+            —— 开关类只用蓝/灰，红色只表示真的出问题
+          </span>
+        </div>
         <div class="grid" id="seat-grid"><div class="empty">正在连接…</div></div>
       </section>
 

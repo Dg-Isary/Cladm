@@ -136,8 +136,11 @@ pub fn init_logging(
         also_stderr,
     };
     let level = if verbose { "debug" } else { default_level };
+    // 注意：以前这里写死了 `cladm_win=warn`，而 keyboard / desktop / acl 都在这个
+    // crate 里 —— 于是"全局键盘钩子已安装"这类关键 INFO 全被吞掉，
+    // 卡键不报的时候完全没有线索。现在跟随调用方给的级别。
     let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(format!("{level},cladm_win=warn")));
+        .unwrap_or_else(|_| EnvFilter::new(format!("{level},cladm_win={level}")));
     let _ = tracing_subscriber::fmt()
         .with_writer(writer)
         .with_env_filter(filter)
