@@ -146,6 +146,16 @@ fn handle_agent(ctx: Arc<Ctx>, stream: TcpStream) {
                         ctx.registry.touch(&seat_id, None);
                     }
                     Some(AgentMsg::Browse { record }) => {
+                        // 记 INFO：这是"记录真的从学生端传到教师端了"的唯一证据。
+                        // 排查链路时，学生端日志有「收到浏览记录」而这里没有，
+                        // 就说明卡在中间（学生端没连上教师端）。
+                        tracing::info!(
+                            "浏览记录入库：{} {} 「{}」（record_id={}）",
+                            seat_id,
+                            record.host(),
+                            record.title,
+                            record.record_id
+                        );
                         if let Err(e) = ctx.store.insert_browse(&record, &seat_id) {
                             tracing::warn!("写浏览记录失败({seat_id}): {e}");
                         }

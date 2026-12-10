@@ -165,7 +165,14 @@ fn handle(hub: &Hub, port: u16, stream: TcpStream) {
             let text = String::from_utf8_lossy(&body).to_string();
             match parse_browse(&text) {
                 Some(rec) => {
-                    tracing::debug!("浏览记录入库待传：{} {}", rec.host(), rec.title);
+                    // 记 INFO：这是"扩展真的把记录交过来了"的唯一证据。
+                    // 真机上排查"浏览记录没数据"时，第一步就是看这行在不在。
+                    tracing::info!(
+                        "收到浏览记录：{} 「{}」（record_id={}）",
+                        rec.host(),
+                        rec.title,
+                        rec.record_id
+                    );
                     // 走统一信道：先进 spool（数据目录，不还原），链路线程负责重传。
                     hub.record_msg(AgentMsg::Browse { record: rec });
                     respond(&mut out, "200 OK", "{\"ok\":true}");

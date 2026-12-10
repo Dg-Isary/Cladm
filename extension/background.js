@@ -187,7 +187,10 @@ async function postOne(rec) {
 }
 
 async function flush() {
-  if (!cfg.relay) return; // 还没发现本机服务，先攒着
+  if (!cfg.relay) {
+    await markBadge();
+    return; // 还没发现本机服务，先攒着
+  }
   if (flushing || queue.length === 0 || !cfg.enabled) return;
   flushing = true;
   try {
@@ -265,12 +268,27 @@ async function pollLocalConfig() {
       await saveCfg();
       console.log("cladm 已自动配置", { relay: cfg.relay });
     }
+    await markBadge();
     return true;
   }
   return false;
 }
 
 // 让老师能看到当前状态：点图标时把队列长度与配置打到控制台。
+/**
+ * 在扩展图标上显示状态：✓ = 已拿到本机 relay；! = 还没发现本机服务；
+ * 数字 = 积压队列长度。
+ */
+async function markBadge() {
+  try {
+    const text = !cfg.relay ? "!" : queue.length > 0 ? String(Math.min(queue.length, 99)) : "✓";
+    await chrome.action.setBadgeText({ text });
+    await chrome.action.setBadgeBackgroundColor({ color: cfg.relay ? "#2f9e44" : "#e03131" });
+  } catch (e) {
+    /* 徽标只是辅助，失败不影响上报 */
+  }
+}
+
 chrome.action.onClicked.addListener(() => {
   console.log("cladm 上报状态", { relay: cfg.relay, enabled: cfg.enabled, queued: queue.length });
   if (!cfg.relay) {
