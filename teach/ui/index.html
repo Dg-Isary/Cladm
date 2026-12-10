@@ -188,6 +188,15 @@
         <p class="hint">姓名以教师端为准；学生机本地只做缓存，超过这个时长才断。0 = 一直保留。</p>
       </fieldset>
 
+      <fieldset>
+        <legend>本机网络（多网卡）</legend>
+        <label class="row">对外公布的 IP
+          <select id="set-ip"><option value="">不绑定（自动：学生用回包源地址）</option></select>
+        </label>
+        <p class="hint">多网卡教师机建议保持「不绑定」：发现应答会让学生端用收到广播的那块网卡的地址连回来，必然可达。只有 NAT / 只允许某个网段时才需要绑定。</p>
+        <div class="row"><button id="set-save" class="ghost">保存网络设置</button><span class="note" id="set-note"></span></div>
+      </fieldset>
+
           <fieldset>
             <legend>学生端连接</legend>
             <label class="row">教师端地址 <input id="cfg-teacher" placeholder="留空 = 自动发现" /></label>

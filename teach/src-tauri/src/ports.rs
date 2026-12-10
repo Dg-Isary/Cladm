@@ -91,7 +91,7 @@ pub fn bind(ctx: Arc<server::Ctx>, root: &Path) -> Bound {
     // 3) 发现应答：会合点，必须挑一个能用的。
     let mut discover = None;
     for cand in discover_candidates(saved.discover) {
-        match server::spawn_discovery_listener(agent_port, cand) {
+        match server::spawn_discovery_listener(agent_port, cand, ctx.advertise_ip.clone()) {
             Ok(p) => {
                 discover = Some(p);
                 break;

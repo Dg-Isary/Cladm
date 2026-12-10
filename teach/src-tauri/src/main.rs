@@ -11,6 +11,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod policy;
+mod settings;
 mod ports;
 mod registry;
 mod server;
@@ -33,6 +34,7 @@ use crate::registry::Registry;
 use crate::store::Store;
 
 struct AppState {
+    /// 教师端绑定对外公布的 IP（None = 不绑定）。
     root: PathBuf,
     store: Arc<Store>,
     registry: Arc<Registry>,
@@ -41,6 +43,8 @@ struct AppState {
     session_seq: AtomicU64,
     /// 当前点名场次（与 server::Ctx 共享同一份，拒绝代点时要用）。
     roll: Arc<Mutex<server::RollSession>>,
+    /// 与 Ctx 共享：改绑定 IP 立即生效，不用重启。
+    advertise_ip: Arc<std::sync::RwLock<Option<String>>>,
 }
 
 #[derive(Default, Clone, serde::Serialize)]
@@ -406,6 +410,52 @@ fn attendance(
     Ok(Value::Array(rows))
 }
 
+/// 教师端本机设置（目前只有"绑定对外公布的 IP"）。
+#[tauri::command]
+fn get_settings(state: tauri::State<'_, AppState>) -> Value {
+    let s = settings::load(&state.root);
+    let ips: Vec<Value> = cladm_win::netinfo::list_adapters()
+        .into_iter()
+        .filter(|a| a.is_physical_candidate() && a.oper_up)
+        .filter_map(|a| {
+            cladm_win::netinfo::local_ipv4(a.if_index).map(|ip| {
+                serde_json::json!({
+                    "ip": ip.to_string(),
+                    "name": a.alias,
+                    "desc": a.description,
+                    "wired": a.is_wired(),
+                    "wireless": a.is_wireless(),
+                })
+            })
+        })
+        .collect();
+    serde_json::json!({ "advertiseIp": s.advertise_ip, "localIps": ips })
+}
+
+/// 设置绑定 IP。传空 = 不绑定（学端用回包源地址，多网卡自动适配）。
+#[tauri::command]
+fn apply_settings(
+    state: tauri::State<'_, AppState>,
+    advertise_ip: Option<String>,
+) -> Result<Value, String> {
+    let clean = advertise_ip
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(ip) = &clean {
+        if ip.parse::<std::net::Ipv4Addr>().is_err() {
+            return Err(format!("不是合法的 IPv4 地址：{ip}"));
+        }
+    }
+    settings::save(&state.root, &settings::TeacherSettings { advertise_ip: clean.clone() })
+        .map_err(|e| e.to_string())?;
+    *state
+        .advertise_ip
+        .write()
+        .unwrap_or_else(|p| p.into_inner()) = clean.clone();
+    tracing::info!("教师端绑定 IP 改为：{:?}", clean);
+    Ok(serde_json::json!({ "advertiseIp": clean }))
+}
+
 #[tauri::command]
 fn export_csv(
     state: tauri::State<'_, AppState>,
@@ -466,6 +516,7 @@ fn run_headless(root: PathBuf) {
         registry: registry.clone(),
         policy: policy.clone(),
         roll: Arc::new(Mutex::new(server::RollSession::default())),
+        advertise_ip: Arc::new(std::sync::RwLock::new(settings::load(&root).advertise_ip)),
     });
 
     // 端口全部靠协商：不占用任何固定端口，实际端口写进发现应答告诉学生端。
@@ -671,16 +722,23 @@ fn main() {
             start_dismissal,
             cancel_dismissal,
             export_csv,
-            attendance
+            attendance,
+            get_settings,
+            apply_settings
         ])
         .setup(move |app| {
             // 界面命令与服务器共用同一份点名场次状态。
             let roll = Arc::new(Mutex::new(server::RollSession::default()));
+            // 绑定 IP：Ctx 与 AppState 共用同一把锁，界面改了立即生效。
+            let ctx_advertise = Arc::new(std::sync::RwLock::new(
+                settings::load(&setup_root).advertise_ip,
+            ));
             let ctx = Arc::new(server::Ctx {
                 store: setup_store.clone(),
                 registry: setup_registry.clone(),
                 policy: setup_policy.clone(),
                 roll: roll.clone(),
+                advertise_ip: ctx_advertise.clone(),
             });
 
             let mut status = ListenerStatus::default();
@@ -706,6 +764,7 @@ fn main() {
                 listeners: Mutex::new(status),
                 session_seq: AtomicU64::new(0),
                 roll,
+                advertise_ip: ctx_advertise,
             });
 
             // 把窗口拉起来（配置里 visible=true 时也会自动显示，这里只确保焦点）。

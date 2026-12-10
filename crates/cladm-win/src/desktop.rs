@@ -14,9 +14,10 @@
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GetClassNameW, GetWindowRect, SetParent, SetWindowPos, GWL_EXSTYLE,
-    GetWindowLongW, SetWindowLongW, HWND_TOPMOST, SMTO_NORMAL, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
-    SWP_SHOWWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    EnumWindows, FindWindowW, GetClassNameW, GetWindowRect, IsWindowVisible, SetParent,
+    SetWindowPos, GWL_EXSTYLE, GetWindowLongW, SetWindowLongW, HWND_TOPMOST, SMTO_NORMAL,
+    SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_SHOWWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT,
 };
 
 fn wide(s: &str) -> Vec<u16> {
@@ -243,29 +244,43 @@ pub fn place_desktop(hwnd: isize, width: i32, height: i32, margin: i32, scale: f
     make_click_through(hwnd);
     let (x, y, pw, ph) = desktop_geometry(width, height, margin, scale);
 
-    let attached = attach_to_workerw(hwnd);
-    // 挂上壁纸层时置顶无所谓（它已经是壁纸的子窗口）；
-    // 挂不上就别置顶 —— 一个置顶的板子会一直飘在文档上方，很碍事。
-    // 只定位，**不动 z 序**。
+    // **不再尝试挂到壁纸层**。
     //
-    // 之前试过"插到 Progman 之上"，结果窗口闪一下就没了 ——
-    // Win11 的桌面内容画在比 Progman 更高一层的 WorkerW 里，
-    // 插在 Progman 之后等于把窗口埋到桌面下面。
-    // 现在的行为：普通窗口，放在右上角；被正在使用的应用窗口正常盖住，
-    // 但始终可见、鼠标穿透、不抢焦点。
+    // 之前这里会调 `attach_to_workerw`：我这台机器上它被 Windows 拒绝（0x80070005），
+    // 所以看起来一切正常；但在用户机器上它**成功**了 —— 窗口被 SetParent 挂到
+    // WorkerW 下面，于是"弹一下就没了"。
+    //
+    // 跨进程 SetParent 要求两个窗口的 DPI 感知模式一致，这条规则在不同机器上
+    // 结果不同（有的拒绝、有的成功但把窗口埋掉），所以直接不试：
+    // 信息板就是一个普通窗口，放在右上角，鼠标穿透、不抢焦点、不置顶。
     if !move_only(HWND(hwnd as *mut _), x, y, pw, ph) {
         return Err("SetWindowPos 放置失败".into());
     }
-    attached
+    Ok(())
 }
 
 /// 只移动/缩放，不动 z 序、不激活。
+///
+/// **已经在这个位置就什么都不做** —— 2 秒一次的同步线程如果每次都 SetWindowPos，
+/// 会触发重绘，表现出来就是任务栏条"隔一会儿闪一下"。
 fn move_only(target: HWND, x: i32, y: i32, w: i32, h: i32) -> bool {
-    let flags = SWP_NOACTIVATE
-        | SWP_NOOWNERZORDER
-        | SWP_SHOWWINDOW
-        | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER;
-    unsafe { SetWindowPos(target, None, x, y, w, h, flags).is_ok() }
+    unsafe {
+        let mut cur = RECT::default();
+        if GetWindowRect(target, &mut cur).is_ok()
+            && cur.left == x
+            && cur.top == y
+            && (cur.right - cur.left) == w
+            && (cur.bottom - cur.top) == h
+            && IsWindowVisible(target).as_bool()
+        {
+            return true; // 位置没变：不碰窗口，避免闪烁
+        }
+        let flags = SWP_NOACTIVATE
+            | SWP_NOOWNERZORDER
+            | SWP_SHOWWINDOW
+            | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER;
+        SetWindowPos(target, None, x, y, w, h, flags).is_ok()
+    }
 }
 
 /// 信息板的目标矩形（物理像素）：右上角、距边 `margin`。
@@ -352,12 +367,29 @@ pub fn dock_to_taskbar(hwnd: isize, width: i32, margin_right: i32, scale: f32) -
 
     unsafe {
         let target = HWND(hwnd as *mut _);
+        // 扩展样式只在**变了**的时候才写：每次都 SetWindowLongW 会触发
+        // 非客户区重算与重绘，任务栏条就会周期性闪一下。
         let ex = GetWindowLongW(target, GWL_EXSTYLE);
-        SetWindowLongW(
-            target,
-            GWL_EXSTYLE,
-            ex | WS_EX_TOOLWINDOW.0 as i32 | WS_EX_NOACTIVATE.0 as i32 | WS_EX_TRANSPARENT.0 as i32,
-        );
+        let want = ex
+            | WS_EX_TOOLWINDOW.0 as i32
+            | WS_EX_NOACTIVATE.0 as i32
+            | WS_EX_TRANSPARENT.0 as i32;
+        if want != ex {
+            SetWindowLongW(target, GWL_EXSTYLE, want);
+        }
+
+        // 位置没变且已可见：什么都不做。
+        let mut cur = RECT::default();
+        if GetWindowRect(target, &mut cur).is_ok()
+            && cur.left == x
+            && cur.top == y
+            && (cur.right - cur.left) == w
+            && (cur.bottom - cur.top) == height
+            && IsWindowVisible(target).as_bool()
+        {
+            return true;
+        }
+
         SetWindowPos(
             target,
             Some(HWND_TOPMOST),

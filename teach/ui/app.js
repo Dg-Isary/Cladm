@@ -582,6 +582,31 @@ async function saveConfig() {
   }
 }
 
+async function loadSettings() {
+  try {
+    const s = await invoke("get_settings");
+    const sel = $("set-ip");
+    if (!sel) return;
+    const cur = s.advertiseIp || "";
+    const opts = ['<option value="">不绑定（自动：学生用回包源地址）</option>'];
+    for (const ip of s.localIps || []) {
+      const tag = ip.wireless ? "无线" : ip.wired ? "有线" : "其他";
+      opts.push(
+        `<option value="${esc(ip.ip)}">${esc(ip.ip)}（${tag} · ${esc(ip.name || ip.desc || "")}）</option>`,
+      );
+    }
+    sel.innerHTML = opts.join("");
+    sel.value = cur;
+    if (cur && sel.value !== cur) {
+      // 绑定的 IP 现在不在本机列表里（比如换了网卡）：仍然显示出来，别悄悄丢掉。
+      sel.insertAdjacentHTML("beforeend", `<option value="${esc(cur)}">${esc(cur)}（当前绑定，本机未检测到）</option>`);
+      sel.value = cur;
+    }
+  } catch (e) {
+    console.error("读取网络设置失败", e);
+  }
+}
+
 async function refreshAttendance() {
   try {
     const rows = await invoke("attendance", {
@@ -622,7 +647,10 @@ $("tabs").addEventListener("click", (e) => {
   if (activeTab === "events") refreshEvents();
   if (activeTab === "browse") refreshBrowse();
   if (activeTab === "attendance") refreshAttendance();
-  if (activeTab === "settings") loadConfig();
+  if (activeTab === "settings") {
+    loadConfig();
+    loadSettings();
+  }
 });
 
 $("btn-select-all").addEventListener("click", () => {
@@ -655,6 +683,16 @@ $("btn-lock").addEventListener("click", async () => {
   }
 });
 
+$("set-save")?.addEventListener("click", async () => {
+  try {
+    const v = $("set-ip").value.trim();
+    await invoke("apply_settings", { advertiseIp: v || null });
+    $("set-note").textContent = v ? `已绑定 ${v}` : "已改为不绑定（自动）";
+    toast("网络设置已保存，立即生效");
+  } catch (e) {
+    toast(`保存失败: ${e}`, true);
+  }
+});
 $("ev-refresh").addEventListener("click", refreshEvents);
 $("at-refresh").addEventListener("click", refreshAttendance);
 $("at-export").addEventListener("click", async () => {

@@ -119,6 +119,16 @@ pub fn harden_dir(path: &Path, users_mask: u32) -> Result<()> {
     Ok(())
 }
 
+/// 保证 `control` 目录存在且学生可写（`-exit` 的标记写在这里）。
+///
+/// 服务启动时调用：**已经装好的机器**没有这个目录，也没有它的 ACL，
+/// 不自愈的话 `-exit` 在老机器上依然写不进去（表现为"命令无法退出"）。
+pub fn ensure_control_writable(data_dir: &std::path::Path) -> Result<()> {
+    let control = data_dir.join(crate::sys::CONTROL_DIR);
+    std::fs::create_dir_all(&control)?;
+    harden_dir(&control, USERS_LOGS)
+}
+
 /// 安装时的整套加固：程序目录、数据目录、logs、backup。
 ///
 /// 调用方应先建好这些目录（Inno 的 `[Dirs]` 会建）。
@@ -135,6 +145,12 @@ pub fn harden_install_layout(program_dir: &Path, data_dir: &Path) -> Result<()> 
     let backup = data_dir.join("backup");
     if backup.exists() {
         harden_dir(&backup, USERS_BACKUP).map_err(|e| anyhow!("backup 加固失败: {e}"))?;
+    }
+    // control 目录要可写：`-exit` 的标记文件写在这里。
+    // （数据目录根是只读的，标记放根上会写不进去。）
+    let control = data_dir.join(crate::sys::CONTROL_DIR);
+    if control.exists() {
+        harden_dir(&control, USERS_LOGS).map_err(|e| anyhow!("control 加固失败: {e}"))?;
     }
     Ok(())
 }

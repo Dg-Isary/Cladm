@@ -296,26 +296,44 @@ pub fn open_folder(path: &str) -> Result<()> {
 // 杀掉的下一秒就会被拉回来，看起来像"关不掉"。所以要求关闭时**先立标记**，
 // 让服务与互锁都跳过拉起，再让正在运行的实例自己退出。
 
-/// 标记文件路径。
+/// 标记文件所在目录名。
+///
+/// **为什么不能放在数据目录根**：ACL 加固后，学生/普通用户对数据目录只有读权限
+/// （只有 `logs` 可写），标记写不进去 —— `-exit` 就会"杀得掉、拉得回"，
+/// 表现为"命令无法退出"。所以单独给一个可写的小目录。
+pub const CONTROL_DIR: &str = "control";
+
+/// 标记文件路径（数据目录下的 `control/overlay.off`）。
 pub fn overlay_flag(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join(CONTROL_DIR).join("overlay.off")
+}
+
+/// 旧版本把标记放在数据目录根；读的时候兼容一下，免得升级后旧标记失效。
+fn legacy_overlay_flag(data_dir: &std::path::Path) -> std::path::PathBuf {
     data_dir.join("overlay.off")
 }
 
 /// 界面是否被要求关闭。
 pub fn overlay_disabled(data_dir: &std::path::Path) -> bool {
-    overlay_flag(data_dir).exists()
+    overlay_flag(data_dir).exists() || legacy_overlay_flag(data_dir).exists()
 }
 
 /// 设置/清除"关闭界面"标记。
 pub fn set_overlay_disabled(data_dir: &std::path::Path, off: bool) -> std::io::Result<()> {
+    let flag = overlay_flag(data_dir);
     if off {
-        std::fs::create_dir_all(data_dir)?;
-        std::fs::write(overlay_flag(data_dir), b"disabled by -exit\n")
-    } else {
-        match std::fs::remove_file(overlay_flag(data_dir)) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e),
+        if let Some(parent) = flag.parent() {
+            std::fs::create_dir_all(parent)?;
         }
+        std::fs::write(&flag, b"disabled by -exit\n")
+    } else {
+        for p in [flag, legacy_overlay_flag(data_dir)] {
+            match std::fs::remove_file(&p) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 }

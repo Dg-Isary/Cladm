@@ -38,6 +38,8 @@ impl Paths {
     pub fn ensure(&self) -> std::io::Result<()> {
         fs::create_dir_all(&self.root)?;
         fs::create_dir_all(self.log_dir())?;
+        // control 目录：`cladm-client.exe -exit` 的标记写在这里（需要学生可写）。
+        fs::create_dir_all(self.root.join(cladm_win::sys::CONTROL_DIR))?;
         Ok(())
     }
 

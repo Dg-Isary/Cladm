@@ -303,6 +303,32 @@ fn cfg_open_data_dir() -> Result<String, String> {
     Ok(dir.to_string_lossy().to_string())
 }
 
+/// 往数据目录的 logs 里追加一条诊断。
+///
+/// 为什么需要：真机上"界面起不来/闪一下就没了"时，窗口已经没了，
+/// 只能靠文件日志事后查原因（logs 目录 ACL 上是学生可写的）。
+fn diag(dir: &std::path::Path, what: &str) {
+    use std::io::Write;
+    let logs = dir.join("logs");
+    let _ = std::fs::create_dir_all(&logs);
+    let line = format!(
+        "{} pid={} {}\n",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0),
+        std::process::id(),
+        what
+    );
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(logs.join("client-diag.log"))
+    {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
 /// 命令行开关：是否要求关闭/恢复界面。
 ///
 /// `cladm-client.exe -exit`   → 关闭界面（并阻止服务与互锁把它拉回来）
@@ -367,8 +393,11 @@ fn main() {
         return;
     }
 
+    diag(&dir, &format!("启动 args={:?}", std::env::args().skip(1).collect::<Vec<_>>()));
+
     // 被 `-exit` 关闭期间，即使是服务/互锁误拉也不启动（防止绕过标记）。
     if std::env::args().any(|a| a == "--role") && cladm_win::sys::overlay_disabled(&dir) {
+        diag(&dir, "退出：存在 -exit 标记，不启动");
         eprintln!(
             "界面已被 -exit 关闭。恢复：cladm-client.exe -resume（或删除 overlay.off）"
         );
@@ -379,6 +408,7 @@ fn main() {
     // 平时两个悬浮条由服务带 `--role` 拉起，不走这条路径。
     // （学生如果有管理员权限，那是权限模型的边界，见文档"已知限制"。）
     if !std::env::args().any(|a| a == "--role") && !cladm_win::process::is_elevated() {
+        diag(&dir, "退出：非管理员双击，不显示配置界面");
         eprintln!("cladm 学生端已在运行（右上信息板 + 任务栏条）。");
         eprintln!("配置界面需要管理员权限：右键 cladm-client.exe → 以管理员身份运行。");
         return;
@@ -386,6 +416,7 @@ fn main() {
 
     // WebView2 缺失或缓存目录不可写时干净退出，而不是在事件循环里 panic。
     if let Err(e) = cladm_win::sys::check_webview_ready() {
+        diag(&dir, &format!("退出：WebView2 不可用：{e}"));
         tracing::error!("{e}");
         return;
     }
@@ -502,6 +533,7 @@ fn main() {
 
                         // `-exit` 立了标记就自行退出（服务与互锁不会再拉起）。
                         if cladm_win::sys::overlay_disabled(&flag_dir) {
+                            diag(&flag_dir, "退出：收到 -exit 标记");
                             tracing::info!("收到关闭标记，界面退出");
                             std::process::exit(0);
                         }

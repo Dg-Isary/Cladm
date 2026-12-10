@@ -23,6 +23,9 @@ pub struct Ctx {
     pub policy: Arc<Policy>,
     /// 当前点名场次（教师端是权威方：能不能占住一个名字由这里定）。
     pub roll: Arc<std::sync::Mutex<RollSession>>,
+    /// 教师端绑定对外公布的 IP（多网卡时用）。`None` = 不绑定，
+    /// 应答里报 `0.0.0.0`，让学生端用**回包源地址**（一定是能连通的那块网卡）。
+    pub advertise_ip: Arc<std::sync::RwLock<Option<String>>>,
 }
 
 /// 当前点名场次的状态。
@@ -173,16 +176,15 @@ fn handle_agent(ctx: Arc<Ctx>, stream: TcpStream) {
 ///
 /// 学生端出厂不写死 IP，靠广播"谁是教师端"来定位；这里是那个应答方。
 ///
-pub fn spawn_discovery_listener(agent_port: u16, port: u16) -> std::io::Result<u16> {
+pub fn spawn_discovery_listener(
+    agent_port: u16,
+    port: u16,
+    advertise_ip: Arc<std::sync::RwLock<Option<String>>>,
+) -> std::io::Result<u16> {
     use std::net::UdpSocket;
 
     let sock = UdpSocket::bind(("0.0.0.0", port))?;
     let actual = sock.local_addr()?.port();
-
-    // 教师机可能是多网卡，广播时优先报"有默认路由的那块网卡"的地址。
-    let advertise = cladm_win::netinfo::primary_ipv4()
-        .map(|ip| ip.to_string())
-        .unwrap_or_else(|| "0.0.0.0".to_string());
 
     std::thread::Builder::new()
         .name("cladm-teach-discovery".into())
@@ -195,6 +197,15 @@ pub fn spawn_discovery_listener(agent_port: u16, port: u16) -> std::io::Result<u
             if !text.trim_start().starts_with(cladm_proto::DISCOVER_MAGIC) {
                 continue;
             }
+            // 多网卡的关键：默认报 0.0.0.0，让学生端用**回包源地址**连回来 ——
+            // 那个地址一定属于收到广播的那块网卡，必然可达。
+            // 老师显式绑定了 IP 时才用绑定的值（适用于 NAT / 只允许某个网段的情况）。
+            let bound = advertise_ip
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+                .filter(|s| !s.trim().is_empty());
+            let advertise = bound.unwrap_or_else(|| "0.0.0.0".to_string());
             let reply = format!("CLADM_TEACHER v1 {advertise}:{agent_port}\n");
             let _ = sock.send_to(reply.as_bytes(), from);
         })?;
@@ -291,6 +302,7 @@ mod tests {
                 registry,
                 policy,
                 roll: Arc::new(std::sync::Mutex::new(RollSession::default())),
+                advertise_ip: Arc::new(std::sync::RwLock::new(None)),
             }),
             dir,
         )
@@ -344,7 +356,8 @@ mod discovery_tests {
     /// 学生端广播"谁是教师端"，这里必须回一个可用的 TCP 地址。
     #[test]
     fn responder_answers_with_tcp_addr() {
-        let port = spawn_discovery_listener(5101, 0).unwrap();
+        let port =
+            spawn_discovery_listener(5101, 0, Arc::new(std::sync::RwLock::new(None))).unwrap();
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         sock.send_to(cladm_proto::DISCOVER_MAGIC.as_bytes(), ("127.0.0.1", port))
@@ -359,7 +372,8 @@ mod discovery_tests {
     /// 不认识的报文不应得到应答（避免变成任意 UDP 反射器）。
     #[test]
     fn responder_ignores_foreign_packets() {
-        let port = spawn_discovery_listener(5101, 0).unwrap();
+        let port =
+            spawn_discovery_listener(5101, 0, Arc::new(std::sync::RwLock::new(None))).unwrap();
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         sock.set_read_timeout(Some(Duration::from_millis(400))).unwrap();
         sock.send_to(b"HELLO?", ("127.0.0.1", port)).unwrap();

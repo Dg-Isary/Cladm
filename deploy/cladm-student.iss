@@ -49,6 +49,8 @@ Source: "{#ExtDir}\cladm-ext.id";  DestDir: "{app}"; Flags: ignoreversion
 Name: "{code:GetDataDir}"
 Name: "{code:GetDataDir}\logs"
 Name: "{code:GetDataDir}\backup"
+; -exit 的标记文件写在这里（ACL 上给学生写权限；数据目录根是只读的）
+Name: "{code:GetDataDir}\control"
 
 [Run]
 Filename: "{app}\cladm-studentd.exe"; \
@@ -86,7 +88,8 @@ begin
   if CurUninstallStep = usPostUninstall then
   begin
     DataDir := GetDataDir('');
-    // 删掉"已关闭界面"标记，免得重装后还处于关闭状态。
+    // 删掉"已关闭界面"标记，免得重装后还处于关闭状态（新旧两个位置都清）。
+    DeleteFile(DataDir + '\control\overlay.off');
     DeleteFile(DataDir + '\overlay.off');
     // 数据目录（日志、断线记录）默认保留：老师可能要留档复核。
     // 要彻底清干净就取消下一行注释。
