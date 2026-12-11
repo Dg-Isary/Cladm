@@ -275,6 +275,23 @@ fn install_extension(program_dir: &std::path::Path) {
         }
         Err(e) => println!("警告：浏览器扩展登记失败（{e}）。可稍后手动导入扩展。"),
     }
+
+    // 光有"外部安装"不够：Chrome 137+ 会禁掉非商店来源的外部安装扩展，
+    // 学生看到"已停用"且点启用无效。必须再写企业策略，把它指到本机的
+    // update manifest —— 服务启动时会用实际端口再写一次。
+    let port = cladm_proto::EXT_CONFIG_PORT_RANGE.0;
+    let url = format!("http://127.0.0.1:{port}{}", extcfg::EXT_UPDATE_PATH);
+    match cladm_win::registry::install_extension_policy(&id, &url) {
+        Ok(keys) => {
+            println!("浏览器扩展已设为强制安装（企业策略），不再被禁用：");
+            for k in &keys {
+                println!("  {k}");
+            }
+            println!("  更新地址：{url}");
+            println!("  注意：服务启动时会用实际端口再写一次（端口可能顺延）。");
+        }
+        Err(e) => println!("警告：写企业策略失败（{e}）。扩展可能仍显示为已停用。"),
+    }
 }
 
 #[cfg(test)]
@@ -385,7 +402,9 @@ fn uninstall(paths: &Paths) -> Result<()> {
     if let Some(dir) = program_dir {
         if let Some((id, _)) = extension_sidecar(&dir) {
             let _ = cladm_win::registry::remove_external_extension(&id);
-            println!("已清除浏览器扩展登记（{id}）");
+            // 企业策略也要删：否则浏览器还会一直显示"由贵单位管理"并尝试装扩展。
+            let _ = cladm_win::registry::remove_extension_policy(&id);
+            println!("已清除浏览器扩展登记与企业策略（{id}）");
         }
     }
     if let Err(e) = cladm_win::registry::delete_policy_key() {

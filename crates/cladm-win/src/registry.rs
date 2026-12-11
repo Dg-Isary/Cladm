@@ -354,6 +354,106 @@ pub fn remove_external_extension(id: &str) -> Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// 扩展的企业策略（ExtensionSettings）
+// ---------------------------------------------------------------------------
+//
+// 为什么必须加：从 Chrome 137 起，上面那套"外部安装"（Extensions\<ID>）
+// 对**非商店来源**的扩展会被**强制禁用**，而且用户点"启用"也无效 ——
+// 学生看到的就是"扩展被禁用且不能启用"。
+//
+// 官方留的口子是企业策略：告诉浏览器"这个扩展允许装、并且去这个地址更新"。
+// 我们的本机服务已经有回环 HTTP，正好可以当 update 服务器，不依赖外网。
+
+const EXT_POLICY_ROOTS: [&str; 4] = [
+    r"SOFTWAREPoliciesGoogleChromeExtensionSettings",
+    r"SOFTWAREWOW6432NodePoliciesGoogleChromeExtensionSettings",
+    r"SOFTWAREPoliciesMicrosoftEdgeExtensionSettings",
+    r"SOFTWAREWOW6432NodePoliciesMicrosoftEdgeExtensionSettings",
+];
+
+const EXT_FORCELIST_ROOTS: [&str; 4] = [
+    r"SOFTWAREPoliciesGoogleChromeExtensionInstallForcelist",
+    r"SOFTWAREWOW6432NodePoliciesGoogleChromeExtensionInstallForcelist",
+    r"SOFTWAREPoliciesMicrosoftEdgeExtensionInstallForcelist",
+    r"SOFTWAREWOW6432NodePoliciesMicrosoftEdgeExtensionInstallForcelist",
+];
+
+/// 写企业策略，让 Chrome/Edge 强制安装并保持启用本机扩展。
+///
+/// `update_url` 指向本机服务的 update manifest（形如
+/// `http://127.0.0.1:5120/cladm/update.xml`）。
+pub fn install_extension_policy(id: &str, update_url: &str) -> Result<Vec<String>> {
+    if id.trim().is_empty() || update_url.trim().is_empty() {
+        return Err(anyhow::anyhow!("扩展 ID 或 update_url 为空"));
+    }
+    // installation_mode=force_installed：Chrome 会装、会保持启用，学生卸不掉。
+    let settings = format!(
+        r#"{{"installation_mode":"force_installed","update_url":"{update_url}"}}"#
+    );
+    let forcelist_value = format!("{id};{update_url}");
+
+    let mut written = Vec::new();
+
+    // ① ExtensionSettings<ID> = {JSON}
+    for root in EXT_POLICY_ROOTS {
+        let full = format!(r"{root}{id}");
+        let key = match create_key_at(&full) {
+            Ok(k) => k,
+            Err(e) => {
+                tracing::debug!("跳过 {full}: {e}");
+                continue;
+            }
+        };
+        // 空名字 = 该键的默认值。
+        let r = set_string(key, "", &settings);
+        let _ = unsafe { RegCloseKey(key) };
+        match r {
+            Ok(()) => written.push(full),
+            Err(e) => tracing::debug!("写 {full} 失败: {e}"),
+        }
+    }
+
+    // ② ExtensionInstallForcelist 的 "1" = "ID;update_url"（老版本/部分部署只认这个）
+    for root in EXT_FORCELIST_ROOTS {
+        let key = match create_key_at(root) {
+            Ok(k) => k,
+            Err(e) => {
+                tracing::debug!("跳过 {root}: {e}");
+                continue;
+            }
+        };
+        let r = set_string(key, "1", &forcelist_value);
+        let _ = unsafe { RegCloseKey(key) };
+        match r {
+            Ok(()) => written.push(format!("{root} (1)")),
+            Err(e) => tracing::debug!("写 {root} 失败: {e}"),
+        }
+    }
+
+    if written.is_empty() {
+        return Err(anyhow::anyhow!(
+            "企业策略键一个都没写成功（需要管理员或 SYSTEM 权限）"
+        ));
+    }
+    Ok(written)
+}
+
+/// 删掉企业策略（卸载时用），让浏览器回到"没被管理"的状态。
+pub fn remove_extension_policy(id: &str) -> Result<()> {
+    if id.trim().is_empty() {
+        return Ok(());
+    }
+    for root in EXT_POLICY_ROOTS {
+        let full = crate::to_wide(&format!(r"{root}{id}"));
+        let err = unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, PCWSTR(full.as_ptr())) };
+        if !err.is_ok() && err.0 != ENOTFOUND {
+            tracing::debug!("删除策略键失败（{:#x}）", err.0);
+        }
+    }
+    Ok(())
+}
+
 /// 读回某个扩展键里的 `path`，用来确认"确实登记上了"。
 pub fn read_external_extension_path(id: &str) -> Option<String> {
     read_hklm_string(&format!(r"{}\{}", EXT_KEY_ROOTS[0], id), "path")

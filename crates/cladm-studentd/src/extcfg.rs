@@ -99,6 +99,76 @@ fn respond(stream: &mut TcpStream, status: &str, body: &str) {
     let _ = stream.flush();
 }
 
+/// 返回二进制体（.crx 用）。
+fn respond_bytes(stream: &mut TcpStream, status: &str, mime: &str, body: &[u8]) {
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body);
+    let _ = stream.flush();
+}
+
+// ---------------------------------------------------------------------------
+// 扩展自我分发：让 Chrome/Edge 的策略能"强制安装"本机扩展
+// ---------------------------------------------------------------------------
+//
+// Why：从 Chrome 137 起，注册表"外部安装"（Extensions\<ID> 写 path/version）
+// 对**非商店来源**的扩展会被**强制禁用**，而且用户点"启用"也无效 ——
+// 学生就是"扩展被禁用且不能启用"。
+//
+// 官方留的口子是企业策略：
+//   HKLM\SOFTWARE\Policies\Google\Chrome\ExtensionSettings\<ID>
+//     = {"installation_mode":"force_installed","update_url":"<本机 update.xml>"}
+// Chrome 会去 update_url 拉 update manifest，再下载 codebase 指向的 crx。
+// 本机服务已经有回环 HTTP，所以这里补两个路由即可，不依赖外网。
+
+/// update manifest 的路径。
+pub const EXT_UPDATE_PATH: &str = "/cladm/update.xml";
+/// crx 下载路径。
+pub const EXT_CRX_PATH: &str = "/cladm/cladm-ext.crx";
+
+fn respond_xml(stream: &mut TcpStream, status: &str, body: &str) {
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body.as_bytes());
+    let _ = stream.flush();
+}
+
+/// 安装目录里的扩展 sidecar（ID + 版本 + crx 文件）。
+fn ext_package() -> Option<(String, String, std::path::PathBuf)> {
+    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let id_file = dir.join("cladm-ext.id");
+    let crx = dir.join("cladm-ext.crx");
+    if !id_file.exists() || !crx.exists() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&id_file).ok()?;
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let id = lines.next()?.to_string();
+    let version = lines.next().unwrap_or("1.0").to_string();
+    if id.len() != 32 || !id.chars().all(|c| c.is_ascii_lowercase()) {
+        return None;
+    }
+    Some((id, version, crx))
+}
+
+/// Chrome 的 update manifest（protocol 2.0）。
+fn update_manifest(port: u16, id: &str, version: &str) -> String {
+    format!(
+        "<?xml version='1.0' encoding='UTF-8'?>\n\
+         <gupdate xmlns='http://www.google.com/update2/response' protocol='2.0'>\n\
+         \x20 <app appid='{id}'>\n\
+         \x20   <updatecheck codebase='http://127.0.0.1:{port}{EXT_CRX_PATH}' version='{version}' />\n\
+         \x20 </app>\n\
+         </gupdate>\n"
+    )
+}
+
 /// 读请求头，返回 (请求行, Content-Length, 已读到的头部之后的字节)。
 fn read_head(reader: &mut BufReader<TcpStream>) -> Option<(String, usize, Vec<u8>)> {
     let mut head = Vec::with_capacity(1024);
@@ -150,12 +220,33 @@ fn handle(hub: &Hub, port: u16, stream: TcpStream) {
     match method.as_str() {
         // 预检：扩展跨域请求前可能先发 OPTIONS。
         "OPTIONS" => respond(&mut out, "204 No Content", ""),
-        "GET" if path == cladm_proto::EXT_CONFIG_PATH || path == "/ext-config" => {
-            let body = config_json(hub, port);
+        "GET" if path == cladm_proto::EXT_CONFIG_PATH || path == "/ext-config" => {            let body = config_json(hub, port);
             // 记 INFO：这条是"扩展确实来取过配置"的唯一证据，排查时很关键。
             tracing::info!("扩展已取配置：{body}");
             respond(&mut out, "200 OK", &body);
         }
+        // Chrome/Edge 策略会来这里拉 update manifest。
+        "GET" if path == EXT_UPDATE_PATH => match ext_package() {
+            Some((id, version, _)) => {
+                let body = update_manifest(port, &id, &version);
+                respond_xml(&mut out, "200 OK", &body);
+            }
+            None => respond(&mut out, "404 Not Found", "{\"error\":\"no crx\"}"),
+        },
+        // manifest 里 codebase 指向这里。
+        "GET" if path == EXT_CRX_PATH => match ext_package() {
+            Some((_, _, crx)) => match std::fs::read(&crx) {
+                Ok(bytes) => {
+                    tracing::info!("分发扩展 crx：{} 字节", bytes.len());
+                    respond_bytes(&mut out, "200 OK", "application/x-chrome-extension", &bytes);
+                }
+                Err(e) => {
+                    tracing::warn!("读 crx 失败: {e}");
+                    respond(&mut out, "500 Internal Server Error", "{\"error\":\"read\"}");
+                }
+            },
+            None => respond(&mut out, "404 Not Found", "{\"error\":\"no crx\"}"),
+        },
         "POST" if path == cladm_proto::EXT_BROWSE_PATH => {
             let mut body = vec![0u8; content_length];
             if content_length > 0 && reader.read_exact(&mut body).is_err() {
@@ -206,6 +297,24 @@ pub fn run(hub: Arc<Hub>) {
         cladm_proto::EXT_BROWSE_PATH
     );
 
+    // 把浏览器企业策略指到本机的 update manifest。
+    //
+    // 这一步是"扩展被禁用且不能启用"的解药：新版 Chrome 会禁掉注册表外部安装的
+    // 非商店扩展，只有企业策略（force_installed + update_url）能让它保持启用。
+    // 需要管理员/SYSTEM；前台非管理员模式写不进去，只记一条警告，不影响其它功能。
+    if let Some((id, version, _)) = ext_package() {
+        let url = format!("http://127.0.0.1:{port}{EXT_UPDATE_PATH}");
+        match cladm_win::registry::install_extension_policy(&id, &url) {
+            Ok(keys) => tracing::info!(
+                "扩展企业策略已写入（{id} v{version} → {url}）：{} 个键",
+                keys.len()
+            ),
+            Err(e) => tracing::warn!("扩展企业策略写入失败（需要管理员权限）：{e}"),
+        }
+    } else {
+        tracing::warn!("安装目录里没有 cladm-ext.id / cladm-ext.crx，跳过扩展分发");
+    }
+
     while !hub.stop.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => handle(&hub, port, stream),
@@ -220,6 +329,28 @@ pub fn run(hub: Arc<Hub>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_manifest_has_required_fields() {
+        let xml = update_manifest(5120, "dndlidhnhbjljgchkomhhojpfpgncgii", "4.0");
+        // Chrome 要求的三样：appid、codebase、version。
+        assert!(xml.contains("<gupdate"), "应有 gupdate 根元素");
+        assert!(xml.contains("protocol='2.0'"), "协议版本必须是 2.0");
+        assert!(xml.contains("appid='dndlidhnhbjljgchkomhhojpfpgncgii'"));
+        assert!(
+            xml.contains("codebase='http://127.0.0.1:5120/cladm/cladm-ext.crx'"),
+            "codebase 应指向本机 crx 路由: {xml}"
+        );
+        assert!(xml.contains("version='4.0'"));
+        assert!(xml.contains("updatecheck"));
+    }
+
+    #[test]
+    fn update_manifest_follows_the_actual_port() {
+        // 端口是协商出来的，manifest 必须用实际端口，不能写死。
+        let xml = update_manifest(5127, "dndlidhnhbjljgchkomhhojpfpgncgii", "4.0");
+        assert!(xml.contains(":5127/"), "应使用传入的端口: {xml}");
+    }
 
     #[test]
     fn json_escapes_dangerous_chars() {
