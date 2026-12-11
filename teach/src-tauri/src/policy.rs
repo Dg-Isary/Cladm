@@ -13,11 +13,19 @@ use cladm_proto::{AgentConfig, LEGACY_BLOCK_TEMPLATE};
 ///
 /// 注意：`LEGACY_BLOCK_TEMPLATE` 只在**教师端**使用（旧 `DIS_MC.bat` 那 5 条）。
 /// 学生端不得内置它 —— 那会变成"客户端自带规则"。
+/// 极域电子教室学生端的常见进程名。
+///
+/// 内置在教师端（而不是让老师手打）：老师第一次打开就能直接开守护，
+/// 不用去查极域到底叫什么 —— 手打还很容易拼错，导致"开了却抓不到"。
+pub const DEFAULT_ECLASS_PROCESS: &str = "Student.exe";
+
 pub fn initial_config() -> AgentConfig {
     let mut cfg = AgentConfig::default();
     cfg.block.exes = LEGACY_BLOCK_TEMPLATE.iter().map(|s| s.to_string()).collect();
     // 名单先填好但不启用：老师看完再决定开不开，避免一上手就误拦。
     cfg.block.enabled = false;
+    // 极域进程名内置，但守护功能本身仍然默认关闭。
+    cfg.eclass.process_name = DEFAULT_ECLASS_PROCESS.to_string();
     cfg
 }
 
@@ -34,6 +42,11 @@ impl Policy {
             .and_then(|s| cladm_proto::parse_json_tolerant::<AgentConfig>(&s))
             .unwrap_or_else(initial_config);
         cfg = cfg.normalized();
+        // 老配置迁移：以前极域进程名要老师手打，多数人留空 →
+        // 结果是"开了守护但抓不到"。这里给空值补上内置默认。
+        if cfg.eclass.process_name.trim().is_empty() {
+            cfg.eclass.process_name = DEFAULT_ECLASS_PROCESS.to_string();
+        }
         if cfg.rev == 0 {
             cfg.rev = 1;
         }
@@ -93,6 +106,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn eclass_process_defaults_to_builtin() {
+        // 老师不用手打极域进程名。
+        assert_eq!(initial_config().eclass.process_name, DEFAULT_ECLASS_PROCESS);
+        assert!(!DEFAULT_ECLASS_PROCESS.is_empty());
+    }
+
+    #[test]
+    fn blank_eclass_process_is_migrated_on_load() {
+        let d = tmp("eclass-migrate");
+        // 模拟老配置：进程名为空。
+        let mut cfg = AgentConfig::default();
+        cfg.eclass.process_name = String::new();
+        std::fs::write(
+            d.join("policy.json"),
+            serde_json::to_vec_pretty(&cfg).unwrap(),
+        )
+        .unwrap();
+        let p = Policy::load(&d);
+        assert_eq!(p.get().eclass.process_name, DEFAULT_ECLASS_PROCESS);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

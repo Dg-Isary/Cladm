@@ -15,7 +15,7 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowW, GetClassNameW, GetWindowRect, IsWindowVisible, SetParent,
-    SetWindowPos, GWL_EXSTYLE, GetWindowLongW, SetWindowLongW, HWND_TOPMOST, SMTO_NORMAL,
+    SetWindowPos, GWL_EXSTYLE, GetWindowLongW, SetWindowLongW, HWND_TOP, HWND_TOPMOST, SMTO_NORMAL,
     SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_SHOWWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TRANSPARENT,
 };
@@ -449,9 +449,19 @@ pub fn dock_to_taskbar_ex(
             return (true, "位置未变");
         }
 
+        // **不要用 HWND_TOPMOST**。
+        //
+        // 任务栏条贴在任务栏上，而 Win11 的"显示隐藏的图标"弹出窗
+        // （以及开始菜单、通知中心）本身就是 TOPMOST 窗口。两个 TOPMOST
+        // 窗口会争 z 序 —— 结果是我们的条子被压到弹出窗下面，
+        // 学生看到的就是"点一下托盘，任务栏条就不见了"（其实进程还在，
+        // 桌面信息条也正常）。
+        //
+        // 用 HWND_TOP 就够了：任务栏本身不是 TOPMOST，条子放在普通层的
+        // 最上面即可；弹出窗盖住它是正常的（关掉就露出来）。
         let ok = SetWindowPos(
             target,
-            Some(HWND_TOPMOST),
+            Some(HWND_TOP),
             x,
             y,
             w,

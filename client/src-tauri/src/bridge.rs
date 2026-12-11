@@ -45,6 +45,14 @@ pub struct Bridge {
     pending_dismissal: Mutex<Option<DismissalInfo>>,
     /// 下课期间持续抢回焦点的开关。
     focus_guard: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
+    /// 最后一次收到的座位与悬浮策略。
+    ///
+    /// 为什么要缓存：服务在管道连上的一瞬间就推 Config，而 WebView 页面那时
+    /// 还没执行到 `listen("overlay")` —— 事件直接丢掉，悬浮条就永远显示 `--`。
+    /// 窗口加载完后主动问一次这里，把状态补上。
+    last_overlay: Mutex<Option<serde_json::Value>>,
+    /// 最后一次收到的姓名（`None` 表示明确清除）。
+    last_name: Mutex<Option<Option<String>>>,
 }
 
 impl Bridge {
@@ -59,6 +67,8 @@ impl Bridge {
             pending_rollcall: Mutex::new(None),
             pending_dismissal: Mutex::new(None),
             focus_guard: Mutex::new(None),
+            last_overlay: Mutex::new(None),
+            last_name: Mutex::new(None),
         });
 
         let inner = b.clone();
@@ -193,6 +203,8 @@ impl Bridge {
                 );
             }
             ServiceToClient::DisplayName { name } => {
+                // 同样缓存：页面晚加载时靠快照补。
+                *self.last_name.lock().unwrap_or_else(|p| p.into_inner()) = Some(name.clone());
                 let _ = self.app.emit("display-name", serde_json::json!({ "name": name }));
             }
             ServiceToClient::RollCallStart {
@@ -394,7 +406,25 @@ impl Bridge {
             "shortId": short_seat_id(seat),
             "overlay": overlay,
         });
+        // 先存再发：晚加载的窗口靠快照补，不依赖它有没有赶上这次广播。
+        *self.last_overlay.lock().unwrap_or_else(|p| p.into_inner()) = Some(payload.clone());
         let _ = self.app.emit("overlay", payload);
+    }
+
+    /// 当前缓存的座位/策略快照（窗口加载完后主动问一次）。
+    pub fn overlay_snapshot(&self) -> Option<serde_json::Value> {
+        self.last_overlay
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// 当前缓存的姓名快照。
+    pub fn name_snapshot(&self) -> Option<Option<String>> {
+        self.last_name
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     /// 收到一次卡键判定。

@@ -205,6 +205,12 @@ pub fn run(hub: Arc<Hub>) {
             .name("cladm-ipc-watch".into())
             .spawn(move || {
                 let mut seen = hub2.ipc_epoch.load(Ordering::Relaxed);
+                // 除了"变化就推"，还**定期无条件重推**一次。
+                //
+                // 原因：界面进程刚起来时，服务在管道连上的一瞬间就推过 Config，
+                // 而 WebView 页面那时还没执行到 listen —— 事件丢掉后悬浮条会一直
+                // 显示 "--"。前端加载完会主动补拉，这里再加一层兜底。
+                let mut last_beat = std::time::Instant::now();
                 while !stop2.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(500));
                     let now = hub2.ipc_epoch.load(Ordering::Relaxed);
@@ -213,6 +219,12 @@ pub fn run(hub: Arc<Hub>) {
                         if connected_clients() > 0 {
                             push_config(&hub2);
                         }
+                        last_beat = std::time::Instant::now();
+                    } else if last_beat.elapsed() >= Duration::from_secs(10)
+                        && connected_clients() > 0
+                    {
+                        last_beat = std::time::Instant::now();
+                        push_config(&hub2);
                     }
                 }
             })

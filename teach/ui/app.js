@@ -207,6 +207,45 @@ async function refreshNames() {
   }
 }
 
+/// 座位页的快捷开关：游戏拦截一开一关。
+///
+/// 只改 `block.enabled` 一个字段，其余策略原样保留 —— 用完整配置回写，
+/// 避免把老师别处的设置冲掉。
+let blockOn = null;
+
+async function refreshBlockChip() {
+  try {
+    const c = await invoke("get_config");
+    blockOn = !!c.block?.enabled;
+    const b = $("btn-block");
+    if (!b) return;
+    b.textContent = `拦截：${blockOn ? "开" : "关"}`;
+    b.className = blockOn ? "primary" : "ghost";
+    const n = (c.block?.exes ?? []).length;
+    b.title = blockOn
+      ? `游戏拦截已开启（名单 ${n} 个）——点击关闭`
+      : `游戏拦截已关闭（名单 ${n} 个）——点击开启`;
+  } catch (e) {
+    console.warn("读取拦截状态失败", e);
+  }
+}
+
+async function toggleBlock() {
+  try {
+    const c = await invoke("get_config");
+    const next = !c.block?.enabled;
+    if (next && (c.block?.exes ?? []).length === 0) {
+      return toast("拦截名单是空的，先到「策略」页填要拦的程序", true);
+    }
+    c.block.enabled = next;
+    await invoke("apply_config", { config: c });
+    toast(`游戏拦截已${next ? "开启" : "关闭"}`);
+    refreshBlockChip();
+  } catch (e) {
+    toast(`切换拦截失败: ${e}`, true);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 事件 / 浏览
 // ---------------------------------------------------------------------------
@@ -730,6 +769,7 @@ $("btn-select-all").addEventListener("click", () => {
   renderSeats();
 });
 
+$("btn-block")?.addEventListener("click", toggleBlock);
 $("btn-clear-sel").addEventListener("click", () => {
   selected.clear();
   updateSelInfo();
@@ -812,6 +852,7 @@ $("rc-mode")?.addEventListener("change", () => {});
 setInterval(async () => {
   await refreshSeats();
   await refreshStats();
+  await refreshBlockChip();
   if (activeTab === "seats") await refreshNames();
 }, 3000);
 
@@ -824,6 +865,7 @@ setInterval(() => {
 (async () => {
   await refreshStats();
   await refreshSeats();
+  await refreshBlockChip();
   await refreshNames();
   renderSeats();
 })();

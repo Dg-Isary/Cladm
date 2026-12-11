@@ -39,6 +39,9 @@
           <button id="btn-select-all" class="ghost">全选在线</button>
           <button id="btn-clear-sel" class="ghost">清除选择</button>
           <span class="sep"></span>
+          <!-- 快捷开关：游戏拦截最常用，不该埋在策略页里翻半天 -->
+          <button id="btn-block" class="ghost" title="一键开关游戏拦截（等同于策略页里的开关）">拦截：—</button>
+          <span class="sep"></span>
           <button id="btn-msg" class="ghost">发消息</button>
           <button id="btn-lock" class="ghost">锁屏</button>
           <button id="btn-restart" class="ghost">重启</button>
@@ -204,9 +207,11 @@
 
       <fieldset>
         <legend>本机网络（多网卡）</legend>
-        <label class="row">对外公布的 IP
+        <!-- 标题单独占第一行，下拉框另起一行铺满 —— 原来挤在左边一列看不清。 -->
+        <div class="row"><span class="rowtitle">对外公布的 IP</span></div>
+        <div class="row">
           <select id="set-ip"><option value="">不绑定（自动：学生用回包源地址）</option></select>
-        </label>
+        </div>
         <p class="hint">多网卡教师机建议保持「不绑定」：发现应答会让学生端用收到广播的那块网卡的地址连回来，必然可达。只有 NAT / 只允许某个网段时才需要绑定。</p>
         <div class="row"><button id="set-save" class="ghost">保存网络设置</button><span class="note" id="set-note"></span></div>
       </fieldset>

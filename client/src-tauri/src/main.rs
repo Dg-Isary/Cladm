@@ -79,6 +79,22 @@ fn data_dir() -> PathBuf {
     }
 }
 
+/// 悬浮条晚加载时补一次当前状态（座位、策略、姓名）。
+///
+/// 为什么需要：服务在管道连上的一瞬间就推送 Config，而 WebView 页面那时
+/// 还没执行到 `listen("overlay")` —— 事件丢掉后，悬浮条会一直显示 `--`。
+/// 窗口加载完后主动问一次这里。
+#[tauri::command]
+fn overlay_state(app: tauri::AppHandle) -> Option<serde_json::Value> {
+    let b = app.state::<Arc<bridge::Bridge>>();
+    let mut snap = b.overlay_snapshot()?;
+    // 只有真的收到过姓名才带上，避免把"没收到"误当成"明确清除"。
+    if let (Some(name), Some(obj)) = (b.name_snapshot(), snap.as_object_mut()) {
+        obj.insert("name".into(), serde_json::json!(name));
+    }
+    Some(snap)
+}
+
 /// 点名窗口加载完后问一次当前场次，避免错过启动时的事件。
 #[tauri::command]
 fn rollcall_state(app: tauri::AppHandle) -> Option<serde_json::Value> {
@@ -447,6 +463,7 @@ fn main() {
     let setup_dir = dir.clone();
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
+            overlay_state,
             rollcall_state,
             pick_name,
             dismiss_rollcall,

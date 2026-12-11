@@ -2,7 +2,7 @@
 //
 // 位置由 Rust 侧贴到任务栏右端并每 2 秒重新对齐，这里只负责内容。
 
-const { event } = window.__TAURI__ ?? {};
+const { event, core } = window.__TAURI__ ?? {};
 
 const el = {
   seat: document.getElementById("seat"),
@@ -10,18 +10,30 @@ const el = {
   dot: document.getElementById("dot"),
 };
 
+function renderSeat(seat, shortId) {
+  // 两位机号是主体，完整主机名放提示
+  el.seat.textContent = shortId || seat?.seat_id || "--";
+  if (seat?.seat_id) el.seat.title = seat.seat_id;
+  el.dot.className = "dot " + (seat ? "ok" : "warn");
+}
+
+function renderName(name) {
+  el.name.textContent = (name ?? "").trim();
+}
+
 (async () => {
   try {
     await event?.listen("overlay", (e) => {
-      const seat = e.payload?.seat ?? null;
-      // 两位机号是主体，完整主机名放提示
-      el.seat.textContent = e.payload?.shortId || seat?.seat_id || "--";
-      if (seat?.seat_id) el.seat.title = seat.seat_id;
-      el.dot.className = "dot " + (seat ? "ok" : "warn");
+      renderSeat(e.payload?.seat ?? null, e.payload?.shortId);
     });
-    await event?.listen("display-name", (e) => {
-      el.name.textContent = (e.payload?.name ?? "").trim();
-    });
+    await event?.listen("display-name", (e) => renderName(e.payload?.name));
+
+    // 补拉：服务可能在页面加载完之前就推过，那时监听还没注册。
+    const snap = await core?.invoke("overlay_state");
+    if (snap) {
+      renderSeat(snap.seat ?? null, snap.shortId);
+      if (snap.name !== undefined) renderName(snap.name);
+    }
   } catch (err) {
     console.error("任务栏条订阅失败", err);
   }

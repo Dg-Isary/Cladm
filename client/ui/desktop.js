@@ -3,7 +3,7 @@
 // 只做展示：机号、姓名、IP、连接状态、教师文字提示。
 // 数据全部来自服务推送：`overlay` 与 `display-name`（以及 `teacher-message`）。
 
-const { event } = window.__TAURI__ ?? {};
+const { event, core } = window.__TAURI__ ?? {};
 
 const el = {
   seat: document.getElementById("seat"),
@@ -73,6 +73,15 @@ function showNotice(text, timeoutSecs) {
     await event?.listen("teacher-message", (e) =>
       showNotice(e.payload?.text, e.payload?.timeoutSecs),
     );
+
+    // 服务可能在页面加载完之前就推过一次（那时监听还没注册，事件已丢失）。
+    // 主动补拉一次，否则会一直显示 "--"。
+    const snap = await core?.invoke("overlay_state");
+    if (snap) {
+      renderSeat(snap.seat ?? null, snap.shortId);
+      renderHint(snap.overlay?.hint);
+      if (snap.name !== undefined) renderName(snap.name);
+    }
   } catch (err) {
     console.error("桌面层订阅失败", err);
   }
