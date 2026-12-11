@@ -85,6 +85,53 @@ fn st<T: serde::Serialize>(r: anyhow::Result<T>) -> Result<T, String> {
 ///
 /// 离线机器来自数据库里的座位档案（连接断开后内存注册表里就没有了，
 /// 但档案还在），带 `known: true` 标记，前端据此区分显示并允许删除。
+/// 把「最近 N 小时」换算成时间窗口起点。
+///
+/// 这里踩过一个坑：以前写成 `Duration::from_secs_f64(hours)`，
+/// 把**小时数**当**秒数**传了 —— 于是界面选"最近 24 小时"实际只查了 24 秒，
+/// 表现为"事件明明写进库了，界面一条也看不到"。
+fn window_start(hours: Option<f64>) -> i64 {
+    let h = hours.unwrap_or(24.0).clamp(0.05, 24.0 * 400.0);
+    store::ago(std::time::Duration::from_secs_f64(h * 3600.0))
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    #[test]
+    fn window_start_treats_input_as_hours() {
+        // 回归测试：曾经把小时当秒传，界面选"24 小时"实际只查 24 秒，
+        // 表现为"事件明明在库里，界面一条都看不到"。
+        let now = store::now_ms();
+        for (h, want_ms) in [(1.0, 3_600_000i64), (24.0, 86_400_000), (168.0, 604_800_000)] {
+            let span = now - window_start(Some(h));
+            assert!(
+                (span - want_ms).abs() < 5_000,
+                "{h} 小时窗口应约为 {want_ms} ms，实际 {span} ms"
+            );
+        }
+    }
+
+    #[test]
+    fn window_start_clamps_extremes() {
+        let now = store::now_ms();
+        // 0 或负数被夹到 0.05 小时（3 分钟），不会变成"未来时间"。
+        let span = now - window_start(Some(0.0));
+        assert!(span > 60_000 && span < 400_000, "下限应约 3 分钟，实际 {span}");
+        // 超大的值被夹到 400 天。
+        let span = now - window_start(Some(99_999.0));
+        assert_eq!(span, 24 * 400 * 3_600_000, "上限应为 400 天");
+    }
+
+    #[test]
+    fn window_start_defaults_to_24_hours() {
+        let now = store::now_ms();
+        let span = now - window_start(None);
+        assert!((span - 86_400_000).abs() < 5_000, "默认应为 24 小时，实际 {span}");
+    }
+}
+
 #[tauri::command]
 fn seats(state: tauri::State<'_, AppState>) -> Value {
     let mut rows = state.registry.snapshot();
@@ -175,9 +222,7 @@ fn events(
     hours: Option<f64>,
     limit: Option<i64>,
 ) -> Result<Value, String> {
-    let from = store::ago(std::time::Duration::from_secs_f64(
-        (hours.unwrap_or(24.0)).clamp(0.05, 24.0 * 400.0),
-    ));
+    let from = window_start(hours);
     let rows = st(state.store.query_events(
         seat.as_deref(),
         category.as_deref(),
@@ -196,9 +241,7 @@ fn browse_log(
     hours: Option<f64>,
     limit: Option<i64>,
 ) -> Result<Value, String> {
-    let from = store::ago(std::time::Duration::from_secs_f64(
-        (hours.unwrap_or(24.0)).clamp(0.05, 24.0 * 400.0),
-    ));
+    let from = window_start(hours);
     let rows = st(state.store.query_browse(
         seat.as_deref(),
         host.as_deref(),
@@ -215,9 +258,7 @@ fn top_hosts(
     hours: Option<f64>,
     limit: Option<i64>,
 ) -> Result<Value, String> {
-    let from = store::ago(std::time::Duration::from_secs_f64(
-        (hours.unwrap_or(24.0)).clamp(0.05, 24.0 * 400.0),
-    ));
+    let from = window_start(hours);
     Ok(Value::Array(st(
         state.store.top_hosts(from, limit.unwrap_or(30))
     )?))
@@ -461,9 +502,7 @@ fn attendance(
     hours: Option<f64>,
     limit: Option<i64>,
 ) -> Result<Value, String> {
-    let from = store::ago(std::time::Duration::from_secs_f64(
-        (hours.unwrap_or(24.0)).clamp(0.05, 24.0 * 400.0),
-    ));
+    let from = window_start(hours);
     let rows = st(state.store.attendance(from, limit.unwrap_or(500)))?;
     Ok(Value::Array(rows))
 }
@@ -514,15 +553,38 @@ fn apply_settings(
     Ok(serde_json::json!({ "advertiseIp": clean }))
 }
 
+/// 数据库诊断：回答"数据明明在库里，界面为什么看不到"。
+///
+/// 一次返回：数据目录与库路径、教师端当前时间、24 小时窗口起点、
+/// 事件总数与时间范围、以及按窗口过滤后的条数。
+/// 界面「事件」页顶部会显示这条信息，排障时不用再开 SQLite 编辑器。
+#[tauri::command]
+fn db_diag(state: tauri::State<'_, AppState>, hours: Option<f64>) -> Result<Value, String> {
+    let h = hours.unwrap_or(24.0).clamp(0.05, 24.0 * 400.0);
+    let from = window_start(hours);
+    let now = store::now_ms();
+    let raw = st(state.store.raw_stats())?;
+    Ok(serde_json::json!({
+        "dataDir": state.root.to_string_lossy(),
+        "now": now,
+        "fromMs": from,
+        "hours": h,
+        "eventsTotal": raw["events"],
+        "eventsMinTs": raw["eventsMinTs"],
+        "eventsMaxTs": raw["eventsMaxTs"],
+        "eventsInWindow": raw["eventsInWindow"],
+        "browseTotal": raw["browse"],
+        "seatsArchived": raw["seats"],
+    }))
+}
+
 #[tauri::command]
 fn export_csv(
     state: tauri::State<'_, AppState>,
     kind: String,
     hours: Option<f64>,
 ) -> Result<String, String> {
-    let from = store::ago(std::time::Duration::from_secs_f64(
-        (hours.unwrap_or(24.0)).clamp(0.05, 24.0 * 400.0),
-    ));
+    let from = window_start(hours);
     let (name, body) = match kind.as_str() {
         "browse" => (
             "浏览记录",
@@ -783,7 +845,8 @@ fn main() {
             attendance,
             get_settings,
             apply_settings,
-            forget_seat
+            forget_seat,
+            db_diag
         ])
         .setup(move |app| {
             // 界面命令与服务器共用同一份点名场次状态。

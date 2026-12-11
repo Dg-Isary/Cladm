@@ -213,6 +213,20 @@ async function refreshNames() {
 
 async function refreshEvents() {
   try {
+    // 先把"库里有多少、窗口内有多少"写出来：
+    // 以后遇到"没数据"能立刻分清是没收到、还是被过滤掉了。
+    try {
+      const d = await invoke("db_diag", { hours: Number($("ev-hours").value) });
+      const el = $("db-info");
+      if (el) {
+        el.textContent =
+          `数据目录 ${d.dataDir} · 库里共 ${d.eventsTotal} 条` +
+          `（时间范围 ${d.eventsMinTs ? fmtTime(d.eventsMinTs) : "—"} ~ ${d.eventsMaxTs ? fmtTime(d.eventsMaxTs) : "—"}）` +
+          ` · 当前筛选窗口内 ${d.eventsInWindow} 条`;
+      }
+    } catch (e) {
+      console.warn("读取数据库诊断失败", e);
+    }
     const rows = await invoke("events", {
       seat: $("ev-seat").value.trim() || null,
       category: $("ev-cat").value || null,

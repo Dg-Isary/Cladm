@@ -183,6 +183,13 @@ textarea { width: 100%; resize: vertical; font-family: Consolas, monospace; }
 }
 .legend .chip { margin-left: 8px; }
 .legend .note { display: block; width: 100%; margin-top: 4px; line-height: 1.7; }
+/* 事件页的数据库诊断行：数据目录 + 总条数 + 窗口内条数。 */
+.dbinfo {
+  font-size: 11px;
+  color: var(--dim);
+  padding: 4px 2px 6px;
+  word-break: break-all;
+}
 /* 离线档案（来自数据库，可删除）：虚线框 + 更暗，一眼能和在线机器分开。 */
 .seatcard.known {
   border-style: dashed;

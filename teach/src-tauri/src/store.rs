@@ -200,6 +200,34 @@ impl Store {
         Ok(())
     }
 
+    /// 原始统计（不经过任何时间过滤）—— 排障用。
+    ///
+    /// 专门用来区分"库里没数据"和"被时间窗口过滤掉了"：
+    /// `eventsTotal` 是表里真实条数，`eventsInWindow` 是 24 小时内的条数。
+    pub fn raw_stats(&self) -> Result<serde_json::Value> {
+        let conn = self.lock();
+        let one = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0) };
+        let opt = |sql: &str| -> Option<i64> {
+            conn.query_row(sql, [], |r| r.get::<_, Option<i64>>(0))
+                .unwrap_or(None)
+        };
+        let cutoff = now_ms() - RETENTION_DAYS * 86_400_000;
+        let _ = cutoff;
+        let from24 = now_ms() - 86_400_000;
+        Ok(serde_json::json!({
+            "events": one("SELECT COUNT(*) FROM events"),
+            "eventsMinTs": opt("SELECT MIN(ts) FROM events"),
+            "eventsMaxTs": opt("SELECT MAX(ts) FROM events"),
+            "eventsInWindow": conn
+                .query_row("SELECT COUNT(*) FROM events WHERE ts >= ?1", [from24], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap_or(0),
+            "browse": one("SELECT COUNT(*) FROM browse"),
+            "seats": one("SELECT COUNT(*) FROM seats"),
+        }))
+    }
+
     /// 已知座位档案（**含已离线的**），用于在看板里显示离线机器。
     pub fn known_seats(&self) -> Result<Vec<serde_json::Value>> {
         let conn = self.lock();
