@@ -83,6 +83,24 @@ fn data_dir() -> PathBuf {
     cladm_win::sys::preferred_data_root()
 }
 
+/// 界面进程是否已经在跑。
+///
+/// **必须排除当前进程**：`-resume` 自己就叫 `cladm-client.exe`，
+/// 不排除就会命中自己，判定"已经在运行"从而不去拉起 ——
+/// 用户看到的就是"敲了 -resume 但界面还是不出现"。
+fn overlay_running(dir: &std::path::Path) -> bool {
+    // 有名册时看随机名副本（它和当前进程不同名，天然不会误判）。
+    if let Some(r) = Roster::load(dir) {
+        if let Some(e) = r.entry(ROLE_OVERLAY) {
+            return cladm_win::watchdog::peer_running(e);
+        }
+    }
+    let me = std::process::id();
+    cladm_win::process::find_by_exe("cladm-client.exe")
+        .into_iter()
+        .any(|p| p.pid != me)
+}
+
 /// 悬浮条晚加载时补一次当前状态（座位、策略、姓名）。
 ///
 /// 为什么需要：服务在管道连上的一瞬间就推送 Config，而 WebView 页面那时
@@ -416,13 +434,45 @@ fn main() {
                     println!("    pid {pid}");
                 }
             }
-            println!("服务与互锁不会再把它拉起；恢复用 -resume。");
+            println!("服务与互锁都会尊重这个标记，不会把它拉回来。");
+            println!("恢复：cladm-client.exe -resume（或删除上面那个标记文件）。");
         } else {
             match cladm_win::sys::set_overlay_disabled(&dir, false) {
-                Ok(()) => println!(
-                    "已恢复界面（{}）。几秒内会被服务或互锁重新拉起。",
-                    dir.display()
-                ),
+                Ok(()) => {
+                    println!("已清除关闭标记（{}）。", dir.display());
+                    // 顺手清掉全局停止标记：能跑 -resume 说明就是要恢复。
+                    let _ = cladm_win::sys::set_stop_all(&dir, false);
+
+                    // **主动拉起**，不要只打印"几秒内会被拉起"。
+                    //
+                    // 互锁和服务确实会周期性检查，但它们可能正在退避
+                    // （尤其是 -exit 之后 overlay 连续起不来那段时间），
+                    // 用户敲完 -resume 看不到窗口，只会认为"恢复不了"。
+                    if overlay_running(&dir) {
+                        println!("界面已经在运行，无需重复启动。");
+                    } else {
+                        match std::env::current_exe() {
+                            Ok(exe) => {
+                                let args = format!(
+                                    "--role overlay --data-dir \"{}\"",
+                                    dir.display()
+                                );
+                                match cladm_win::process::spawn_detached(
+                                    &exe.to_string_lossy(),
+                                    &args,
+                                ) {
+                                    Ok(_) => println!("界面已重新启动。"),
+                                    Err(e) => {
+                                        println!("启动界面失败（{e}）。");
+                                        println!("  标记已清除，服务或互锁稍后也会把它拉起来；");
+                                        println!("  若仍看不到，重启一次电脑。");
+                                    }
+                                }
+                            }
+                            Err(e) => println!("拿不到自身路径（{e}），请重启电脑。"),
+                        }
+                    }
+                }
                 Err(e) => eprintln!("清除标记失败：{e}"),
             }
         }
