@@ -113,6 +113,8 @@ button:active { transform: scale(0.98); }
 button.primary { background: #1d4ed8; border-color: #2563eb; }
 button.warn { background: #7f1d1d; border-color: #b91c1c; }
 button.ghost { background: transparent; }
+/* 表格内的小按钮（浏览记录的「打开」），不撑高行。 */
+button.mini { padding: 2px 8px; font-size: 11px; line-height: 1.5; }
 button:disabled { opacity: 0.45; cursor: default; }
 
 input, select, textarea {

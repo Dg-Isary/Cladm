@@ -578,31 +578,48 @@ fn db_diag(state: tauri::State<'_, AppState>, hours: Option<f64>) -> Result<Valu
     }))
 }
 
+/// 导出 CSV：**弹保存对话框让老师选位置**，不再默认写到数据目录。
+///
+/// 返回选中的路径；用户取消返回空串（前端据此提示"已取消"，不报错）。
 #[tauri::command]
 fn export_csv(
     state: tauri::State<'_, AppState>,
+    window: tauri::Window,
     kind: String,
     hours: Option<f64>,
 ) -> Result<String, String> {
     let from = window_start(hours);
     let (name, body) = match kind.as_str() {
-        "browse" => (
-            "浏览记录",
-            st(state.store.export_browse_csv(from))?,
-        ),
+        "browse" => ("浏览记录", st(state.store.export_browse_csv(from))?),
         "events" => ("事件日志", st(state.store.export_events_csv(from))?),
         "attendance" => ("上机记录", st(state.store.export_attendance_csv(from))?),
         other => return Err(format!("未知导出类型: {other}")),
     };
-    let dir = state.root.join("exports");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+
+    // 建议文件名带日期，老师一眼能看出是哪天的。
     let stamp = store::now_ms();
-    let path = dir.join(format!("{name}-{stamp}.csv"));
+    let suggested = format!("{name}-{stamp}.csv");
+    let owner = window.hwnd().ok().map(|h| h.0 as isize);
+    let Some(path) = cladm_win::shell::save_file_dialog(
+        &format!("导出{name}"),
+        &suggested,
+        "csv",
+        owner,
+    ) else {
+        return Ok(String::new()); // 用户取消
+    };
+
     // Excel 认 UTF-8 BOM，否则中文会乱码 —— 这是老师最常踩的坑。
     let mut bytes = vec![0xEF, 0xBB, 0xBF];
     bytes.extend_from_slice(body.as_bytes());
-    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+    std::fs::write(&path, bytes).map_err(|e| format!("写文件失败: {e}"))?;
     Ok(path.to_string_lossy().to_string())
+}
+
+/// 用默认浏览器打开一条浏览记录里的网址。
+#[tauri::command]
+fn open_url(url: String) -> Result<(), String> {
+    cladm_win::shell::open_url(&url).map_err(|e| e.to_string())
 }
 
 /// 用时间做种子的 Fisher-Yates。教师端不需要密码学随机。
@@ -842,6 +859,7 @@ fn main() {
             start_dismissal,
             cancel_dismissal,
             export_csv,
+            open_url,
             attendance,
             get_settings,
             apply_settings,

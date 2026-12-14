@@ -104,7 +104,20 @@ pub struct Hub {
     pub active_rollcall: Mutex<Option<(u64, RollMode)>>,
     /// 正在排队的下课场次与它的取消令牌。
     pub active_dismissal: Mutex<Option<(u64, Arc<std::sync::atomic::AtomicBool>)>>,
+
+    // ---- 浏览记录去重 ----
+    /// `标签页标识 → (上次的 URL, 收到时刻 ms)`。
+    ///
+    /// 扩展在同一个标签页上会反复触发同一条记录（页面根本没刷新），
+    /// 不抑制的话教师端同一链接会刷出一串重复行。
+    browse_seen: Mutex<std::collections::HashMap<String, (String, i64)>>,
 }
+
+/// 同一标签页、同一 URL 在这么短时间内重复上报，视为同一次浏览。
+///
+/// 用时间窗而不是"URL 变了才记"：学生隔一会儿重新打开同一个页面是**真实行为**，
+/// 该留痕；而扩展那种几秒内的重复触发不该留。
+const BROWSE_DEDUP_WINDOW_MS: i64 = 60_000;
 
 use std::sync::Arc;
 
@@ -139,6 +152,7 @@ impl Hub {
             display_name_ts: RwLock::new(persisted_ts),
             active_rollcall: Mutex::new(None),
             active_dismissal: Mutex::new(None),
+            browse_seen: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -202,10 +216,50 @@ impl Hub {
     /// 浏览器扩展 POST 上来的浏览记录走这里：先进 spool（数据目录，不还原），
     /// 再由链路线程经统一信道发给教师端。
     pub fn record_msg(&self, msg: AgentMsg) {
+        // 浏览记录先过一遍去重：扩展会把同一个标签页的同一条记录反复交上来。
+        if let AgentMsg::Browse { record } = &msg {
+            if self.browse_is_duplicate(record) {
+                tracing::debug!("浏览记录重复已忽略：{}（tab {}）", record.url, record.tab_id);
+                return;
+            }
+        }
         if let Err(e) = self.spool.append(&msg) {
             tracing::error!("写入 spool 失败: {e}");
         }
         self.wake_link();
+    }
+
+    /// 这条浏览记录是不是"同一个标签页、同一个 URL"的重复上报。
+    ///
+    /// 键优先用 `tab_id`（同一标签页里换页面应该各记一条）；
+    /// 扩展没给 tab_id 时退化成按 URL 判断，总比不判强。
+    fn browse_is_duplicate(&self, rec: &cladm_proto::BrowseRecord) -> bool {
+        let key = if rec.tab_id > 0 {
+            format!("tab-{}", rec.tab_id)
+        } else {
+            format!("url-{}", rec.url)
+        };
+        let now = crate::config::now_ms();
+        let mut seen = self
+            .browse_seen
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+
+        let dup = seen
+            .get(&key)
+            .map(|(prev_url, prev_ts)| {
+                prev_url == &rec.url && now.saturating_sub(*prev_ts) < BROWSE_DEDUP_WINDOW_MS
+            })
+            .unwrap_or(false);
+
+        if !dup {
+            seen.insert(key, (rec.url.clone(), now));
+            // 顺手清掉过期项，避免标签页开开关关键无限长。
+            if seen.len() > 200 {
+                seen.retain(|_, (_, ts)| now.saturating_sub(*ts) < BROWSE_DEDUP_WINDOW_MS);
+            }
+        }
+        dup
     }
 
     /// 有人往 spool 里写了东西，通知链路线程别再等。
@@ -542,6 +596,28 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
         );
         (hub, dir)
+    }
+
+    #[test]
+    fn duplicate_browse_same_tab_is_dropped() {
+        use cladm_proto::BrowseRecord;
+        let (hub, dir) = test_hub();
+        let rec = |tab: i64, url: &str| BrowseRecord {
+            tab_id: tab,
+            url: url.to_string(),
+            ..Default::default()
+        };
+        // 同一标签页、同一 URL：第二次算重复。
+        assert!(!hub.browse_is_duplicate(&rec(7, "https://a.example/1")));
+        assert!(hub.browse_is_duplicate(&rec(7, "https://a.example/1")));
+        // 同一标签页换了页面：不算重复（要各记一条）。
+        assert!(!hub.browse_is_duplicate(&rec(7, "https://a.example/2")));
+        // 另一个标签页打开同一 URL：不算重复。
+        assert!(!hub.browse_is_duplicate(&rec(8, "https://a.example/2")));
+        // 没有 tab_id 时退化成按 URL 判断。
+        assert!(!hub.browse_is_duplicate(&rec(0, "https://b.example/")));
+        assert!(hub.browse_is_duplicate(&rec(0, "https://b.example/")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

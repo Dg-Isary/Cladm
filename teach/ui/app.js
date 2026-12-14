@@ -306,9 +306,11 @@ async function refreshBrowse() {
           <td>${esc(r.seat)}</td>
           <td class="mono">${esc(r.host)}</td>
           <td class="url" title="${esc(r.url)}">${esc(r.title || r.url)}</td>
+          <td><button class="ghost mini" data-open="${esc(r.url)}">打开</button></td>
         </tr>`,
       )
-      .join("") || `<tr><td colspan="4" class="empty">没有匹配的浏览记录</td></tr>`;
+      .join("") ||
+      `<tr><td colspan="5" class="empty">没有匹配的浏览记录</td></tr>`;
 
     const top = await invoke("top_hosts", { hours, limit: 20 });
     $("top-hosts").innerHTML =
@@ -806,42 +808,42 @@ $("set-save")?.addEventListener("click", async () => {
 });
 $("ev-refresh").addEventListener("click", refreshEvents);
 $("at-refresh").addEventListener("click", refreshAttendance);
-$("at-export").addEventListener("click", async () => {
+/// 导出 CSV：**弹窗让老师选保存位置**。
+///
+/// 取消时后端返回空串 —— 那不是错误，别弹红字。
+async function doExport(kind, hoursId) {
   try {
     const path = await invoke("export_csv", {
-      kind: "attendance",
-      hours: Number($("at-hours").value),
+      kind,
+      hours: Number($(hoursId).value),
     });
-    toast(`已导出: ${path}`);
+    if (!path) {
+      toast("已取消导出");
+      return;
+    }
+    toast(`已导出到 ${path}`);
   } catch (e) {
     toast(`导出失败: ${e}`, true);
   }
-});
+}
+
+$("at-export").addEventListener("click", () => doExport("attendance", "at-hours"));
 $("br-refresh").addEventListener("click", refreshBrowse);
 $("ev-seat").addEventListener("keydown", (e) => e.key === "Enter" && refreshEvents());
 $("br-kw").addEventListener("keydown", (e) => e.key === "Enter" && refreshBrowse());
 
-$("ev-export").addEventListener("click", async () => {
-  try {
-    const path = await invoke("export_csv", {
-      kind: "events",
-      hours: Number($("ev-hours").value),
-    });
-    toast(`已导出: ${path}`);
-  } catch (e) {
-    toast(`导出失败: ${e}`, true);
-  }
-});
+$("ev-export").addEventListener("click", () => doExport("events", "ev-hours"));
 
-$("br-export").addEventListener("click", async () => {
+$("br-export").addEventListener("click", () => doExport("browse", "br-hours"));
+
+// 浏览记录每行的「打开」：用系统默认浏览器打开那条链接。
+$("br-table").addEventListener("click", async (e) => {
+  const btn = e.target.closest("[data-open]");
+  if (!btn) return;
   try {
-    const path = await invoke("export_csv", {
-      kind: "browse",
-      hours: Number($("br-hours").value),
-    });
-    toast(`已导出: ${path}`);
-  } catch (e) {
-    toast(`导出失败: ${e}`, true);
+    await invoke("open_url", { url: btn.dataset.open });
+  } catch (err) {
+    toast(`打开失败: ${err}`, true);
   }
 });
 

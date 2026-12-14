@@ -17,6 +17,7 @@ pub mod process;
 pub mod registry;
 pub mod service;
 pub mod session;
+pub mod shell;
 pub mod sys;
 pub mod watchdog;
 pub mod window;
