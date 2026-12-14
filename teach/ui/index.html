@@ -184,11 +184,12 @@
             <legend>断网与键盘</legend>
             <label class="row">断网处置
               <select id="cfg-net-action">
+                <option value="restart">拔网线/禁网卡超时后重启（默认）</option>
                 <option value="none">仅记录，不处置</option>
-                <option value="restart">超时后重启</option>
               </select>
             </label>
-            <label class="row">断网超时（秒） <input id="cfg-net-after" type="number" min="60" value="180" /></label>
+            <label class="row">断网超时（秒） <input id="cfg-net-after" type="number" min="20" value="45" /></label>
+            <p class="hint">「重启」只对<b>拔网线 / 禁用网卡</b>生效：这时教师端只能看到“离线”，拿不到真实状态，重启是唯一能恢复上报的手段。网关不应答不会触发重启（机房常见，避免误伤正常机器）；下课关机流程期间也不会动手。</p>
             <label class="row">卡键阈值（毫秒） <input id="cfg-key-stuck" type="number" min="500" value="3000" /></label>
           </fieldset>
 

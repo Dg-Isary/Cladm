@@ -627,8 +627,8 @@ async function loadConfig() {
     $("cfg-ec-paths").value = (c.eclass?.exe_paths ?? []).join("\n");
     $("cfg-ec-killers").value = (c.eclass?.killer_exes ?? []).join("\n");
 
-    $("cfg-net-action").value = c.net?.action ?? "none";
-    $("cfg-net-after").value = Math.round((c.net?.restart_after_ms ?? 180000) / 1000);
+    $("cfg-net-action").value = c.net?.action ?? "restart";
+    $("cfg-net-after").value = Math.round((c.net?.restart_after_ms ?? 45000) / 1000);
     $("cfg-key-stuck").value = c.key?.stuck_ms ?? 3000;
 
     $("cfg-ov-hint").value = c.overlay?.hint ?? "";
@@ -665,7 +665,7 @@ async function saveConfig() {
   c.eclass.killer_exes = lines("cfg-ec-killers");
 
   c.net.action = $("cfg-net-action").value;
-  c.net.restart_after_ms = Math.max(60, Number($("cfg-net-after").value) || 180) * 1000;
+  c.net.restart_after_ms = Math.max(20, Number($("cfg-net-after").value) || 45) * 1000;
   c.key.stuck_ms = Math.max(500, Number($("cfg-key-stuck").value) || 3000);
 
   c.overlay.hint = $("cfg-ov-hint").value.trim();

@@ -87,6 +87,20 @@ pub fn run(hub: Arc<Hub>) {
             continue;
         }
 
+        // 教师端下课关机 / 紧急停止期间：不判定、不重启。
+        //
+        // 否则学生收拾东西时拔了网线，正好撞上下课关机流程，
+        // 会被这里判成"逃避监控"并抢着重启 —— 关机变重启。
+        if cladm_win::sys::stop_all_requested(&hub.paths.root)
+            || cladm_win::sys::kill_switch_present()
+        {
+            fail_streak = 0;
+            unhealthy_since = None;
+            down_since = None;
+            std::thread::sleep(Duration::from_millis(net.sample_ms.max(200)));
+            continue;
+        }
+
         // 网关探测按自己的节奏来，比采样慢得多，避免频繁发包。
         //
         // **默认根本不做**（`gateway_probe = false`）：教师端心跳已经是最强的
@@ -190,19 +204,35 @@ pub fn run(hub: Arc<Hub>) {
                 );
             }
 
-            // 断网持续超过策略阈值且动作是重启时执行。
-            if let Some(since) = down_since {
-                let down_ms = since.elapsed().as_millis() as i64;
-                if net.action == NetAction::Restart && down_ms >= net.restart_after_ms {
-                    hub.record(Event::NetRestart {
-                        reason: hub.current_link_state(),
-                        down_duration_ms: down_ms,
-                    });
-                    tracing::warn!("断网 {down_ms} ms，按策略重启工作站");
-                    let _ = cladm_win::sys::power_action(true, 5);
-                    // 给关机流程留出时间，别继续刷事件。
-                    down_since = None;
-                    fail_streak = 0;
+            // **只对"拔网线 / 禁用网卡"（HardDown）重启。**
+            //
+            // 为什么不碰 SoftBad：无路由/网关不应答在机房里太常见，
+            // 也可能是拓扑问题，拿它触发重启会误伤正常机器 —— 那种只告警。
+            //
+            // 为什么必须重启：学生拔线的目的就是逃避监控，而教师端此时
+            // 只能看到"离线"，拿不到真实状态。重启后网络恢复，
+            // spool 里的 NetDown / NetRestart 才补传得出去。
+            if net.action == NetAction::Restart && verdict == Verdict::HardDown {
+                if let Some(since) = down_since {
+                    // 教师端下课关机 / 紧急停止期间不要抢着重启，
+                    // 否则会把正常关机变成"重启"。
+                    let busy = cladm_win::sys::stop_all_requested(&hub.paths.root)
+                        || cladm_win::sys::kill_switch_present();
+                    let down_ms = since.elapsed().as_millis() as i64;
+                    if !busy && down_ms >= net.restart_after_ms as i64 {
+                        hub.record(Event::NetRestart {
+                            reason: LinkState::NoCable,
+                            down_duration_ms: down_ms,
+                        });
+                        tracing::warn!(
+                            "拔网线/禁网卡已持续 {down_ms} ms，重启工作站（网络恢复后会补传这条记录）"
+                        );
+                        let _ = cladm_win::sys::power_action(true, 5);
+                        // 给关机流程留出时间，别继续刷事件。
+                        down_since = None;
+                        fail_streak = 0;
+                        unhealthy_since = None;
+                    }
                 }
             }
         }
@@ -338,9 +368,16 @@ mod tests {
     }
 
     #[test]
-    fn restart_threshold_is_not_instant() {
+    fn restart_defaults_to_on_for_unplugged_cable() {
+        // 拔网线/禁网卡：不需要老师配置，默认就重启。
+        // 教师端此时只能看到"离线"，拿不到真实状态。
         let p = cladm_proto::NetPolicy::default();
-        assert!(p.restart_after_ms >= 60_000, "默认不应在 1 分钟内重启");
-        assert_eq!(p.action, NetAction::None);
+        assert_eq!(p.action, NetAction::Restart, "默认就应该重启");
+        assert!(
+            p.restart_after_ms <= 60_000,
+            "检测要在 1 分钟内完成，实际 {} ms",
+            p.restart_after_ms
+        );
+        assert!(p.restart_after_ms >= 20_000, "也要给插拔留余量");
     }
 }

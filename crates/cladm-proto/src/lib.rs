@@ -678,8 +678,11 @@ impl Default for NetPolicy {
             gateway_probe: false,
             gateway_probe_ms: 3000,
             confirm_failures: 3,
-            restart_after_ms: 180_000,
-            action: NetAction::None,
+            // 拔网线/禁网卡是学生逃避监控的确定性行为：教师端此时只能看到
+            // "离线"，拿不到真实状态。所以**默认就重启**，不需要老师配置。
+            // 重启后网络恢复，spool 里的 NetDown / NetRestart 才补传得出去。
+            restart_after_ms: 45_000,
+            action: NetAction::Restart,
             probe_teacher: true,
             gateway_override: None,
         }
@@ -1633,7 +1636,19 @@ mod tests {
             "学生端不应内置极域进程名"
         );
         assert!(cfg.eclass.exe_paths.is_empty(), "学生端不应内置极域路径");
-        assert_eq!(cfg.net.action, NetAction::None, "学生端默认不应自动重启");
+        // 自我保护类默认值**是开着的**，这一点区别于"业务规则"：
+        // 拔网线/禁网卡时教师端只能看到"离线"，拿不到真实状态，
+        // 重启是唯一能恢复上报的手段（老师可在策略页改成"仅记录"）。
+        assert_eq!(
+            cfg.net.action,
+            NetAction::Restart,
+            "拔网线/禁网卡应默认重启，不依赖老师配置"
+        );
+        assert!(
+            cfg.net.restart_after_ms <= 60_000,
+            "检测必须在 1 分钟内完成，实际 {} ms",
+            cfg.net.restart_after_ms
+        );
         // 参数类默认值仍要可用
         assert!(cfg.key.stuck_ms > 0);
         assert!(cfg.net.sample_ms > 0);
