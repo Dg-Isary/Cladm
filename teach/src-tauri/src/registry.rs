@@ -160,11 +160,11 @@ impl Registry {
                 })
             })
             .collect();
+        // 与座位页一致：按座位号数值序（01,02,…,10,11），不是字符串序。
         out.sort_by(|a, b| {
-            a["seatId"]
-                .as_str()
-                .unwrap_or("")
-                .cmp(b["seatId"].as_str().unwrap_or(""))
+            let ka = cladm_proto::seat_sort_key(a["seatId"].as_str().unwrap_or(""));
+            let kb = cladm_proto::seat_sort_key(b["seatId"].as_str().unwrap_or(""));
+            ka.cmp(&kb)
         });
         out
     }

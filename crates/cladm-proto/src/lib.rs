@@ -581,6 +581,32 @@ pub struct BrowseRecord {
     pub record_id: String,
 }
 
+/// 座位号的自然排序键：末尾数字按**数值**比，没有数字的排在后面。
+///
+/// 纯字符串排序会把 `01,02,…,09,10,11` 排成 `01,10,11,02`，
+/// 座位页看起来顺序乱跳。这里把末尾数字取出来当数值键：
+///
+/// | 座位号 | 键 |
+/// |---|---|
+/// | `01` / `1` | `(0, 1, "01")` / `(0, 1, "1")` |
+/// | `10` / `100` | `(0, 10, "10")` / `(0, 100, "100")` |
+/// | `st`（纯字母） | `(1, 0, "st")` —— 排在所有数字号之后 |
+pub fn seat_sort_key(id: &str) -> (u8, u64, String) {
+    let t = id.trim();
+    let digits: String = t
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<Vec<char>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if digits.is_empty() {
+        (1, 0, t.to_string())
+    } else {
+        (0, digits.parse().unwrap_or(0), t.to_string())
+    }
+}
 impl BrowseRecord {
     /// 提取裸主机名，教师端统计高频站点时用。
     pub fn host(&self) -> String {
@@ -1294,6 +1320,23 @@ mod ipc_tests {
     use super::{
         decode_line, encode_line, DismissMode, DismissPlan, Event, KeyPolicy, OverlayPolicy, SeatInfo,
     };
+
+    #[test]
+    fn seat_sort_key_orders_numerically() {
+        // 座位页顺序：01,02,…,09,10,11,100，纯字符串排序会排成 01,10,100,11,02。
+        let mut ids = vec!["st", "100", "10", "02", "11", "01", "09", "1"];
+        ids.sort_by_key(|s| super::seat_sort_key(s));
+        assert_eq!(ids, vec!["01", "1", "02", "09", "10", "11", "100", "st"]);
+    }
+
+    #[test]
+    fn seat_sort_key_puts_non_numeric_last() {
+        // 纯字母座位号排在所有数字号之后。
+        assert_eq!(super::seat_sort_key("abc").0, 1);
+        assert_eq!(super::seat_sort_key("01").0, 0);
+        // 两侧空白不影响。
+        assert_eq!(super::seat_sort_key(" 07 "), (0, 7, "07".into()));
+    }
 
     #[test]
     fn input_device_events_are_categorized_and_alerted() {

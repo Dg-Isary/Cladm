@@ -167,9 +167,15 @@ fn seats(state: tauri::State<'_, AppState>) -> Value {
         }));
     }
 
+    // 按座位号**数值**排序：01,02,…,09,10,11,100。
+    //
+    // 以前是"在线优先 + 字符串比较"，两个毛病：
+    //   1. 字符串序把 01,02,…,10 排成 01,10,11,02，座位页顺序乱跳；
+    //   2. 离线机器全被甩到最后，机器一掉线就换了位置。
+    // 座位表就该像座位表：机器在不在线不影响它坐在哪一排。
     rows.sort_by(|a, b| {
-        let ka = (a["online"] == Value::Bool(false), a["seatId"].as_str().unwrap_or(""));
-        let kb = (b["online"] == Value::Bool(false), b["seatId"].as_str().unwrap_or(""));
+        let ka = cladm_proto::seat_sort_key(a["seatId"].as_str().unwrap_or(""));
+        let kb = cladm_proto::seat_sort_key(b["seatId"].as_str().unwrap_or(""));
         ka.cmp(&kb)
     });
     Value::Array(rows)
