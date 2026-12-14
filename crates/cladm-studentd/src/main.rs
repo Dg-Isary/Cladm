@@ -59,7 +59,7 @@ struct Args {
     /// 前台运行（调试用，不作为服务）
     #[arg(long)]
     foreground: bool,
-    /// 数据目录（默认 %ProgramData%\cladm）
+    /// 数据目录（默认优先固定盘上的 D:\cladm-data，没有固定盘才用 %ProgramData%\cladm）
     #[arg(long)]
     data_dir: Option<String>,
     /// 覆盖教师端地址，形如 192.168.128.240:5101
@@ -71,21 +71,52 @@ struct Args {
     /// 输出调试级日志
     #[arg(long)]
     verbose: bool,
+    /// 只打印将要使用的数据目录，然后退出（诊断用）
+    #[arg(long)]
+    print_data_dir: bool,
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
 
-    let paths = Paths::new(
-        args.data_dir
+    // 数据目录：安装器传什么用什么，但**有一个例外**做自动纠正。
+    //
+    // 如果传进来的是 `%ProgramData%\cladm`（也就是"没找到固定盘"的兜底），
+    // 而本机其实有可用的固定盘（首选 `D:\cladm-data`）—— 那说明安装器的
+    // 盘符判断没生效。这时按首选位置装，否则会一路装到 C 盘，
+    // 等学生机还原把数据清掉才暴露出来（表现为名册/姓名/事件全丢）。
+    let paths = {
+        let given = args
+            .data_dir
             .as_deref()
             .map(Paths::new)
             .map(|p| p.root)
-            .unwrap_or_else(Paths::default_root),
-    );
+            .unwrap_or_else(Paths::default_root);
+        let programdata = {
+            let base = std::env::var("ProgramData")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|_| std::path::PathBuf::from(r"C:\ProgramData"));
+            base.join("cladm")
+        };
+        let preferred = Paths::default_root();
+        if given == programdata && preferred != programdata {
+            println!("数据目录纠正：安装器给的 {} 不是首选位置，改用 {}", given.display(), preferred.display());
+            println!("  （本机有可用的固定盘；C 盘上的数据会被学生机还原清掉）");
+            Paths::new(preferred)
+        } else {
+            Paths::new(given)
+        }
+    };
     paths.ensure().ok();
 
     // 管理类操作不需要完整日志栈，先做掉。
+    if args.print_data_dir {
+        println!("实际使用：{}", paths.root.display());
+        println!("  位置：{}", cladm_win::sys::describe_data_root(&paths.root));
+        println!("  首选：{}", Paths::default_root().display());
+        println!("  传入：{}", args.data_dir.as_deref().unwrap_or("（未指定）"));
+        return Ok(());
+    }
     if args.install {
         install(&paths)?;
         return Ok(());
@@ -236,6 +267,24 @@ fn install(paths: &Paths) -> Result<()> {
     cladm_win::service::start()?;
     println!("服务已安装并启动：{}", exe.display());
     println!("数据目录：{}", paths.root.display());
+    println!(
+        "  位置：{}",
+        cladm_win::sys::describe_data_root(&paths.root)
+    );
+
+    // 校验：安装器传进来的目录是不是"首选"的那个。
+    //
+    // 以前这里完全不看，于是"明明有 D 盘却装到 C 盘"能一路装到底，
+    // 直到学生机还原把数据清掉才被发现。现在直接把差异打印出来。
+    let preferred = cladm_win::sys::preferred_data_root();
+    if preferred != paths.root {
+        println!();
+        println!("⚠ 注意：数据目录与首选位置不一致");
+        println!("  当前：{}", paths.root.display());
+        println!("  首选：{}（固定盘优先）", preferred.display());
+        println!("  C 盘上的数据目录会在学生机还原时被清掉（事件、姓名、名册）。");
+        println!("  要改到首选位置：卸载后重装，或用 -exit 停掉界面后手动迁移。");
+    }
     Ok(())
 }
 

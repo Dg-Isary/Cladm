@@ -72,12 +72,31 @@ Filename: "{sys}\taskkill.exe"; Parameters: "/f /im cladm-studentd.exe"; Flags: 
 Type: filesandordirs; Name: "{app}"
 
 [Code]
-// 数据目录：有 D 盘就放 D:\cladm-data（还原盘一般不还原 D:），否则放 ProgramData。
-// 必须与客户端 -exit/-resume 的解析逻辑一致，否则标记会写到别处。
+// 数据目录：优先**固定盘**上的 D:\cladm-data（还原盘一般不还原 D:），
+// 没有可用的固定盘才落到 ProgramData。
+//
+// 为什么不用 `DirExists('D:\')` 单独判断：那个只看目录属性，
+// 对光驱 / 网络盘 / 某些虚拟盘也会成立，反过来在某些环境又可能不成立 ——
+// 结果就是"明明有 D 盘却装到 C 盘"。这里用 GetDriveType 明确要 DRIVE_FIXED。
+// 顺序必须与客户端 -exit/-resume 及服务默认值一致，否则标记会写到别处。
+const
+  DRIVE_FIXED = 3;
+
+function GetDriveTypeW(lpRootPathName: String): Cardinal;
+  external 'GetDriveTypeW@kernel32.dll stdcall';
+
+// 该盘符是不是可用的固定盘（硬盘/固态，不是光驱/网络盘/U 盘）。
+function IsFixedDrive(Letter: String): Boolean;
+begin
+  Result := (GetDriveTypeW(Letter + ':\') = DRIVE_FIXED) and DirExists(Letter + ':\');
+end;
+
 function GetDataDir(Param: String): String;
 begin
-  if DirExists('D:\') then
+  if IsFixedDrive('D') then
     Result := 'D:\cladm-data'
+  else if IsFixedDrive('E') then
+    Result := 'E:\cladm-data'
   else
     Result := ExpandConstant('{commonappdata}\cladm');
 end;

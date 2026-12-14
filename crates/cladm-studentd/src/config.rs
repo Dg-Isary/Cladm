@@ -20,15 +20,13 @@ pub struct Paths {
 }
 
 impl Paths {
-    /// 默认根目录：`%ProgramData%\cladm`。
+    /// 默认根目录：优先固定盘上的 `D:\cladm-data`（还原盘一般不还原 D:），
+    /// 没有可用的固定盘才用 `%ProgramData%\cladm`。
     ///
-    /// 用 ProgramData 而不是 Program Files，是因为服务要在这里写 spool 和日志，
-    /// 而 Program Files 受 WRP 保护。
+    /// 必须与安装脚本的 `GetDataDir` 一致：两边选到不同目录时，
+    /// `-exit` 的标记和 spool 会写到两个地方，表现为"命令没反应"。
     pub fn default_root() -> PathBuf {
-        let base = std::env::var("ProgramData")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from(r"C:\ProgramData"));
-        base.join("cladm")
+        cladm_win::sys::preferred_data_root()
     }
 
     pub fn new(root: impl Into<PathBuf>) -> Self {

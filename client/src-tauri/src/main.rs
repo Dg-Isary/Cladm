@@ -63,7 +63,13 @@ fn data_dir() -> PathBuf {
     if let Some(v) = arg_value("--data-dir") {
         return PathBuf::from(v);
     }
-    let candidates = [PathBuf::from(r"D:\cladm-data"), programdata_cladm()];
+    // 顺序必须与安装脚本/服务默认值一致：D 盘、E 盘、ProgramData。
+    // 判断依据是**实际存在**（跟着真正装到的位置走），不是"有哪个盘就用哪个"。
+    let candidates = [
+        PathBuf::from(r"D:\cladm-data"),
+        PathBuf::from(r"E:\cladm-data"),
+        programdata_cladm(),
+    ];
     for c in &candidates {
         if c.join("roster.json").exists()
             || c.join("config.json").exists()
@@ -72,11 +78,9 @@ fn data_dir() -> PathBuf {
             return c.clone();
         }
     }
-    if std::path::Path::new(r"D:\").exists() {
-        PathBuf::from(r"D:\cladm-data")
-    } else {
-        programdata_cladm()
-    }
+    // 都没找到（首装、还没跑过 --install）：用与服务一致的默认位置，
+    // 优先固定盘 —— 不要只看 `D:\` 存不存在（光驱/虚拟盘也会有根目录）。
+    cladm_win::sys::preferred_data_root()
 }
 
 /// 悬浮条晚加载时补一次当前状态（座位、策略、姓名）。

@@ -14,6 +14,57 @@ use windows::Win32::System::Shutdown::{
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
+/// 某个盘符是不是**可用的固定盘**（硬盘/固态）。
+///
+/// 为什么需要：选数据目录时不能只看"目录存不存在" —— 光驱、网络盘、
+/// 某些虚拟盘也会有根目录，而真正的固定盘在某些环境下反而判断不出来。
+/// 用 `GetDriveTypeW == DRIVE_FIXED` 才是准的。
+pub fn is_fixed_drive(letter: char) -> bool {
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    /// DRIVE_FIXED
+    const DRIVE_FIXED: u32 = 3;
+    let root = crate::to_wide(&format!("{letter}:\\"));
+    let kind = unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) };
+    kind == DRIVE_FIXED && std::path::Path::new(&format!("{letter}:\\")).exists()
+}
+
+/// 数据目录的默认位置：优先 D/E 上的固定盘，否则 `%ProgramData%\cladm`。
+///
+/// 与安装脚本的 `GetDataDir` 必须保持一致，否则 `-exit` 的标记、
+/// 服务的 spool 会写到两个地方。
+pub fn preferred_data_root() -> std::path::PathBuf {
+    for letter in ['D', 'E'] {
+        if is_fixed_drive(letter) {
+            return std::path::PathBuf::from(format!("{letter}:\\cladm-data"));
+        }
+    }
+    let base = std::env::var("ProgramData")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from(r"C:\ProgramData"));
+    base.join("cladm")
+}
+
+/// 用于日志：说明这个数据目录是怎么选出来的。
+pub fn describe_data_root(path: &std::path::Path) -> String {
+    let drive = path
+        .components()
+        .next()
+        .and_then(|c| c.as_os_str().to_string_lossy().chars().next())
+        .filter(|c| c.is_ascii_alphabetic())
+        .map(|c| c.to_ascii_uppercase());
+    match drive {
+        Some(letter) => {
+            let kind = if is_fixed_drive(letter) {
+                "固定盘"
+            } else {
+                "非固定盘（可能是光驱/网络盘/虚拟盘）"
+            };
+            format!("{} 盘（{kind}）", letter)
+        }
+        None => "未知盘符".into(),
+    }
+}
+
 /// 当前计算机名（学生机编号的默认来源）。
 pub fn computer_name() -> String {
     use windows::Win32::System::WindowsProgramming::GetComputerNameW;
@@ -197,6 +248,28 @@ pub fn check_webview_ready() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_drive_detection_is_sane() {
+        // 系统盘一定是固定盘；这台机器上 C 盘必然存在。
+        assert!(is_fixed_drive('C'), "C 盘应被识别为固定盘");
+        // 不存在的盘符必须为假（不能因为"看起来像盘符"就当成盘）。
+        assert!(!is_fixed_drive('Z'), "Z 盘不存在时应为假");
+    }
+
+    #[test]
+    fn preferred_data_root_is_absolute_and_named() {
+        let p = preferred_data_root();
+        assert!(p.is_absolute(), "数据目录必须是绝对路径: {p:?}");
+        assert_eq!(p.file_name().unwrap(), "cladm-data");
+    }
+
+    #[test]
+    fn describe_data_root_names_the_drive() {
+        let d = describe_data_root(&std::path::PathBuf::from(r"C:\ProgramData\cladm"));
+        assert!(d.starts_with('C'), "应说明是 C 盘: {d}");
+        assert!(d.contains("固定盘"), "C 盘应是固定盘: {d}");
+    }
 
     #[test]
     fn names_are_non_empty() {
