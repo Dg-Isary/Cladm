@@ -86,7 +86,8 @@ fn data_dir() -> PathBuf {
 /// 窗口加载完后主动问一次这里。
 #[tauri::command]
 fn overlay_state(app: tauri::AppHandle) -> Option<serde_json::Value> {
-    let b = app.state::<Arc<bridge::Bridge>>();
+    // try_state：拿不到就返回 None —— 绝不像 state() 那样 panic 把界面打死。
+    let b = app.try_state::<Arc<bridge::Bridge>>()?;
     let mut snap = b.overlay_snapshot()?;
     // 只有真的收到过姓名才带上，避免把"没收到"误当成"明确清除"。
     if let (Some(name), Some(obj)) = (b.name_snapshot(), snap.as_object_mut()) {
@@ -98,7 +99,7 @@ fn overlay_state(app: tauri::AppHandle) -> Option<serde_json::Value> {
 /// 点名窗口加载完后问一次当前场次，避免错过启动时的事件。
 #[tauri::command]
 fn rollcall_state(app: tauri::AppHandle) -> Option<serde_json::Value> {
-    let b = app.state::<Arc<bridge::Bridge>>();
+    let b = app.try_state::<Arc<bridge::Bridge>>()?;
     b.pending_rollcall().map(|(session_id, mode, names)| {
         serde_json::json!({ "sessionId": session_id, "names": names, "mode": mode })
     })
@@ -111,7 +112,10 @@ fn pick_name(app: tauri::AppHandle, session_id: u64, name: String) -> Result<(),
     if name.is_empty() {
         return Err("姓名不能为空".into());
     }
-    let b = app.state::<Arc<bridge::Bridge>>();
+    // try_state：界面还没就绪时给出明确错误，而不是 panic。
+    let Some(b) = app.try_state::<Arc<bridge::Bridge>>() else {
+        return Err("界面尚未就绪，请稍后重试".into());
+    };
     let (mode, matched) = match b.pending_rollcall() {
         Some((id, mode, names)) if id == session_id => {
             let matched = mode == RollMode::Pick || names.iter().any(|n| n == &name);
@@ -135,7 +139,9 @@ fn pick_name(app: tauri::AppHandle, session_id: u64, name: String) -> Result<(),
 /// 学生关掉了弹窗但没选 —— 这是一条"没点到"的线索，要上报。
 #[tauri::command]
 fn dismiss_rollcall(app: tauri::AppHandle, session_id: u64) -> Result<(), String> {
-    let b = app.state::<Arc<bridge::Bridge>>();
+    let Some(b) = app.try_state::<Arc<bridge::Bridge>>() else {
+        return Err("界面尚未就绪".into());
+    };
     b.send(&ClientToService::RollDismiss { session_id });
     b.clear_pending_rollcall();
     if let Some(w) = app.get_webview_window("rollcall") {
@@ -147,7 +153,7 @@ fn dismiss_rollcall(app: tauri::AppHandle, session_id: u64) -> Result<(), String
 /// 下课窗口晚于事件就绪时问一次当前状态。
 #[tauri::command]
 fn dismissal_state(app: tauri::AppHandle) -> Option<bridge::DismissalInfo> {
-    let b = app.state::<Arc<bridge::Bridge>>();
+    let b = app.try_state::<Arc<bridge::Bridge>>()?;
     b.pending_dismissal()
 }
 
@@ -481,6 +487,12 @@ fn main() {
             let handle = app.handle().clone();
             let bridge = bridge::Bridge::start(handle);
 
+            // **必须注册**：所有命令（rollcall_state / pick_name / overlay_state …）
+            // 都用 `app.state::<Arc<Bridge>>()` 取它。少了这一行，任何一次调用都会
+            // panic "state() called before manage()"，客户端启动几秒后就崩，
+            // 然后被服务/互锁反复拉起 —— 表现为"不停启动死掉"、悬浮条显示 `--`。
+            app.manage(bridge.clone());
+
             // 有 `--role` 说明是服务拉起的后台态（静默，不弹任何窗口）；
             // 没有则是管理员手动打开配置界面（非管理员在 main 里就被挡掉了）。
             let managed = std::env::args().any(|a| a == "--role");
@@ -609,7 +621,9 @@ fn main() {
                 });
             }
 
-            app.manage(bridge);
+            // 注意：`app.manage(bridge)` 已经提到 setup 开头。
+            // 放在这里（setup 末尾）会导致 setup 期间的命令调用 panic
+            // "state() called before manage()"；而且重复 manage 同一类型也会 panic。
             Ok(())
         })
         .run(tauri::generate_context!())
