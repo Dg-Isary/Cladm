@@ -278,6 +278,42 @@ mod tests {
     }
 
     #[test]
+    fn overlay_flag_is_temporary_and_expires_after_reboot() {
+        let dir = std::env::temp_dir().join(format!("cladm-ovl-flag-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let flag = overlay_flag(&dir);
+        let _ = std::fs::remove_file(&flag);
+
+        // 没标记时不算关闭。
+        assert!(!overlay_disabled(&dir));
+
+        // 刚写下：本次开机内有效。
+        set_overlay_disabled(&dir, true).unwrap();
+        assert!(overlay_disabled(&dir), "本次开机写的标记应生效");
+
+        // 伪造"上一次开机"的标记：uptime 比现在还大。
+        std::fs::write(&flag, format!("uptime_ms={}\n", uptime_ms() + 60_000)).unwrap();
+        assert!(
+            !overlay_disabled(&dir),
+            "-exit 是临时开关，重启后必须自动恢复"
+        );
+        assert!(!flag.exists(), "过期标记应被顺手删掉");
+
+        // 旧格式（没有时间戳）：也按临时语义清掉。
+        std::fs::write(&flag, "disabled by -exit\n").unwrap();
+        assert!(!overlay_disabled(&dir), "旧格式标记不该永久禁用界面");
+        assert!(!flag.exists());
+
+        // 显式清除。
+        set_overlay_disabled(&dir, true).unwrap();
+        assert!(overlay_disabled(&dir));
+        set_overlay_disabled(&dir, false).unwrap();
+        assert!(!overlay_disabled(&dir));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn kill_switch_sits_next_to_the_exe() {
         let p = kill_switch_path().expect("应能取到 exe 所在目录");
         assert_eq!(p.file_name().unwrap(), KILL_SWITCH_FILE);
@@ -477,18 +513,70 @@ pub fn set_stop_all(data_dir: &std::path::Path, on: bool) -> std::io::Result<()>
 }
 
 /// 界面是否被要求关闭。
+/// 界面关闭标记里记录的键名：写入时的**开机时长**（毫秒）。
+///
+/// 判断"是不是上一次开机写的"不需要知道开机时刻，只要比大小：
+/// 重启后 uptime 会从小重新计，必然**小于**标记里记的值。
+const OVERLAY_FLAG_PREFIX: &str = "uptime_ms=";
+
+/// 开机至今的毫秒数。
+pub fn uptime_ms() -> u64 {
+    use windows::Win32::System::SystemInformation::GetTickCount64;
+    unsafe { GetTickCount64() }
+}
+
+fn read_flag_uptime(path: &std::path::Path) -> Option<u64> {
+    let text = std::fs::read_to_string(path).ok()?;
+    for line in text.lines() {
+        if let Some(v) = line.trim().strip_prefix(OVERLAY_FLAG_PREFIX) {
+            return v.trim().parse::<u64>().ok();
+        }
+    }
+    None
+}
+
 pub fn overlay_disabled(data_dir: &std::path::Path) -> bool {
-    overlay_flag(data_dir).exists() || legacy_overlay_flag(data_dir).exists()
+    for p in [overlay_flag(data_dir), legacy_overlay_flag(data_dir)] {
+        if !p.exists() {
+            continue;
+        }
+        match read_flag_uptime(&p) {
+            Some(written) => {
+                if uptime_ms() >= written {
+                    return true; // 本次开机写的，仍然有效
+                }
+                // 标记里的 uptime 比现在还大 → 上一次开机留下的。
+                // `-exit` 是**临时**开关，重启后应当自动恢复。
+                tracing::info!(
+                    "界面关闭标记来自上一次开机，自动失效（-exit 只在本次开机内有效）"
+                );
+                let _ = std::fs::remove_file(&p);
+            }
+            None => {
+                // 旧格式（只有一句说明、没有时间戳）。按临时语义清掉，
+                // 否则升级后的机器会一直不显示界面，看起来像坏了。
+                tracing::info!("清除旧格式的界面关闭标记（-exit 现在只在本次开机内有效）");
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+    false
 }
 
 /// 设置/清除"关闭界面"标记。
+///
+/// **这是临时开关**：标记里带上开机时长，重启后自动失效。
+/// 要长期关闭用安装目录里的 `cladm.stop`，不是这个。
 pub fn set_overlay_disabled(data_dir: &std::path::Path, off: bool) -> std::io::Result<()> {
     let flag = overlay_flag(data_dir);
     if off {
         if let Some(parent) = flag.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&flag, b"disabled by -exit\n")
+        std::fs::write(
+            &flag,
+            format!("{OVERLAY_FLAG_PREFIX}{}\ndisabled by -exit\n", uptime_ms()),
+        )
     } else {
         for p in [flag, legacy_overlay_flag(data_dir)] {
             match std::fs::remove_file(&p) {

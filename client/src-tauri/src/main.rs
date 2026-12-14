@@ -423,7 +423,7 @@ fn main() {
             }
             killed.sort_unstable();
             killed.dedup();
-            println!("已关闭界面。");
+            println!("已关闭界面（**临时**）。");
             println!("  数据目录：{}", dir.display());
             println!("  标记文件：{}", cladm_win::sys::overlay_flag(&dir).display());
             if killed.is_empty() {
@@ -434,8 +434,10 @@ fn main() {
                     println!("    pid {pid}");
                 }
             }
-            println!("服务与互锁都会尊重这个标记，不会把它拉回来。");
-            println!("恢复：cladm-client.exe -resume（或删除上面那个标记文件）。");
+            println!();
+            println!("这是临时开关：**重启电脑后界面会自动恢复**。");
+            println!("要立刻恢复：cladm-client.exe -resume");
+            println!("要长期关闭监控：在安装目录放 cladm.stop（那是另一回事）。");
         } else {
             match cladm_win::sys::set_overlay_disabled(&dir, false) {
                 Ok(()) => {
