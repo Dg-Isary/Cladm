@@ -88,7 +88,12 @@ pub fn run(hub: Arc<Hub>) {
         }
 
         // 网关探测按自己的节奏来，比采样慢得多，避免频繁发包。
-        let do_probe = last_probe.elapsed() >= Duration::from_millis(net.gateway_probe_ms.max(500));
+        //
+        // **默认根本不做**（`gateway_probe = false`）：教师端心跳已经是最强的
+        // "网络可用"证据，而 `SendARP` 对不存在的地址会阻塞到超时，
+        // 反而拖慢采样节奏。多客户端场景下也不想再引入额外网络动作。
+        let do_probe =
+            net.gateway_probe && last_probe.elapsed() >= Duration::from_millis(net.gateway_probe_ms.max(500));
         if do_probe {
             last_probe = Instant::now();
         }
@@ -301,6 +306,19 @@ mod tests {
         );
         // 本轮没探测网关（None）不算失败。
         assert_eq!(classify(&snap(true, true, true, None), false), Verdict::Ok);
+    }
+
+    #[test]
+    fn gateway_probe_is_off_by_default() {
+        // 默认不发任何额外网络请求：教师链路已经覆盖"网络可用"，
+        // 而 SendARP 会阻塞到超时、还会在多客户端场景引入额外流量。
+        let p = cladm_proto::NetPolicy::default();
+        assert!(!p.gateway_probe, "默认不该对网关发 ARP");
+        // 不探测时 gateway_reachable 恒为 None，classify 不该因此判坏。
+        assert_eq!(
+            classify(&snap(true, true, true, None), false),
+            Verdict::Ok
+        );
     }
 
     #[test]

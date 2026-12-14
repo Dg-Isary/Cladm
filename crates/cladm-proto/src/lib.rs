@@ -610,6 +610,19 @@ pub struct NetPolicy {
     /// 链路/网关采样周期（毫秒）。
     pub sample_ms: u64,
     /// 网关探测周期（毫秒）。比采样慢，避免每轮都发包。
+    /// 是否对网关做 ARP 探测。
+    ///
+    /// **默认关闭**，原因有三：
+    /// 1. 教师端心跳已经是最强的"网络可用"证据（链路通就一定通），
+    ///    ARP 探测是冗余信息；
+    /// 2. `SendARP` 对不存在的地址会**阻塞到超时**，把采样线程拖慢，
+    ///    反过来影响判定节奏；
+    /// 3. 多客户端场景下不想再引入任何额外的网络动作。
+    ///
+    /// 只有"教师端不可达、又想单独判断网关"的特殊部署才需要打开。
+    #[serde(default)]
+    pub gateway_probe: bool,
+    /// 网关探测间隔（仅在 `gateway_probe` 打开时生效）。
     pub gateway_probe_ms: u64,
     /// 连续多少次判定不健康才确认“断网”，用于抑制抖动。
     pub confirm_failures: u32,
@@ -635,6 +648,8 @@ impl Default for NetPolicy {
         Self {
             enabled: true,
             sample_ms: 1000,
+            // 默认不做网关探测：教师链路已经覆盖"网络可用"，ARP 只会添乱。
+            gateway_probe: false,
             gateway_probe_ms: 3000,
             confirm_failures: 3,
             restart_after_ms: 180_000,
