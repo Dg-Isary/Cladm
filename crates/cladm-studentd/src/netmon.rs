@@ -26,9 +26,53 @@ const TEACHER_LOST_ALERT: Duration = Duration::from_secs(30);
 /// 开机瞬间网卡/路由常常还没就绪，会误报"网线断开"，而且之后再也等不到恢复事件。
 const STARTUP_GRACE: Duration = Duration::from_secs(20);
 
+/// 介质明确断开（拔线 / 网卡被禁用）要持续这么久才报。
+///
+/// 这类是确定性事件，本该立刻报；但插拔网卡、休眠唤醒瞬间会有一两次采样是
+/// `media_connected=false`，留 3 秒防抖，既不误报也不迟钝。
+const HARD_CONFIRM: Duration = Duration::from_secs(3);
+
+/// 模糊不健康（无默认路由 / 网关不应答）要持续这么久才报。
+///
+/// **这是误报的主要来源**：机房常没有网关、或网关对 ICMP 不回应、或交换机
+/// 偶发丢一两个包。以前"连续 3 次采样"（≈3 秒）就判，抖一下就报一次。
+const SOFT_CONFIRM: Duration = Duration::from_secs(20);
+
+/// 一次采样的结论。
+///
+/// 关键是把"确定性事件"和"可能抖动的情况"分开：
+/// 拔网线要立刻知道，网关 ping 丢一个包不该算断网。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Verdict {
+    Ok,
+    /// 介质层明确断开：拔线、网卡禁用。
+    HardDown,
+    /// 本地证据不利，但可能是机房拓扑（无网关）或探测抖动。
+    SoftBad,
+}
+
+/// 判定一次采样。
+///
+/// `teacher_ok` 权重最高：教师端链路是通的，就说明网络**能用**，
+/// 不管本地路由表长什么样（不少机房不配默认网关）。
+pub(crate) fn classify(snap: &cladm_win::netinfo::LinkSnapshot, teacher_ok: bool) -> Verdict {
+    if teacher_ok {
+        return Verdict::Ok;
+    }
+    if !snap.media_connected || !snap.oper_up {
+        return Verdict::HardDown;
+    }
+    if !snap.has_route || snap.gateway_reachable == Some(false) {
+        return Verdict::SoftBad;
+    }
+    Verdict::Ok
+}
+
 pub fn run(hub: Arc<Hub>) {
     let started = Instant::now();
     let mut fail_streak: u32 = 0;
+    // 当前这段"不健康"是什么时候开始的，以及是哪一类。
+    let mut unhealthy_since: Option<(Instant, Verdict)> = None;
     let mut down_since: Option<Instant> = None;
     let mut teacher_lost_since: Option<Instant> = None;
     let mut teacher_lost_reported = false;
@@ -54,8 +98,6 @@ pub fn run(hub: Arc<Hub>) {
             .and_then(|s| s.trim().parse::<std::net::Ipv4Addr>().ok());
 
         let snap = netinfo::snapshot(do_probe, gateway_override);
-        let media_ok = snap.media_ok();
-        let gateway_ok = snap.gateway_reachable != Some(false);
 
         // 交叉验证：教师端链路是通的，就说明网络**能用**。
         //
@@ -63,9 +105,10 @@ pub fn run(hub: Arc<Hub>) {
         // has_route 永远是 false，会被判成"网线断开"而且永不恢复 ——
         // 可教师端明明连着。链路能通就是最硬的证据。
         let teacher_ok = hub.teacher_connected.load(Ordering::Relaxed);
-        let healthy = (media_ok && gateway_ok) || teacher_ok;
-        if !media_ok && teacher_ok {
-            tracing::debug!("本机判定无默认路由/介质异常，但教师端链路正常 → 不算断网");
+        let verdict = classify(&snap, teacher_ok);
+        let healthy = verdict == Verdict::Ok;
+        if verdict == Verdict::SoftBad && !snap.has_route && teacher_ok {
+            tracing::debug!("本机没有默认路由，但教师端链路正常 → 不算断网");
         }
 
         // 启动宽限：这段时间不判定、不计数。
@@ -85,6 +128,7 @@ pub fn run(hub: Arc<Hub>) {
 
         if healthy {
             fail_streak = 0;
+            unhealthy_since = None;
             if let Some(since) = down_since.take() {
                 let reason = hub.current_link_state();
                 let reason = if reason.is_healthy() {
@@ -101,19 +145,44 @@ pub fn run(hub: Arc<Hub>) {
             }
         } else {
             fail_streak = fail_streak.saturating_add(1);
-            if fail_streak == net.confirm_failures {
-                let reason = hub.current_link_state();
-                let reason = if reason.is_healthy() {
-                    LinkState::NoGateway
-                } else {
-                    reason
+
+            // 起算或换类：从软变硬（或反过来）都重新计时，
+            // 免得"软抖了 19 秒 + 硬断 1 秒"被当成硬断 20 秒。
+            let since = match unhealthy_since {
+                Some((t, k)) if k == verdict => t,
+                _ => {
+                    let t = Instant::now();
+                    unhealthy_since = Some((t, verdict));
+                    t
+                }
+            };
+
+            // **按时长判定，不按次数**：次数受 sample_ms 影响，
+            // 3 次×1 秒 = 3 秒就报，太容易误报。
+            let need = match verdict {
+                Verdict::HardDown => HARD_CONFIRM,
+                _ => SOFT_CONFIRM,
+            };
+            let confirmed =
+                since.elapsed() >= need && fail_streak >= net.confirm_failures.max(1);
+
+            if confirmed && down_since.is_none() {
+                let reason = match verdict {
+                    Verdict::HardDown => LinkState::NoCable,
+                    _ => LinkState::NoGateway,
                 };
-                down_since = Some(Instant::now());
+                down_since = Some(since);
                 hub.record(Event::NetDown {
                     reason,
                     since_ms: now_ms(),
                 });
-                tracing::warn!("判定断网：{:?}（{}）", reason, reason.label());
+                tracing::warn!(
+                    "判定断网：{:?}（{}）—— 持续 {} ms，采样 {} 次",
+                    reason,
+                    reason.label(),
+                    since.elapsed().as_millis(),
+                    fail_streak
+                );
             }
 
             // 断网持续超过策略阈值且动作是重启时执行。
@@ -175,12 +244,79 @@ pub fn run(hub: Arc<Hub>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cladm_win::netinfo::LinkSnapshot;
+
+    fn snap(media: bool, oper: bool, route: bool, gw: Option<bool>) -> LinkSnapshot {
+        LinkSnapshot {
+            has_route: route,
+            if_index: 1,
+            if_alias: "eth".into(),
+            oper_up: oper,
+            media_connected: media,
+            gateway: None,
+            local_ip: None,
+            mac: String::new(),
+            gateway_reachable: gw,
+            adapters: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn teacher_link_overrides_local_evidence() {
+        // 机房不配默认网关时 has_route 永远是 false。只要教师链路通，
+        // 就必须算健康 —— 否则会一直报"断网"而且永远等不到恢复。
+        assert_eq!(classify(&snap(true, true, false, None), true), Verdict::Ok);
+        assert_eq!(classify(&snap(false, false, false, None), true), Verdict::Ok);
+    }
+
+    #[test]
+    fn unplugged_cable_is_hard_down() {
+        // 拔线 / 网卡禁用：确定性事件，和"网关丢包"不是一回事。
+        assert_eq!(
+            classify(&snap(false, false, false, None), false),
+            Verdict::HardDown
+        );
+        assert_eq!(
+            classify(&snap(true, false, true, Some(true)), false),
+            Verdict::HardDown
+        );
+    }
+
+    #[test]
+    fn missing_route_or_gateway_is_soft() {
+        // 介质正常但没默认路由：可能是机房拓扑，属模糊情形。
+        assert_eq!(
+            classify(&snap(true, true, false, None), false),
+            Verdict::SoftBad
+        );
+        // 网关单次不应答：更模糊（交换机遇发丢包很常见）。
+        assert_eq!(
+            classify(&snap(true, true, true, Some(false)), false),
+            Verdict::SoftBad
+        );
+        // 一路正常。
+        assert_eq!(
+            classify(&snap(true, true, true, Some(true)), false),
+            Verdict::Ok
+        );
+        // 本轮没探测网关（None）不算失败。
+        assert_eq!(classify(&snap(true, true, true, None), false), Verdict::Ok);
+    }
+
+    #[test]
+    fn soft_confirmation_is_much_longer_than_hard() {
+        assert!(
+            SOFT_CONFIRM >= Duration::from_secs(15),
+            "模糊情况必须给足抖动余量，否则就是误报"
+        );
+        assert!(HARD_CONFIRM < SOFT_CONFIRM);
+        assert!(HARD_CONFIRM >= Duration::from_secs(2), "也要留一点防抖");
+    }
 
     #[test]
     fn hysteresis_constants_are_sane() {
-        let d = Duration::from_secs(30);
-        assert!(d > Duration::from_secs(5));
         assert!(TEACHER_LOST_ALERT >= Duration::from_secs(10));
+        assert!(STARTUP_GRACE >= Duration::from_secs(10), "开机瞬间网卡还没就绪");
     }
 
     #[test]

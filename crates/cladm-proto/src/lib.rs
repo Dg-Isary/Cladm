@@ -95,8 +95,11 @@ impl LinkState {
     pub fn label(self) -> &'static str {
         match self {
             LinkState::Up => "正常",
+            // 拔线/网卡禁用：确定性事件。
             LinkState::NoCable => "网线断开",
-            LinkState::NoGateway => "网关不可达",
+            // 涵盖"没有默认路由"和"网关无应答"两种情况 ——
+            // 不少机房本来就不配网关，写死"网关不可达"会误导。
+            LinkState::NoGateway => "网络不通（无路由或网关无应答）",
             LinkState::NoTeacher => "连不上教师端",
         }
     }
