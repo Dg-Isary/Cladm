@@ -359,6 +359,21 @@ fn doctor(paths: &Paths) {
     }
     println!("  轮询/迟滞：{} ms × {} 次", ecfg.poll_ms, ecfg.confirm_misses);
 
+    println!("\n--- 待发事件（卡键/断网等是否积压）---");
+    match Spool::open(&paths.root) {
+        Ok(sp) => {
+            let n = sp.pending_records();
+            println!("  待发：{n} 条");
+            if n > 0 {
+                println!("  含义：事件已经产生但还没送到教师端。");
+                println!("  常见原因：连不上教师端（看下面），或服务刚重启还没补传。");
+            } else {
+                println!("  含义：本地没有积压，事件都已经发出去了。");
+            }
+        }
+        Err(e) => println!("  打不开 spool：{e}"),
+    }
+
     println!("\n--- 浏览器扩展 ---");
     if let Some((id, version)) = extension_sidecar(&paths.exe_dir()) {
         println!("  安装包内：{id} v{version}");

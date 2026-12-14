@@ -104,14 +104,16 @@ pub fn start(stop: Arc<std::sync::atomic::AtomicBool>) {
             last_beat = Instant::now();
             let down = keyboard::currently_down_keys();
             tracing::info!(
-                "键盘采集心跳：钩子{}，判定{}，当前按下 {}",
+                "键盘采集心跳：钩子{}，判定{}，当前按下 {}，IPC 待补发 {} 条",
                 if keyboard::is_running() { "正常" } else { "未运行" },
                 if keyboard::is_enabled() { "开启" } else { "已关闭" },
                 if down.is_empty() {
                     "无".to_string()
                 } else {
                     down.join("+")
-                }
+                },
+                // 这个数长期大于 0 就说明连不上服务，"判定卡键却没上报"就是它。
+                client.pending_count()
             );
         }
     }
