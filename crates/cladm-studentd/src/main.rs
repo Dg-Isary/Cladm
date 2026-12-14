@@ -237,6 +237,21 @@ fn print_status() -> Result<()> {
 /// **服务没起**、**管道没建**、**互锁进程没在跑**，还是**扩展没装上**。
 fn doctor(paths: &Paths) {
     println!("=== cladm 学生端自检 ===");
+    let host = cladm_win::sys::computer_name();
+    let derived = crate::hub::seat_id_from_hostname(&host);
+    let override_id = paths
+        .load_config()
+        .seat_id_override
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    println!("主机名：{host}");
+    println!(
+        "座位号：{derived}（从主机名推导）{}",
+        match &override_id {
+            Some(v) => format!("　[注意] 配置里手填了 {v}，实际会用它"),
+            None => String::new(),
+        }
+    );
     println!("数据目录：{}", paths.root.display());
     println!("  位置：{}", cladm_win::sys::describe_data_root(&paths.root));
     println!(

@@ -439,14 +439,52 @@ impl Hub {
 }
 
 /// 解析座位号：策略覆盖 > 主机名。
+/// 从主机名推导座位号：**从末尾往前取连续数字**，补足两位。
+///
+/// 末尾不是数字（纯字母 / 字母结尾）就直接用主机名。
+///
+/// | 主机名 | 座位号 | 说明 |
+/// |---|---|---|
+/// | `st01` / `st1` | `01` | 末尾数字，补两位 |
+/// | `PC5` | `05` | 同上 |
+/// | `st100` | `100` | 超过两位原样，不截断 |
+/// | `ISARY-5A3AC6` | `06` | **前面无论多长都只看末尾数字** |
+/// | `A3-05` | `05` | 教室号-座位号这种写法也行 |
+/// | `st` | `st` | 纯字母：用主机名 |
+/// | `st01a` | `st01a` | 字母结尾：用主机名 |
+///
+/// 所以座位号的写法是自由的（`st01` / `PC1` / `A3-05` 都能归到 `01`、`05`），
+/// 老师不用为了让程序认出来去改主机名。
+pub fn seat_id_from_hostname(host: &str) -> String {
+    let h = host.trim();
+    if h.is_empty() {
+        return String::new();
+    }
+    // 从末尾往前收集连续数字。
+    let digits: String = h
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<Vec<char>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if digits.is_empty() {
+        return h.to_string(); // 末尾不是数字
+    }
+    let n: u64 = digits.parse().unwrap_or(0);
+    format!("{n:02}")
+}
+
 fn resolve_seat(cfg: &AgentConfig) -> SeatInfo {
     let hostname = cladm_win::sys::computer_name();
+    // 教师端显式指定的座位号原样用；否则**从主机名推导**。
     let seat_id = cfg
         .seat_id_override
         .as_deref()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| hostname.clone())
+        .unwrap_or_else(|| seat_id_from_hostname(&hostname))
         .trim()
         .to_string();
     // 座位号绝不能为空：教师端注册表按它做 key，空值会让所有机器撞在一起。
@@ -507,11 +545,37 @@ mod tests {
     }
 
     #[test]
-    fn seat_falls_back_to_hostname() {
+    fn seat_id_takes_trailing_digits() {
+        // 字母 + 数字：取末尾数字补两位（st01 与 st1 是同一个座位号）。
+        assert_eq!(seat_id_from_hostname("st01"), "01");
+        assert_eq!(seat_id_from_hostname("st1"), "01");
+        assert_eq!(seat_id_from_hostname("PC5"), "05");
+        assert_eq!(seat_id_from_hostname("st09"), "09");
+        // 超过两位原样，不截断。
+        assert_eq!(seat_id_from_hostname("st100"), "100");
+        // **前面无论多长都只看末尾数字**。
+        assert_eq!(seat_id_from_hostname("ISARY-5A3AC6"), "06");
+        assert_eq!(seat_id_from_hostname("DESKTOP-ABC123"), "123");
+        assert_eq!(seat_id_from_hostname("A3-05"), "05");
+        // 纯字母 / 字母结尾：用主机名。
+        assert_eq!(seat_id_from_hostname("st"), "st");
+        assert_eq!(seat_id_from_hostname("COMPUTER"), "COMPUTER");
+        assert_eq!(seat_id_from_hostname("st01a"), "st01a");
+        // 空值不 panic。
+        assert_eq!(seat_id_from_hostname(""), "");
+        assert_eq!(seat_id_from_hostname("   "), "");
+        // 两侧空白先清掉。
+        assert_eq!(seat_id_from_hostname("  st07  "), "07");
+    }
+
+    #[test]
+    fn seat_id_is_derived_from_hostname_at_runtime() {
+        // 没配覆盖值时，座位号 = 从主机名推导（末尾数字补两位）；
+        // 主机名末尾不是数字时就是主机名本身。
         let (hub, dir) = test_hub();
         let seat = hub.seat_info();
         assert!(!seat.seat_id.is_empty());
-        assert_eq!(seat.seat_id, seat.hostname);
+        assert_eq!(seat.seat_id, seat_id_from_hostname(&seat.hostname));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
