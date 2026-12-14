@@ -17,15 +17,26 @@ use cladm_proto::{AgentConfig, LEGACY_BLOCK_TEMPLATE};
 ///
 /// 内置在教师端（而不是让老师手打）：老师第一次打开就能直接开守护，
 /// 不用去查极域到底叫什么 —— 手打还很容易拼错，导致"开了却抓不到"。
-pub const DEFAULT_ECLASS_PROCESS: &str = "Student.exe";
+/// 极域学生端的默认进程名。
+///
+/// v6.0（2021 豪华版）里叫 `StudentMain.exe`；更老的版本有 `Student.exe`。
+/// 这个值只用于**判断存活**，配错就会一直报"极域不见了"，所以要给对。
+pub const DEFAULT_ECLASS_PROCESS: &str = "StudentMain.exe";
+
+/// 极域学生端的默认安装路径（老师机器上实测的 v6.0 2021 豪华版位置）。
+///
+/// 只用于**自动拉起**：路径不存在就跳过，不会误启动别的东西。
+pub const DEFAULT_ECLASS_PATH: &str =
+    r"C:\Program Files (x86)\Mythware\极域课堂管理系统软件v6.0 2021豪华版\StudentMain.exe";
 
 pub fn initial_config() -> AgentConfig {
     let mut cfg = AgentConfig::default();
     cfg.block.exes = LEGACY_BLOCK_TEMPLATE.iter().map(|s| s.to_string()).collect();
     // 名单先填好但不启用：老师看完再决定开不开，避免一上手就误拦。
     cfg.block.enabled = false;
-    // 极域进程名内置，但守护功能本身仍然默认关闭。
+    // 极域进程名与安装路径都内置，但守护功能本身仍然默认关闭。
     cfg.eclass.process_name = DEFAULT_ECLASS_PROCESS.to_string();
+    cfg.eclass.exe_paths = vec![DEFAULT_ECLASS_PATH.to_string()];
     cfg
 }
 
@@ -46,6 +57,11 @@ impl Policy {
         // 结果是"开了守护但抓不到"。这里给空值补上内置默认。
         if cfg.eclass.process_name.trim().is_empty() {
             cfg.eclass.process_name = DEFAULT_ECLASS_PROCESS.to_string();
+        }
+        // 同理：老配置里程序路径是空的，等于"只能告警不能拉起"。
+        // 补上内置路径（不存在也没关系，拉起时本来就会跳过）。
+        if cfg.eclass.exe_paths.iter().all(|p| p.trim().is_empty()) {
+            cfg.eclass.exe_paths = vec![DEFAULT_ECLASS_PATH.to_string()];
         }
         if cfg.rev == 0 {
             cfg.rev = 1;
@@ -113,6 +129,15 @@ mod tests {
         // 老师不用手打极域进程名。
         assert_eq!(initial_config().eclass.process_name, DEFAULT_ECLASS_PROCESS);
         assert!(!DEFAULT_ECLASS_PROCESS.is_empty());
+    }
+
+    #[test]
+    fn eclass_path_defaults_to_builtin() {
+        // 老师不该手打极域路径：v6.0 2021 豪华版的默认位置直接内置。
+        let c = initial_config();
+        assert_eq!(c.eclass.exe_paths.len(), 1);
+        assert!(c.eclass.exe_paths[0].ends_with("StudentMain.exe"));
+        assert!(c.eclass.exe_paths[0].contains("Mythware"));
     }
 
     #[test]

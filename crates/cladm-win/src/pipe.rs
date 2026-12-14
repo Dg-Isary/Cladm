@@ -277,6 +277,68 @@ mod tests {
     /// 这条测试盯的是"管道建出来了但谁都连不上"这种故障 —— 编译期不暴露，
     /// 却会让整个 IPC 链路静默失效（界面永远拿不到策略、点名弹不出来）。
     #[test]
+    fn serve_handles_multiple_clients_concurrently() {
+        // 真机上 overlay/keymon/watch 三个进程同时连同一个管道。
+        // 这里复现那个形状：3 个客户端并发连、各自往返若干轮。
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let name = format!("cladm-multi-{}", std::process::id());
+        let stop = Arc::new(AtomicBool::new(false));
+        let accepted = Arc::new(AtomicUsize::new(0));
+
+        let (stop_srv, acc_srv) = (stop.clone(), accepted.clone());
+        let srv_name = name.clone();
+        let srv = std::thread::spawn(move || {
+            serve(&srv_name, stop_srv, move |mut conn| {
+                acc_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = conn.write_line("hello");
+                while let Ok(Some(line)) = conn.read_line() {
+                    if line.trim() == "bye" {
+                        break;
+                    }
+                    if conn.write_line(&format!("echo {line}")).is_err() {
+                        break;
+                    }
+                }
+            });
+        });
+        std::thread::sleep(Duration::from_millis(400));
+
+        let mut clients = Vec::new();
+        for i in 0..3u32 {
+            let n = name.clone();
+            clients.push(std::thread::spawn(move || {
+                let mut c = connect(&n, 10, Duration::from_millis(200)).expect("客户端应能连上");
+                // 首行是服务端的问候。
+                let greet = c.read_line().expect("读问候").expect("不应 EOF");
+                assert_eq!(greet, "hello");
+                for j in 0..5u32 {
+                    c.write_line(&format!("c{i}-{j}")).expect("写应成功");
+                    let r = c.read_line().expect("读应答").expect("不应 EOF");
+                    assert_eq!(r, format!("echo c{i}-{j}"), "往返内容必须一致");
+                }
+                c.write_line("bye").ok();
+            }));
+        }
+        for c in clients {
+            c.join().expect("客户端线程不应 panic");
+        }
+
+        stop.store(true, Ordering::SeqCst);
+        // serve 阻塞在 ConnectNamedPipe，用一个连接把它唤醒以便退出。
+        let _ = connect(&name, 1, Duration::from_millis(100));
+        srv.join().ok();
+
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            3,
+            "三个客户端都应被独立接受，说明并发连接没问题"
+        );
+    }
+
+    #[test]
     fn pipe_created_with_our_sddl_is_connectable() {
         use windows::Win32::Foundation::GetLastError;
         use windows::Win32::System::Pipes::{

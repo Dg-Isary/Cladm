@@ -243,6 +243,7 @@ pub fn run(hub: Arc<Hub>) {
 
 pub(crate) fn handle_conn(hub: &Arc<Hub>, mut conn: pipe::Connection) {
     let id = register(conn.writer());
+    let started = std::time::Instant::now();
     tracing::info!("IPC 客户端接入（{id}），当前在线 {} 个", connected_clients());
     // 接入即推一次配置，界面不用等下一次策略变更。
     push_config(hub);
@@ -263,11 +264,21 @@ pub(crate) fn handle_conn(hub: &Arc<Hub>, mut conn: pipe::Connection) {
                 }
             }
             Ok(None) => {
-                tracing::info!("界面断开 ({})", conn.label());
+                // 带上存活时长：几十毫秒就断说明是**连接问题**，
+                // 存活很久再断才是正常的进程退出。
+                tracing::info!(
+                    "界面断开 ({})：对端关闭，存活 {} ms",
+                    conn.label(),
+                    started.elapsed().as_millis()
+                );
                 break;
             }
             Err(e) => {
-                tracing::warn!("界面读取出错: {e}");
+                tracing::warn!(
+                    "界面读取失败 ({})：{e}，存活 {} ms",
+                    conn.label(),
+                    started.elapsed().as_millis()
+                );
                 break;
             }
         }
