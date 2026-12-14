@@ -306,8 +306,12 @@ pub(crate) fn handle_client_msg(hub: &Arc<Hub>, msg: ClientMsg) -> bool {
                 .iter()
                 .any(|i| i.eq_ignore_ascii_case(&key))
             {
+                tracing::debug!("卡键 {key} 在忽略名单里，不记录");
                 return false;
             }
+            // 记一条：卡键"当地判定了但教师端没看到"时，
+            // 这行能立刻区分是**服务没收到**还是**发了没到**。
+            tracing::info!("收到卡键事件：{key} 已按住 {held_ms} ms（重复 {repeats} 次）");
             hub.record(Event::KeyStuck {
                 vk,
                 key_name: key,

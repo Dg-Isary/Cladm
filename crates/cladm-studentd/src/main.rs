@@ -423,7 +423,21 @@ fn doctor(paths: &Paths) {
     }
 }
 
-fn install(paths: &Paths) -> Result<()> {    paths.ensure().ok();
+fn install(paths: &Paths) -> Result<()> {
+    paths.ensure().ok();
+    // 确认数据目录**真的**可写。
+    //
+    // 服务启动时第一件事就是在这里开 spool；开不了就停在初始化阶段。
+    // 现在服务侧会重试，但装的时候就发现更好 —— 一条明确的警告
+    // 比"装完什么都没反应"好排查得多。
+    let probe = paths.root.join(".write-test");
+    if let Err(e) = std::fs::create_dir_all(paths.log_dir())
+        .and_then(|()| std::fs::write(&probe, b"ok"))
+    {
+        println!("警告：数据目录不可写（{e}）：{}", paths.root.display());
+        println!("  服务可能无法启动，请检查磁盘权限，或换一个数据目录。");
+    }
+    let _ = std::fs::remove_file(&probe);
     // 首次安装不写任何业务规则：学生端出厂必须是惰性的，规则由教师端下发。
     if !paths.config_file().exists() {
         paths.save_config(&config::default_config()).ok();
@@ -465,6 +479,31 @@ fn install(paths: &Paths) -> Result<()> {    paths.ensure().ok();
     )?;
     cladm_win::service::start()?;
     println!("服务已安装并启动：{}", exe.display());
+
+    // 等服务真的把 IPC 管道建起来再返回。
+    //
+    // 否则安装程序立刻退出、用户马上看效果，而服务还在初始化：
+    // 界面连不上、机号显示 "--"、卡键发不出去，看起来就是"第一次装没反应，
+    // 重启一次才好"。这里最多等 15 秒，能连上就立刻走。
+    let mut ready = false;
+    for _ in 0..30 {
+        if cladm_win::pipe::connect(
+            cladm_proto::ipc::PIPE_NAME,
+            1,
+            std::time::Duration::from_millis(200),
+        )
+        .is_ok()
+        {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    if ready {
+        println!("服务已就绪（IPC 可连接）");
+    } else {
+        println!("⚠ 服务已启动但 IPC 还没就绪；若界面拿不到信息，请重启一次电脑");
+    }
     println!("数据目录：{}", paths.root.display());
     println!(
         "  位置：{}",
@@ -679,7 +718,19 @@ fn build_hub(paths: &Paths, teacher_override: Option<&str>, stop: Arc<AtomicBool
 fn spawn_subsystems(hub: &Arc<Hub>) -> Vec<std::thread::JoinHandle<()>> {
     let mut handles = Vec::new();
     let mut spawn = |name: &str, f: Box<dyn FnOnce() + Send>| {
-        match std::thread::Builder::new().name(name.into()).spawn(f) {
+        let label = name.to_string();
+        let wrapped = move || {
+            // 子系统 panic 以前是静默的：线程没了、服务还活着，
+            // 表现为"某一项功能突然不工作"（卡键不报、连不上教师端…），
+            // 而日志里一条都没有。至少留下一条 ERROR。
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
+                tracing::error!("子系统 {label} 因 panic 退出，相关功能将失效");
+            }
+        };
+        match std::thread::Builder::new()
+            .name(name.into())
+            .spawn(wrapped)
+        {
             Ok(h) => handles.push(h),
             Err(e) => tracing::error!("启动线程 {name} 失败: {e}"),
         }
@@ -740,11 +791,25 @@ fn service_body(rx: Receiver<cladm_win::service::ServiceEvent>) {
 
     let paths = Paths::new(Paths::default_root());
     let stop = Arc::new(AtomicBool::new(false));
-    let hub = match build_hub(&paths, None, stop.clone()) {
-        Ok(h) => Arc::new(h),
-        Err(e) => {
-            tracing::error!("初始化失败，服务无法启动: {e}");
-            return;
+    // 初始化失败要重试，不能直接 return。
+    //
+    // 首次安装或还原之后，数据目录与它的 ACL 可能还没就绪（`Spool::open` 写不进去），
+    // 以前这里直接返回 —— 服务进程活着、SCM 也认为它在跑，但**什么都不做**：
+    //   * IPC 没起 → 界面拿不到配置（机号显示 "--"）、点名/锁屏收不到
+    //   * 链路没起 → 连不上教师端
+    //   * keymon 拉起来了也没人听 → 卡键判定发不出去
+    // 表现就是"第一次启动什么都收不到，重启一次才好"。
+    let hub = loop {
+        match build_hub(&paths, None, stop.clone()) {
+            Ok(h) => break Arc::new(h),
+            Err(e) => {
+                if cladm_win::service::stop_requested() {
+                    tracing::warn!("初始化失败，且服务已被要求停止，放弃: {e}");
+                    return;
+                }
+                tracing::warn!("初始化失败，2 秒后重试: {e}");
+                std::thread::sleep(Duration::from_secs(2));
+            }
         }
     };
 
