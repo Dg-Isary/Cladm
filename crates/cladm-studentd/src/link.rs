@@ -186,6 +186,9 @@ fn session(hub: &Arc<Hub>, stream: TcpStream) -> Result<()> {
             writer.write_all(&buf)?;
             writer.flush()?;
             hub.spool.ack(cursor)?;
+            // 记一条：卡键这类"当地产生了但教师端没看到"的事件，
+            // 全靠这行判断到底补传了没有。
+            tracing::info!("已补传 {} 条待发消息（游标 → {cursor}）", msgs.len());
             hub.mark_teacher_ok();
             hub.spool.maybe_compact().ok();
             continue; // 可能还有更多，立刻继续

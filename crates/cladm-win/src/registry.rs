@@ -366,17 +366,17 @@ pub fn remove_external_extension(id: &str) -> Result<()> {
 // 我们的本机服务已经有回环 HTTP，正好可以当 update 服务器，不依赖外网。
 
 const EXT_POLICY_ROOTS: [&str; 4] = [
-    r"SOFTWAREPoliciesGoogleChromeExtensionSettings",
-    r"SOFTWAREWOW6432NodePoliciesGoogleChromeExtensionSettings",
-    r"SOFTWAREPoliciesMicrosoftEdgeExtensionSettings",
-    r"SOFTWAREWOW6432NodePoliciesMicrosoftEdgeExtensionSettings",
+    r"SOFTWARE\Policies\Google\Chrome\ExtensionSettings",
+    r"SOFTWARE\WOW6432Node\Policies\Google\Chrome\ExtensionSettings",
+    r"SOFTWARE\Policies\Microsoft\Edge\ExtensionSettings",
+    r"SOFTWARE\WOW6432Node\Policies\Microsoft\Edge\ExtensionSettings",
 ];
 
 const EXT_FORCELIST_ROOTS: [&str; 4] = [
-    r"SOFTWAREPoliciesGoogleChromeExtensionInstallForcelist",
-    r"SOFTWAREWOW6432NodePoliciesGoogleChromeExtensionInstallForcelist",
-    r"SOFTWAREPoliciesMicrosoftEdgeExtensionInstallForcelist",
-    r"SOFTWAREWOW6432NodePoliciesMicrosoftEdgeExtensionInstallForcelist",
+    r"SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist",
+    r"SOFTWARE\WOW6432Node\Policies\Google\Chrome\ExtensionInstallForcelist",
+    r"SOFTWARE\Policies\Microsoft\Edge\ExtensionInstallForcelist",
+    r"SOFTWARE\WOW6432Node\Policies\Microsoft\Edge\ExtensionInstallForcelist",
 ];
 
 /// 写企业策略，让 Chrome/Edge 强制安装并保持启用本机扩展。
@@ -394,14 +394,18 @@ pub fn install_extension_policy(id: &str, update_url: &str) -> Result<Vec<String
     let forcelist_value = format!("{id};{update_url}");
 
     let mut written = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
 
     // ① ExtensionSettings<ID> = {JSON}
     for root in EXT_POLICY_ROOTS {
-        let full = format!(r"{root}{id}");
+        // 注意：root 末尾没有反斜杠，这里必须自己加 —— 少了它会把
+        // 键名拼成 "ExtensionSettingsdndlidhnh..."，策略写进一个没人读的键，
+        // Chrome 永远看不到（表现就是"扩展被禁用且不能启用"）。
+        let full = format!(r"{root}\{id}");
         let key = match create_key_at(&full) {
             Ok(k) => k,
             Err(e) => {
-                tracing::debug!("跳过 {full}: {e}");
+                errors.push(format!("建键 {full}: {e}"));
                 continue;
             }
         };
@@ -410,7 +414,7 @@ pub fn install_extension_policy(id: &str, update_url: &str) -> Result<Vec<String
         let _ = unsafe { RegCloseKey(key) };
         match r {
             Ok(()) => written.push(full),
-            Err(e) => tracing::debug!("写 {full} 失败: {e}"),
+            Err(e) => errors.push(format!("写值 {full}: {e}")),
         }
     }
 
@@ -419,21 +423,23 @@ pub fn install_extension_policy(id: &str, update_url: &str) -> Result<Vec<String
         let key = match create_key_at(root) {
             Ok(k) => k,
             Err(e) => {
-                tracing::debug!("跳过 {root}: {e}");
+                errors.push(format!("建键 {root}: {e}"));
                 continue;
             }
         };
         let r = set_string(key, "1", &forcelist_value);
         let _ = unsafe { RegCloseKey(key) };
         match r {
-            Ok(()) => written.push(format!("{root} (1)")),
-            Err(e) => tracing::debug!("写 {root} 失败: {e}"),
+            Ok(()) => written.push(format!("{root}\\1")),
+            Err(e) => errors.push(format!("写值 {root}\\1: {e}")),
         }
     }
 
     if written.is_empty() {
+        // 把每个键的真实错误都带出来 —— 只说"一个都没写成功"无法定位。
         return Err(anyhow::anyhow!(
-            "企业策略键一个都没写成功（需要管理员或 SYSTEM 权限）"
+            "企业策略键一个都没写成功：\n  {}",
+            errors.join("\n  ")
         ));
     }
     Ok(written)
@@ -445,7 +451,7 @@ pub fn remove_extension_policy(id: &str) -> Result<()> {
         return Ok(());
     }
     for root in EXT_POLICY_ROOTS {
-        let full = crate::to_wide(&format!(r"{root}{id}"));
+        let full = crate::to_wide(&format!(r"{root}\{id}"));
         let err = unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, PCWSTR(full.as_ptr())) };
         if !err.is_ok() && err.0 != ENOTFOUND {
             tracing::debug!("删除策略键失败（{:#x}）", err.0);
@@ -460,20 +466,13 @@ pub fn remove_extension_policy(id: &str) -> Result<()> {
 pub fn read_extension_policy(id: &str) -> Option<String> {
     let path = format!(r"{}\{}", EXT_POLICY_ROOTS[0], id);
     let json = read_hklm_string(&path, "")?;
-    // 只取出关键字段，避免把整段 JSON 原样丢给界面。
-    let mode = json
-        .split("\"installation_mode\"")
-        .nth(1)?
-        .split(':')
-        .nth(1)?
-        .trim()
-        .trim_matches(|c| c == '"' || c == ',' || c == '}' || c == ' ')
-        .to_string();
-    if mode.is_empty() {
-        None
-    } else {
-        Some(mode)
+    // 只报模式，不把整段 JSON 丢出去。
+    for mode in ["force_installed", "normal_installed", "allowed"] {
+        if json.contains(mode) {
+            return Some(mode.to_string());
+        }
     }
+    Some("已写入（模式未识别）".to_string())
 }
 
 /// 读回某个扩展键里的 `path`，用来确认"确实登记上了"。
@@ -491,6 +490,28 @@ mod tests {
         assert_eq!(SWITCH_VALUE, "DisallowRun");
         assert!(POLICY_PATH.starts_with("SOFTWARE\\"));
         assert!(POLICY_PATH.contains("Policies\\Explorer"));
+    }
+
+    #[test]
+    fn every_registry_root_has_real_separators() {
+        // 回归：曾经因为生成脚本吃掉反斜杠，这几个常量变成
+        // "SOFTWAREPoliciesGoogleChromeExtensionSettings"，RegCreateKeyExW
+        // 直接返回 Win32 0x57（参数错误），企业策略一条都写不进去 ——
+        // 浏览器就一直把扩展当非商店来源禁用。
+        for root in EXT_POLICY_ROOTS
+            .iter()
+            .chain(EXT_FORCELIST_ROOTS.iter())
+            .chain(EXT_KEY_ROOTS.iter())
+        {
+            assert!(root.starts_with("SOFTWARE\\"), "路径应以 SOFTWARE\\ 开头: {root}");
+            assert!(
+                !root.contains("SOFTWAREPolicies")
+                    && !root.contains("SOFTWAREWOW")
+                    && !root.contains("SOFTWAREMicrosoft"),
+                "分隔符被吃掉（路径粘连）: {root}"
+            );
+            assert!(!root.ends_with('\\'), "root 末尾不该带反斜杠: {root}");
+        }
     }
 
     #[test]
