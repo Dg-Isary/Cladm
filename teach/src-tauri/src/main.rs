@@ -10,6 +10,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod classes;
 mod policy;
 mod settings;
 mod ports;
@@ -45,6 +46,8 @@ struct AppState {
     roll: Arc<Mutex<server::RollSession>>,
     /// 与 Ctx 共享：改绑定 IP 立即生效，不用重启。
     advertise_ip: Arc<std::sync::RwLock<Option<String>>>,
+    /// 班级名册：点名时直接选班级，不用每次手打一列名字。
+    classes: Arc<Mutex<classes::ClassBook>>,
 }
 
 #[derive(Default, Clone, serde::Serialize)]
@@ -321,7 +324,7 @@ fn start_rollcall(
     state: tauri::State<'_, AppState>,
     names: Vec<String>,
     mode: RollMode,
-) -> Result<u64, String> {
+) -> Result<serde_json::Value, String> {
     let session = state.session_seq.fetch_add(1, Ordering::SeqCst) + 1;
     // 记下本场名单：拒绝代点时要用它算"剩余可选"。
     {
@@ -346,13 +349,90 @@ fn start_rollcall(
             mode,
         },
     });
-    tracing::info!("点名场次 {session} 已下发到 {sent} 台");
-    Ok(session)
+    if sent == 0 {
+        // 老师点了"发起点名"却毫无反应，绝大多数情况就是这里：
+        // 一台在线的学生机都没有。必须说清楚，否则会以为功能没做。
+        tracing::warn!("点名场次 {session} 已发起，但没有在线学生机收到（0 台）");
+    } else {
+        tracing::info!("点名场次 {session} 已下发到 {sent} 台");
+    }
+    Ok(serde_json::json!({ "session": session, "sent": sent }))
+}
+
+// ---------------------------------------------------------------------------
+// 班级名册
+// ---------------------------------------------------------------------------
+
+/// 列出所有班级（只给名字和人数，名单本身按需取）。
+#[tauri::command]
+fn classes_list(state: tauri::State<'_, AppState>) -> serde_json::Value {
+    let book = state
+        .classes
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    serde_json::json!(book
+        .classes
+        .iter()
+        .map(|c| serde_json::json!({
+            "name": c.name,
+            "count": c.names.len(),
+        }))
+        .collect::<Vec<_>>())
+}
+
+/// 取一个班级的名单（点名时填进文本框）。
+#[tauri::command]
+fn class_names(state: tauri::State<'_, AppState>, name: String) -> Vec<String> {
+    let book = state.classes.lock().unwrap_or_else(|p| p.into_inner());
+    book.find(&name).map(|c| c.names.clone()).unwrap_or_default()
+}
+
+/// 新增/覆盖一个班级（"存为班级"用）。
+#[tauri::command]
+fn class_save(
+    state: tauri::State<'_, AppState>,
+    name: String,
+    names: Vec<String>,
+) -> Result<usize, String> {
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return Err("班级名不能为空".into());
+    }
+    let names: Vec<String> = names
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if names.is_empty() {
+        return Err("名单是空的，先填名字或从别处粘贴".into());
+    }
+    let path = state.root.clone();
+    let mut book = state.classes.lock().unwrap_or_else(|p| p.into_inner());
+    book.upsert(classes::Class {
+        name: name.clone(),
+        names: names.clone(),
+    });
+    book.save(&path).map_err(|e| e.to_string())?;
+    tracing::info!("已保存班级 {name}（{} 人）", names.len());
+    Ok(names.len())
+}
+
+/// 删除一个班级。
+#[tauri::command]
+fn class_delete(state: tauri::State<'_, AppState>, name: String) -> Result<bool, String> {
+    let path = state.root.clone();
+    let mut book = state.classes.lock().unwrap_or_else(|p| p.into_inner());
+    let removed = book.remove(&name);
+    if removed {
+        book.save(&path).map_err(|e| e.to_string())?;
+        tracing::info!("已删除班级 {name}");
+    }
+    Ok(removed)
 }
 
 #[tauri::command]
-fn stop_rollcall(state: tauri::State<'_, AppState>, session_id: u64) -> Result<usize, String> {
-    Ok(state.registry.broadcast(&TeacherMsg::Command {
+fn stop_rollcall(state: tauri::State<'_, AppState>, session_id: u64) -> Result<usize, String> {    Ok(state.registry.broadcast(&TeacherMsg::Command {
         command: Command::StopRollCall { session_id },
     }))
 }
@@ -861,6 +941,10 @@ fn main() {
             send_command,
             start_rollcall,
             stop_rollcall,
+            classes_list,
+            class_names,
+            class_save,
+            class_delete,
             assign_name,
             start_dismissal,
             cancel_dismissal,
@@ -911,6 +995,7 @@ fn main() {
                 session_seq: AtomicU64::new(0),
                 roll,
                 advertise_ip: ctx_advertise,
+                classes: Arc::new(Mutex::new(classes::ClassBook::load(&setup_root))),
             });
 
             // 把窗口拉起来（配置里 visible=true 时也会自动显示，这里只确保焦点）。

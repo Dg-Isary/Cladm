@@ -140,6 +140,17 @@ pub fn push_rollcall_start(
     mode: RollMode,
 ) {
     hub.begin_rollcall(session_id, mode);
+    // 和下课提示一样：界面不在就等于"老师点了但学生机毫无反应"，
+    // 这一条必须在日志里说出来，否则完全静默、无从排查。
+    let n = connected_clients();
+    if n == 0 {
+        tracing::warn!("点名弹窗无法显示：界面进程未连接（学生机会毫无反应）");
+    } else {
+        tracing::info!(
+            "推送点名弹窗：场次 {session_id}，{} 个可选，已发给 {n} 个界面连接",
+            names.len()
+        );
+    }
     broadcast(&ServerMsg::RollCallStart {
         session_id,
         names,

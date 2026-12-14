@@ -487,6 +487,79 @@ function bindRosterImport() {
   });
 }
 
+// ---- 班级名册 ----
+//
+// 老师不该每次手打一列名字：这里可以把名单存成班级，下次直接选。
+// 数据在数据目录的 classes.json，换机器拷一个文件就走。
+async function refreshClassOptions(keep) {
+  const sel = $("rc-class");
+  if (!sel) return;
+  try {
+    const list = await invoke("classes_list");
+    const cur = keep ?? sel.value;
+    sel.innerHTML =
+      `<option value="">（不选班级，直接用下面的名单）</option>` +
+      list
+        .map(
+          (c) =>
+            `<option value="${esc(c.name)}">${esc(c.name)}（${c.count} 人）</option>`,
+        )
+        .join("");
+    sel.value = list.some((c) => c.name === cur) ? cur : "";
+  } catch (e) {
+    console.warn("读取班级失败", e);
+  }
+}
+
+function bindClassPicker() {
+  refreshClassOptions("");
+  // 选班级 -> 把名单填进文本框（手写模式不需要名单，但留着也没坏处）
+  $("rc-class").addEventListener("change", async () => {
+    const name = $("rc-class").value;
+    if (!name) return;
+    try {
+      const names = await invoke("class_names", { name });
+      $("rc-names").value = names.join("\n");
+      $("rc-import-note").textContent = `已载入「${name}」${names.length} 人`;
+    } catch (e) {
+      toast(`载入班级失败: ${e}`, true);
+    }
+  });
+
+  // 把当前名单存成班级
+  $("rc-class-save").addEventListener("click", async () => {
+    const names = $("rc-names")
+      .value.split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (!names.length) return toast("先填名单再存为班级", true);
+    const name = prompt("班级名（同名会覆盖）：", $("rc-class").value || "");
+    if (name === null) return;
+    try {
+      const n = await invoke("class_save", { name, names });
+      await refreshClassOptions(name.trim());
+      toast(`已保存班级「${name.trim()}」${n} 人`);
+      $("rc-import-note").textContent = `已保存为「${name.trim()}」`;
+    } catch (e) {
+      toast(`保存班级失败: ${e}`, true);
+    }
+  });
+
+  // 删除选中的班级
+  $("rc-class-del").addEventListener("click", async () => {
+    const name = $("rc-class").value;
+    if (!name) return toast("先在上面选一个班级", true);
+    if (!confirm(`删除班级「${name}」？`)) return;
+    try {
+      await invoke("class_delete", { name });
+      await refreshClassOptions("");
+      toast(`已删除班级「${name}」`);
+    } catch (e) {
+      toast(`删除失败: ${e}`, true);
+    }
+  });
+}
+
 function openRollcall() {
   openDialog(`
     <h2>点名</h2>
@@ -499,6 +572,11 @@ function openRollcall() {
         <option value="typed">学生手写姓名</option>
       </select>
     </div>
+    <div class="row">班级
+      <select id="rc-class"><option value="">（不选班级，直接用下面的名单）</option></select>
+      <button id="rc-class-save" type="button" class="ghost">存为班级</button>
+      <button id="rc-class-del" type="button" class="ghost">删除班级</button>
+    </div>
     <p class="note" id="rc-hint">名单（每行一个名字，仅「从名单选择」需要）</p>
     <textarea id="rc-names" rows="7" spellcheck="false" placeholder="张三&#10;李四&#10;王五"></textarea>
     <div class="row">
@@ -510,6 +588,7 @@ function openRollcall() {
   `);
   bindCancel();
   bindRosterImport();
+  bindClassPicker();
   $("dlg-ok").addEventListener("click", async () => {
     const mode = $("rc-mode").value;
     const names = $("rc-names")
@@ -520,10 +599,15 @@ function openRollcall() {
       return toast("「从名单选择」需要先填名单", true);
     }
     try {
-      const session = await invoke("start_rollcall", { names, mode });
-      toast(`点名场次 ${session} 已下发`);
+      const r = await invoke("start_rollcall", { names, mode });
+      window.__rcSession = r.session;
+      if (r.sent === 0) {
+        // 最常见的就是这个：一台在线的学生机都没有。
+        toast("已发起，但没有在线学生机收到 —— 请先确认学生端在线", true);
+      } else {
+        toast(`点名场次 ${r.session} 已下发到 ${r.sent} 台`);
+      }
       closeDialog();
-      window.__rcSession = session;
       refreshSeats();
     } catch (e) {
       toast(`发起失败: ${e}`, true);
