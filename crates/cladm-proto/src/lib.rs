@@ -208,6 +208,22 @@ pub enum Event {
         detail: String,
     },
 
+    // ---- 输入设备 ----
+    /// 键盘/鼠标被拔出或插入。
+    ///
+    /// 为什么需要：拔掉键鼠是学生逃避监测的常见手段 ——
+    /// 卡键监测靠键盘钩子，鼠标不在就没人操作，看起来"一切正常"。
+    /// 由**服务**注册设备通知接收（不依赖界面进程），所以界面被关掉也照报。
+    InputDeviceChanged {
+        /// `true` = 插入，`false` = 拔出。
+        arrived: bool,
+        /// `true` = 键盘，`false` = 鼠标。
+        keyboard: bool,
+        /// 系统给的设备实例名（可能为空；只用于核对，不做判定）。
+        #[serde(default)]
+        name: String,
+    },
+
     // ---- 自检 ----
     HealthCheckStart {
         total: usize,
@@ -326,6 +342,7 @@ impl Event {
             | Event::GameBlockRestored { .. }
             | Event::GamePolicyChanged { .. } => "game",
             Event::ClientRestarted { .. } | Event::Tamper { .. } => "tamper",
+            Event::InputDeviceChanged { .. } => "input",
             Event::HealthCheckStart { .. } | Event::HealthCheck { .. } => "health",
             Event::RollPicked { .. }
             | Event::NameAssigned { .. }
@@ -353,6 +370,8 @@ impl Event {
                 | Event::Tamper { .. }
                 // 杀手工具在跑：需要老师立刻知道，但它不是"伪造"那种需要判断的事。
                 | Event::EclassKiller { .. }
+                // 拔键鼠：学生逃避监测的典型动作，老师要知道。
+                | Event::InputDeviceChanged { arrived: false, .. }
         )
     }
 
@@ -434,6 +453,19 @@ impl Event {
                 format!("悬浮界面被重启第 {} 次（{}）", count, reason)
             }
             Event::Tamper { what, detail } => format!("篡改：{} — {}", what, detail),
+            Event::InputDeviceChanged {
+                arrived,
+                keyboard,
+                name,
+            } => {
+                let what = if *keyboard { "键盘" } else { "鼠标" };
+                let act = if *arrived { "已插入" } else { "已拔出" };
+                if name.trim().is_empty() {
+                    format!("{what}{act}")
+                } else {
+                    format!("{what}{act}（{}）", name.trim())
+                }
+            }
             Event::TeacherPower { action, delay_secs } => {
                 let what = if action == "restart" { "重启" } else { "关机" };
                 format!("教师远程{what} — {delay_secs} 秒后执行")
@@ -1244,6 +1276,42 @@ mod ipc_tests {
     use super::{
         decode_line, encode_line, DismissMode, DismissPlan, Event, KeyPolicy, OverlayPolicy, SeatInfo,
     };
+
+    #[test]
+    fn input_device_events_are_categorized_and_alerted() {
+        // 拔出键鼠是学生逃避监测的典型动作 —— 必须单独分类且算告警。
+        let removed = Event::InputDeviceChanged {
+            arrived: false,
+            keyboard: true,
+            name: "HID\\VID_1234&PID_5678".into(),
+        };
+        assert_eq!(removed.category(), "input");
+        assert!(removed.is_alert(), "拔出应算告警");
+        assert!(removed.summary().contains("键盘已拔出"), "{}", removed.summary());
+
+        let added = Event::InputDeviceChanged {
+            arrived: true,
+            keyboard: false,
+            name: String::new(),
+        };
+        assert_eq!(added.category(), "input");
+        assert!(!added.is_alert(), "插入不算告警");
+        assert!(added.summary().contains("鼠标已插入"), "{}", added.summary());
+    }
+
+    #[test]
+    fn input_device_event_survives_json_roundtrip() {
+        // 事件要能存进 spool 再补传，所以序列化必须自洽。
+        let e = Event::InputDeviceChanged {
+            arrived: false,
+            keyboard: false,
+            name: "mouse".into(),
+        };
+        let text = serde_json::to_string(&e).unwrap();
+        let back: Event = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.summary(), e.summary());
+        assert_eq!(back.category(), "input");
+    }
 
     #[test]
     fn pipe_name_is_stable() {

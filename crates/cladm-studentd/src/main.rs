@@ -301,11 +301,67 @@ fn doctor(paths: &Paths) {
         println!("  名册不存在 —— 服务没装好，或数据目录被还原清掉了");
     }
 
+    println!("\n--- 极域守护 ---");
+    let ecfg = paths.load_config().eclass;
+    println!(
+        "  启用：{}",
+        if ecfg.enabled {
+            "是"
+        } else {
+            "否（没开就完全不管极域）"
+        }
+    );
+    let name = ecfg.process_name.trim();
+    if name.is_empty() {
+        println!("  进程名：（未配置）—— 不会判定，也拉不起来");
+    } else {
+        let alive = cladm_win::process::is_running(name);
+        println!("  进程名：{name}");
+        println!(
+            "  当前进程：{}",
+            if alive {
+                "在运行"
+            } else {
+                "不在运行（若配置正确，下面应有自动拉起）"
+            }
+        );
+    }
+    println!(
+        "  自动拉起：{}",
+        if ecfg.auto_restart { "是" } else { "否" }
+    );
+    if ecfg.exe_paths.is_empty() {
+        println!("  程序路径：（未配置）—— 只能告警，不能拉起");
+    } else {
+        for p in &ecfg.exe_paths {
+            let exists = std::path::Path::new(p).exists();
+            println!(
+                "  程序路径：{} （{}）",
+                p,
+                if exists { "存在" } else { "不存在" }
+            );
+        }
+    }
+    println!("  轮询/迟滞：{} ms × {} 次", ecfg.poll_ms, ecfg.confirm_misses);
+
     println!("\n--- 浏览器扩展 ---");
     if let Some((id, version)) = extension_sidecar(&paths.exe_dir()) {
         println!("  安装包内：{id} v{version}");
         match cladm_win::registry::read_extension_policy(&id) {
-            Some(mode) => println!("  企业策略：已写入（{mode}）—— 不会被禁用"),
+            Some(mode) => {
+                println!("  企业策略：已写入（{mode}）—— 不会被禁用");
+                // 把 update_url 打出来：Chrome 拉不到它就会退回"未在商店"的禁用状态，
+                // 所以这条 URL 必须能从本机访问。
+                if let Some(raw) = cladm_win::registry::read_extension_policy_raw(&id) {
+                    let url = raw
+                        .split("\"update_url\":\"")
+                        .nth(1)
+                        .and_then(|s| s.split('"').next())
+                        .unwrap_or("（策略里没有 update_url）");
+                    println!("  更新地址：{url}");
+                    println!("    用浏览器打开它应能下载到 XML；打不开就说明服务没在跑或端口变了。");
+                }
+            }
             None => println!("  企业策略：未写入 —— Chrome/Edge 会把它当非商店扩展禁用"),
         }
         println!(
@@ -457,7 +513,7 @@ fn install_extension(program_dir: &std::path::Path) {
     // 学生看到"已停用"且点启用无效。必须再写企业策略，把它指到本机的
     // update manifest —— 服务启动时会用实际端口再写一次。
     let port = cladm_proto::EXT_CONFIG_PORT_RANGE.0;
-    let url = format!("http://127.0.0.1:{port}{}", extcfg::EXT_UPDATE_PATH);
+    let url = format!("http://localhost:{port}{}", extcfg::EXT_UPDATE_PATH);
     match cladm_win::registry::install_extension_policy(&id, &url) {
         Ok(keys) => {
             println!("浏览器扩展已设为强制安装（企业策略），不再被禁用：");
@@ -690,6 +746,12 @@ fn service_body(rx: Receiver<cladm_win::service::ServiceEvent>) {
 
     let _threads = spawn_subsystems(&hub);
 
+    // 键鼠插入/拔出：服务级设备通知（不需要窗口，界面被关掉也照报）。
+    match cladm_win::service::register_device_notifications() {
+        Ok(()) => {}
+        Err(e) => tracing::warn!("键鼠设备通知注册失败，拔键鼠不会上报: {e}"),
+    }
+
     loop {
         match rx.recv_timeout(Duration::from_millis(1000)) {
             Ok(ServiceEvent::Stop)
@@ -705,6 +767,25 @@ fn service_body(rx: Receiver<cladm_win::service::ServiceEvent>) {
                 // 表现为"服务停了但界面还在、还卸不干净"。
                 let _ = cladm_win::sys::set_stop_all(&paths.root, true);
                 break;
+            }
+            Ok(ServiceEvent::DeviceEvent {
+                event_type,
+                keyboard,
+                name,
+            }) => {
+                let arrived = event_type == cladm_win::service::DBT_DEVICEARRIVAL;
+                let what = if keyboard { "键盘" } else { "鼠标" };
+                if arrived {
+                    tracing::info!("{what}已插入: {name}");
+                } else {
+                    // 拔出是学生逃避监测的典型动作，记 WARN 便于事后核对。
+                    tracing::warn!("{what}已拔出: {name}");
+                }
+                hub.record(cladm_proto::Event::InputDeviceChanged {
+                    arrived,
+                    keyboard,
+                    name,
+                });
             }
             Ok(ServiceEvent::SessionChange { reason, session_id }) => {
                 tracing::info!("会话变化 reason={reason} session={session_id}");

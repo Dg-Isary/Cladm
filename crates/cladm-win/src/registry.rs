@@ -460,6 +460,12 @@ pub fn remove_extension_policy(id: &str) -> Result<()> {
     Ok(())
 }
 
+/// 读回企业策略的原始 JSON（诊断用：要看到里面的 `update_url`）。
+pub fn read_extension_policy_raw(id: &str) -> Option<String> {
+    let path = format!(r"{}\{}", EXT_POLICY_ROOTS[0], id);
+    read_hklm_string(&path, "")
+}
+
 /// 读回企业策略里这个扩展的 `installation_mode`（诊断用）。
 ///
 /// `None` = 没写策略 —— 新版 Chrome/Edge 会把非商店来源的外部安装扩展禁用。

@@ -72,6 +72,7 @@ Filename: "{sys}\taskkill.exe"; Parameters: "/f /im cladm-studentd.exe"; Flags: 
 Type: filesandordirs; Name: "{app}"
 
 [Code]
+
 // 数据目录：优先**固定盘**上的 D:\cladm-data（还原盘一般不还原 D:），
 // 没有可用的固定盘才落到 ProgramData。
 //
@@ -99,6 +100,46 @@ begin
     Result := 'E:\cladm-data'
   else
     Result := ExpandConstant('{commonappdata}\cladm');
+end;
+
+// ---------------------------------------------------------------------------
+// 升级安装前必须先停旧服务、结束旧进程
+// ---------------------------------------------------------------------------
+//
+// 为什么：Inno 先 [Files] 复制、再 [Run] 执行。如果上一版的服务/界面还在跑，
+// exe 被占用 → 复制失败 → **服务是新的，界面还是旧的**。
+// 表现就是"第一次装没效果（机号不显示/监控不生效），同一台机器再装一次才好"。
+//
+// PrepareToInstall 在复制文件**之前**执行，正好用来停干净。
+var
+  PrepareResultCode: Integer;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Dir: String;
+begin
+  Result := '';
+  Dir := GetDataDir('');
+  // ① 停服务（首次安装时不存在，失败无所谓）。
+  Exec(ExpandConstant('{sys}\sc.exe'), 'stop cladm-studentd', '', SW_HIDE,
+    ewWaitUntilTerminated, PrepareResultCode);
+  // ② 用**安装目录里已有的**旧版程序立全局停止标记，并按名册杀随机名副本。
+  //    这一步是关键：互锁三进程是随机文件名，taskkill 固定名打不到。
+  if FileExists(ExpandConstant('{app}\cladm-studentd.exe')) then
+    Exec(ExpandConstant('{app}\cladm-studentd.exe'),
+      '--stop-all --data-dir "' + Dir + '"', '', SW_HIDE,
+      ewWaitUntilTerminated, PrepareResultCode);
+  // ③ 兜底：按固定名杀（--stop-all 覆盖不到的情况，例如旧版没这个参数）。
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/f /im cladm-client.exe', '', SW_HIDE,
+    ewWaitUntilTerminated, PrepareResultCode);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/f /im cladm-guard.exe', '', SW_HIDE,
+    ewWaitUntilTerminated, PrepareResultCode);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/f /im cladm-studentd.exe', '', SW_HIDE,
+    ewWaitUntilTerminated, PrepareResultCode);
+  Exec(ExpandConstant('{sys}\sc.exe'), 'stop cladm-studentd', '', SW_HIDE,
+    ewWaitUntilTerminated, PrepareResultCode);
+  // 给服务和进程一点时间释放文件句柄。
+  Sleep(2500);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

@@ -158,12 +158,16 @@ fn ext_package() -> Option<(String, String, std::path::PathBuf)> {
 }
 
 /// Chrome 的 update manifest（protocol 2.0）。
+///
+/// codebase 用 `localhost` 而不是 `127.0.0.1`：Chrome 的策略对 update_url
+/// 只放行 https 与 **`http://localhost`**，写成回环 IP 会被拒
+/// （表现为"该扩展程序未列在 Chrome 应用商店中"且无法启用）。
 fn update_manifest(port: u16, id: &str, version: &str) -> String {
     format!(
         "<?xml version='1.0' encoding='UTF-8'?>\n\
          <gupdate xmlns='http://www.google.com/update2/response' protocol='2.0'>\n\
          \x20 <app appid='{id}'>\n\
-         \x20   <updatecheck codebase='http://127.0.0.1:{port}{EXT_CRX_PATH}' version='{version}' />\n\
+         \x20   <updatecheck codebase='http://localhost:{port}{EXT_CRX_PATH}' version='{version}' />\n\
          \x20 </app>\n\
          </gupdate>\n"
     )
@@ -303,7 +307,7 @@ pub fn run(hub: Arc<Hub>) {
     // 非商店扩展，只有企业策略（force_installed + update_url）能让它保持启用。
     // 需要管理员/SYSTEM；前台非管理员模式写不进去，只记一条警告，不影响其它功能。
     if let Some((id, version, _)) = ext_package() {
-        let url = format!("http://127.0.0.1:{port}{EXT_UPDATE_PATH}");
+        let url = format!("http://localhost:{port}{EXT_UPDATE_PATH}");
         match cladm_win::registry::install_extension_policy(&id, &url) {
             Ok(keys) => tracing::info!(
                 "扩展企业策略已写入（{id} v{version} → {url}）：{} 个键",
@@ -338,7 +342,7 @@ mod tests {
         assert!(xml.contains("protocol='2.0'"), "协议版本必须是 2.0");
         assert!(xml.contains("appid='dndlidhnhbjljgchkomhhojpfpgncgii'"));
         assert!(
-            xml.contains("codebase='http://127.0.0.1:5120/cladm/cladm-ext.crx'"),
+            xml.contains("codebase='http://localhost:5120/cladm/cladm-ext.crx'"),
             "codebase 应指向本机 crx 路由: {xml}"
         );
         assert!(xml.contains("version='4.0'"));

@@ -15,10 +15,11 @@ use windows::Win32::System::RemoteDesktop::WTSSESSION_NOTIFICATION;
 use windows::Win32::System::Services::{
     ChangeServiceConfig2W, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
     OpenSCManagerW, OpenServiceW, QueryServiceStatus, RegisterServiceCtrlHandlerExW,
-    SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW, SERVICE_ACCEPT_PRESHUTDOWN,
-    SERVICE_ACCEPT_SESSIONCHANGE, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS,
-    SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION, SERVICE_CONTROL_CONTINUE,
-    SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_PAUSE, SERVICE_CONTROL_POWEREVENT,
+    SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
+    SERVICE_ACCEPT_PRESHUTDOWN, SERVICE_ACCEPT_SESSIONCHANGE, SERVICE_ACCEPT_SHUTDOWN,
+    SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION,
+    SERVICE_CONTROL_CONTINUE, SERVICE_CONTROL_DEVICEEVENT, SERVICE_CONTROL_INTERROGATE,
+    SERVICE_CONTROL_PAUSE, SERVICE_CONTROL_POWEREVENT,
     SERVICE_CONTROL_PRESHUTDOWN, SERVICE_CONTROL_SESSIONCHANGE, SERVICE_CONTROL_SHUTDOWN,
     SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_RUNNING,
     SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE,
@@ -26,7 +27,10 @@ use windows::Win32::System::Services::{
     SC_MANAGER_ALL_ACCESS,
 };
 
-/// 服务内部名（`sc.exe` 与注册表里看到的）。
+/// SERVICE_ACCEPT_DEVICEEVENT：windows crate 的 Services 模块没导出它（只到 0x800）。
+const SERVICE_ACCEPT_DEVICEEVENT: u32 = 0x0000_0004;
+
+/// 服务内部名（sc.exe 与注册表里看到的）。
 pub const SERVICE_NAME: &str = "cladm-studentd";
 /// 服务显示名。
 pub const SERVICE_DISPLAY_NAME: &str = "cladm 学生机守护";
@@ -40,6 +44,17 @@ pub enum ServiceEvent {
     Preshutdown,
     Interrogate,
     SessionChange { reason: u32, session_id: u32 },
+    /// 设备接口到达/移除。
+    ///
+    /// 只注册键盘类与鼠标类两个接口 GUID，所以用 `keyboard` 区分即可，
+    /// 不用去猜设备名。
+    DeviceEvent {
+        /// DBT_DEVICEARRIVAL(0x8000) / DBT_DEVICEREMOVECOMPLETE(0x8004)
+        event_type: u32,
+        keyboard: bool,
+        /// 设备实例路径（可能为空）。
+        name: String,
+    },
     PowerEvent { event: u32 },
     Pause,
     Continue,
@@ -94,6 +109,66 @@ fn accepted_controls() -> u32 {
         | SERVICE_ACCEPT_SHUTDOWN
         | SERVICE_ACCEPT_PRESHUTDOWN
         | SERVICE_ACCEPT_SESSIONCHANGE
+        // 键鼠插入/拔出：学生拔键鼠逃避监测时要能收到。
+        | SERVICE_ACCEPT_DEVICEEVENT
+}
+
+/// 键盘类设备接口 GUID `{884b96c3-56ef-11d1-bc8c-00a0c91405dd}`。
+///
+/// 自己声明而不是从 windows crate 引进，是为了不额外开
+/// `Win32_Devices_HumanInterfaceDevice` feature（只用到两个常量）。
+const GUID_DEVINTERFACE_KEYBOARD: windows::core::GUID =
+    windows::core::GUID::from_u128(0x884b96c3_56ef_11d1_bc8c_00a0c91405dd);
+/// 鼠标类设备接口 GUID `{378de44c-56ef-11d1-bc8c-00a0c91405dd}`。
+const GUID_DEVINTERFACE_MOUSE: windows::core::GUID =
+    windows::core::GUID::from_u128(0x378de44c_56ef_11d1_bc8c_00a0c91405dd);
+
+/// DBT_DEVICEARRIVAL / DBT_DEVICEREMOVECOMPLETE
+pub const DBT_DEVICEARRIVAL: u32 = 0x8000;
+pub const DBT_DEVICEREMOVECOMPLETE: u32 = 0x8004;
+
+/// 注册键鼠设备通知（服务句柄方式，不需要窗口）。
+///
+/// 由服务在启动时调一次。注册成功后 SCM 会通过 `SERVICE_CONTROL_DEVICEEVENT`
+/// 推送插入/拔出，所以**不依赖界面进程**，界面被关掉也照报。
+pub fn register_device_notifications() -> Result<()> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        RegisterDeviceNotificationW, DEV_BROADCAST_DEVICEINTERFACE_W, DEVICE_NOTIFY_SERVICE_HANDLE,
+        DBT_DEVTYP_DEVICEINTERFACE,
+    };
+
+    let Some(h) = status_handle() else {
+        return Err(anyhow::anyhow!("服务状态句柄尚未建立，无法注册设备通知"));
+    };
+
+    let mut ok = 0;
+    let mut last_err = String::new();
+    for guid in [GUID_DEVINTERFACE_KEYBOARD, GUID_DEVINTERFACE_MOUSE] {
+        let filter = DEV_BROADCAST_DEVICEINTERFACE_W {
+            dbcc_size: std::mem::size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32,
+            dbcc_devicetype: DBT_DEVTYP_DEVICEINTERFACE.0 as u32,
+            dbcc_reserved: 0,
+            dbcc_classguid: guid,
+            dbcc_name: [0u16; 1],
+        };
+        let r = unsafe {
+            RegisterDeviceNotificationW(
+                windows::Win32::Foundation::HANDLE(h.0),
+                &filter as *const _ as *const c_void,
+                DEVICE_NOTIFY_SERVICE_HANDLE,
+            )
+        };
+        if r.is_ok() {
+            ok += 1;
+        } else {
+            last_err = format!("引导 {guid:?} 注册失败");
+        }
+    }
+    if ok == 0 {
+        return Err(anyhow::anyhow!("键盘/鼠标设备通知都注册失败：{last_err}"));
+    }
+    tracing::info!("设备通知已注册：{ok}/2（键盘、鼠标）");
+    Ok(())
 }
 
 unsafe extern "system" fn ctl_handler(
@@ -128,6 +203,29 @@ unsafe extern "system" fn ctl_handler(
             });
         }
         SERVICE_CONTROL_POWEREVENT => emit(ServiceEvent::PowerEvent { event: event_type }),
+        SERVICE_CONTROL_DEVICEEVENT => {
+            // event_data 是 DEV_BROADCAST_DEVICEINTERFACE_W：
+            // 先看 classguid 判断这次是键盘类还是鼠标类，再取设备实例名。
+            let mut keyboard = false;
+            let mut name = String::new();
+            if !event_data.is_null() {
+                unsafe {
+                    let db = event_data as *const windows::Win32::UI::WindowsAndMessaging::DEV_BROADCAST_DEVICEINTERFACE_W;
+                    keyboard = (*db).dbcc_classguid == GUID_DEVINTERFACE_KEYBOARD;
+                    let chars = (*db).dbcc_name.as_ptr();
+                    let mut len = 0usize;
+                    while len < 1024 && *chars.add(len) != 0 {
+                        len += 1;
+                    }
+                    name = String::from_utf16_lossy(std::slice::from_raw_parts(chars, len));
+                }
+            }
+            emit(ServiceEvent::DeviceEvent {
+                event_type,
+                keyboard,
+                name,
+            });
+        }
         SERVICE_CONTROL_PAUSE => emit(ServiceEvent::Pause),
         SERVICE_CONTROL_CONTINUE => emit(ServiceEvent::Continue),
         other => emit(ServiceEvent::Other(other)),
