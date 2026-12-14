@@ -454,6 +454,28 @@ pub fn remove_extension_policy(id: &str) -> Result<()> {
     Ok(())
 }
 
+/// 读回企业策略里这个扩展的 `installation_mode`（诊断用）。
+///
+/// `None` = 没写策略 —— 新版 Chrome/Edge 会把非商店来源的外部安装扩展禁用。
+pub fn read_extension_policy(id: &str) -> Option<String> {
+    let path = format!(r"{}\{}", EXT_POLICY_ROOTS[0], id);
+    let json = read_hklm_string(&path, "")?;
+    // 只取出关键字段，避免把整段 JSON 原样丢给界面。
+    let mode = json
+        .split("\"installation_mode\"")
+        .nth(1)?
+        .split(':')
+        .nth(1)?
+        .trim()
+        .trim_matches(|c| c == '"' || c == ',' || c == '}' || c == ' ')
+        .to_string();
+    if mode.is_empty() {
+        None
+    } else {
+        Some(mode)
+    }
+}
+
 /// 读回某个扩展键里的 `path`，用来确认"确实登记上了"。
 pub fn read_external_extension_path(id: &str) -> Option<String> {
     read_hklm_string(&format!(r"{}\{}", EXT_KEY_ROOTS[0], id), "path")

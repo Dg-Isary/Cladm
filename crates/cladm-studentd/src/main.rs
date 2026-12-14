@@ -74,6 +74,9 @@ struct Args {
     /// 只打印将要使用的数据目录，然后退出（诊断用）
     #[arg(long)]
     print_data_dir: bool,
+    /// 全面自检：服务/管道/三个进程/扩展 一次看清（诊断用）
+    #[arg(long)]
+    doctor: bool,
 }
 
 fn main() -> Result<()> {
@@ -110,6 +113,10 @@ fn main() -> Result<()> {
     paths.ensure().ok();
 
     // 管理类操作不需要完整日志栈，先做掉。
+    if args.doctor {
+        doctor(&paths);
+        return Ok(());
+    }
     if args.print_data_dir {
         println!("实际使用：{}", paths.root.display());
         println!("  位置：{}", cladm_win::sys::describe_data_root(&paths.root));
@@ -223,8 +230,129 @@ fn print_status() -> Result<()> {
     Ok(())
 }
 
-fn install(paths: &Paths) -> Result<()> {
-    paths.ensure().ok();
+/// 全面自检：把"界面连不上服务 / 监控没生效"所需的证据一次全打出来。
+///
+/// 为什么需要：真机上这些问题都能表现成"机号不显示、键盘不报、浏览没数据"，
+/// 而学生看不到命令行、老师也找不到日志。一条 `--doctor` 就能看清是
+/// **服务没起**、**管道没建**、**互锁进程没在跑**，还是**扩展没装上**。
+fn doctor(paths: &Paths) {
+    println!("=== cladm 学生端自检 ===");
+    println!("数据目录：{}", paths.root.display());
+    println!("  位置：{}", cladm_win::sys::describe_data_root(&paths.root));
+    println!(
+        "  目录可写：{}",
+        if std::fs::create_dir_all(&paths.root).is_ok() {
+            "是"
+        } else {
+            "否（权限问题，日志/标记都写不进去）"
+        }
+    );
+
+    println!("\n--- 服务 ---");
+    println!(
+        "  运行中：{}",
+        if cladm_win::service::is_running() {
+            "是"
+        } else {
+            "否（服务没起，所有监控都不会工作）"
+        }
+    );
+    match cladm_win::service::query_state() {
+        Ok(s) => println!("  SCM 状态码：{s}（4=运行中）"),
+        Err(e) => println!("  查询 SCM 失败：{e}"),
+    }
+    println!(
+        "  本进程身份：{}",
+        if cladm_win::service::running_as_system() {
+            "SYSTEM"
+        } else {
+            "普通用户（前台模式）"
+        }
+    );
+
+    println!("\n--- 服务↔界面 管道（机号不显示就是这里断的）---");
+    match cladm_win::pipe::connect(cladm_proto::ipc::PIPE_NAME, 1, Duration::from_millis(300)) {
+        Ok(_) => println!("  可连接：是 —— 管道存在，界面应该能收到配置"),
+        Err(e) => {
+            println!("  可连接：否 —— {e}");
+            println!("  含义：服务没在跑，或服务的 IPC 线程没起来。");
+            println!("  结果：悬浮条显示 \"--\"、键盘事件发不出来、同学点名/锁屏都收不到。");
+        }
+    }
+
+    println!("\n--- 互锁三进程 ---");
+    if let Some(r) = cladm_proto::roster::Roster::load(&paths.root) {
+        println!(
+            "  名册：r{}，{} 项，完整={}",
+            r.rev,
+            r.entries.len(),
+            r.is_complete()
+        );
+        for e in &r.entries {
+            let running = cladm_win::watchdog::peer_running(e);
+            println!(
+                "  {:<8} {:<24} {}",
+                e.role,
+                e.file_name,
+                if running { "在运行" } else { "未运行" }
+            );
+        }
+    } else {
+        println!("  名册不存在 —— 服务没装好，或数据目录被还原清掉了");
+    }
+
+    println!("\n--- 浏览器扩展 ---");
+    if let Some((id, version)) = extension_sidecar(&paths.exe_dir()) {
+        println!("  安装包内：{id} v{version}");
+        match cladm_win::registry::read_extension_policy(&id) {
+            Some(mode) => println!("  企业策略：已写入（{mode}）—— 不会被禁用"),
+            None => println!("  企业策略：未写入 —— Chrome/Edge 会把它当非商店扩展禁用"),
+        }
+        println!(
+            "  外部安装键：{}",
+            cladm_win::registry::read_external_extension_path(&id).unwrap_or_else(|| "未登记".into())
+        );
+    } else {
+        println!("  安装目录里没有 cladm-ext.id / cladm-ext.crx");
+    }
+
+    println!("\n--- 近 10 条界面诊断（client-diag.log）---");
+    let diag = paths.log_dir().join("client-diag.log");
+    match std::fs::read_to_string(&diag) {
+        Ok(text) => {
+            let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+            if lines.is_empty() {
+                println!("  （空）");
+            } else {
+                for l in lines.iter().rev().take(10).rev() {
+                    println!("  {l}");
+                }
+            }
+        }
+        Err(_) => println!("  没有 {}（界面可能从未启动过）", diag.display()),
+    }
+
+    println!("\n--- 日志文件 ---");
+    match std::fs::read_dir(paths.log_dir()) {
+        Ok(rd) => {
+            let mut names: Vec<String> = rd
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect();
+            names.sort();
+            if names.is_empty() {
+                println!("  （logs 目录为空）");
+            } else {
+                for n in names.iter().rev().take(8) {
+                    println!("  {n}");
+                }
+            }
+        }
+        Err(e) => println!("  读不到 logs 目录：{e}"),
+    }
+}
+
+fn install(paths: &Paths) -> Result<()> {    paths.ensure().ok();
     // 首次安装不写任何业务规则：学生端出厂必须是惰性的，规则由教师端下发。
     if !paths.config_file().exists() {
         paths.save_config(&config::default_config()).ok();

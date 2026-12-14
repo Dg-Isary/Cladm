@@ -246,17 +246,23 @@ impl Hub {
     /// 这个顺序反映“问题离本机多远”，越靠前越确定是学生侧问题。
     pub fn current_link_state(&self) -> LinkState {
         let snap = self.link.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        if !snap.media_ok() {
+        // **教师链路交叉验证**：教师端连着就说明网络确实可用。
+        // 机房常见情况是没有默认网关（或网关不在本机路由表里），于是
+        // `has_route` 永远是 false —— 只看本地证据会一直报红（教师端看到的就是
+        // "网络"标签红），可学生分明在用网。遇到这种矛盾以"能连上教师端"为准。
+        let teacher_ok = self.teacher_connected.load(Ordering::Relaxed);
+
+        if !snap.media_ok() && !teacher_ok {
             if !snap.media_connected || !snap.oper_up {
                 return LinkState::NoCable;
             }
             return LinkState::NoGateway;
         }
-        if snap.gateway_reachable == Some(false) {
+        if snap.gateway_reachable == Some(false) && !teacher_ok {
             return LinkState::NoGateway;
         }
         let cfg = self.config();
-        if cfg.net.probe_teacher {
+        if cfg.net.probe_teacher && !teacher_ok {
             match self.teacher_lost_for() {
                 Some(d) if d > Duration::from_secs(20) => return LinkState::NoTeacher,
                 _ => {}
