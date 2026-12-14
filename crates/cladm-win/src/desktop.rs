@@ -15,7 +15,8 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowW, GetClassNameW, GetWindowRect, IsWindowVisible, SetParent,
-    SetWindowPos, GWL_EXSTYLE, GetWindowLongW, SetWindowLongW, HWND_TOP, HWND_TOPMOST, SMTO_NORMAL,
+    SetWindowPos, GWL_EXSTYLE, GetWindowLongW, SetWindowLongW, HWND_BOTTOM, HWND_TOPMOST, SMTO_NORMAL,
+    SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_SHOWWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TRANSPARENT,
 };
@@ -259,10 +260,14 @@ pub fn place_desktop(hwnd: isize, width: i32, height: i32, margin: i32, scale: f
     Ok(())
 }
 
-/// 只移动/缩放，不动 z 序、不激活。
+/// 只移动/缩放，**压到底层**、不激活。
+///
+/// 桌面信息板的设计位置是"叠在底层"：任何正在使用的窗口都该盖住它，
+/// 它只贴在壁纸上方、当背景信息用。所以这里用 `HWND_BOTTOM` 而不是
+/// 不动 z 序 —— 后者在别的窗口反复激活后可能被顶到中间。
 ///
 /// **已经在这个位置就什么都不做** —— 2 秒一次的同步线程如果每次都 SetWindowPos，
-/// 会触发重绘，表现出来就是任务栏条"隔一会儿闪一下"。
+/// 会触发重绘，表现出来就是信息板"隔一会儿闪一下"。
 fn move_only(target: HWND, x: i32, y: i32, w: i32, h: i32) -> bool {
     unsafe {
         let mut cur = RECT::default();
@@ -275,11 +280,9 @@ fn move_only(target: HWND, x: i32, y: i32, w: i32, h: i32) -> bool {
         {
             return true; // 位置没变：不碰窗口，避免闪烁
         }
-        let flags = SWP_NOACTIVATE
-            | SWP_NOOWNERZORDER
-            | SWP_SHOWWINDOW
-            | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER;
-        SetWindowPos(target, None, x, y, w, h, flags).is_ok()
+        let flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW;
+        // HWND_BOTTOM 与 SWP_NOZORDER 互斥，这里要真的把它压到底层。
+        SetWindowPos(target, Some(HWND_BOTTOM), x, y, w, h, flags).is_ok()
     }
 }
 
@@ -437,31 +440,39 @@ pub fn dock_to_taskbar_ex(
             SetWindowLongW(target, GWL_EXSTYLE, want);
         }
 
-        // 位置没变且已可见：什么都不做。
+        // 位置没变、已可见：**只重新置顶**，不移动不缩放。
+        //
+        // 这是"点开托盘弹出窗后条子被盖住"的正解。以前的写法有两个极端：
+        //   a) 每次完整 SetWindowPos(TOPMOST, ...) —— 会重绘，条子周期性闪；
+        //   b) 位置没变就完全不动 —— 一旦被别的 TOPMOST 窗口压到下面
+        //      （托盘的"显示隐藏的图标"、开始菜单、通知中心都是 TOPMOST），
+        //      就再也回不到顶层，学生看到的就是"条子不见了"。
+        // 现在：位置没变时用 SWP_NOMOVE|SWP_NOSIZE 只改 z 序，既不闪也能抢回顶层。
         let mut cur = RECT::default();
-        if GetWindowRect(target, &mut cur).is_ok()
+        let same_place = GetWindowRect(target, &mut cur).is_ok()
             && cur.left == x
             && cur.top == y
             && (cur.right - cur.left) == w
             && (cur.bottom - cur.top) == height
-            && IsWindowVisible(target).as_bool()
-        {
-            return (true, "位置未变");
+            && IsWindowVisible(target).as_bool();
+        if same_place {
+            let raised = SetWindowPos(
+                target,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            )
+            .is_ok();
+            return (raised, "位置未变，已重新置顶");
         }
 
-        // **不要用 HWND_TOPMOST**。
-        //
-        // 任务栏条贴在任务栏上，而 Win11 的"显示隐藏的图标"弹出窗
-        // （以及开始菜单、通知中心）本身就是 TOPMOST 窗口。两个 TOPMOST
-        // 窗口会争 z 序 —— 结果是我们的条子被压到弹出窗下面，
-        // 学生看到的就是"点一下托盘，任务栏条就不见了"（其实进程还在，
-        // 桌面信息条也正常）。
-        //
-        // 用 HWND_TOP 就够了：任务栏本身不是 TOPMOST，条子放在普通层的
-        // 最上面即可；弹出窗盖住它是正常的（关掉就露出来）。
+        // 任务栏条必须是 **TOPMOST**：设计上它就压在顶层，任何窗口都不该盖住它。
         let ok = SetWindowPos(
             target,
-            Some(HWND_TOP),
+            Some(HWND_TOPMOST),
             x,
             y,
             w,
