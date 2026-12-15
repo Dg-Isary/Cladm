@@ -52,6 +52,11 @@ struct KeyState {
     down_at: Instant,
     repeats: u32,
     reported: bool,
+    /// 连续几轮"系统说没按"（判定循环 100ms 一轮）。
+    ///
+    /// 用来区分"真的松了"和"这一瞬查不到"：后者在焦点切换/UAC/任务切换
+    /// 时很常见，绝不能让一次查询失败就把按键拉黑。
+    miss: u32,
 }
 
 struct Shared {
@@ -181,6 +186,7 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                         down_at: Instant::now(),
                         repeats: 1,
                         reported: false,
+                        miss: 0,
                     });
                     // 没有 keyup 又来了 keydown：键盘自动重复，累加计数。
                     entry.repeats = entry.repeats.saturating_add(1);
@@ -260,6 +266,8 @@ pub fn start(cfg: WatchConfig, sink: impl Fn(KeyEvent) + Send + Sync + 'static) 
                     (c.stuck_ms, c.ignore_keys.clone())
                 };
                 let mut hits: Vec<KeyEvent> = Vec::new();
+                // 系统认为已松开的键：从追踪表里移走（迭代中不能改 HashMap）。
+                let mut stale: Vec<u32> = Vec::new();
                 {
                     let Ok(mut keys) = s.keys.lock() else { continue };
                     for (vk, st) in keys.iter_mut() {
@@ -270,11 +278,22 @@ pub fn start(cfg: WatchConfig, sink: impl Fn(KeyEvent) + Send + Sync + 'static) 
                         if held < stuck_ms as i64 {
                             continue;
                         }
-                        // 双保险：系统已认为松开就不算卡键（可能漏收了 keyup）。
+                        // 双保险：系统已认为松开就不算卡键。
+                        //
+                        // **不能设 `reported = true` 永久拉黑**：`GetAsyncKeyState`
+                        // 在焦点切换、UAC、任务切换这类瞬间可能查不到按键 ——
+                        // 一旦那时被标成"已上报"，后面一直按着也永远不会再判定
+                        // （表现就是"我明明按了更久却没反应"）。
+                        // 移出追踪即可：下一次 keydown 会重新开始计时。
                         if !physically_down(*vk) {
-                            st.reported = true;
+                            st.miss = st.miss.saturating_add(1);
+                            // 连续 3 轮（≈300ms）都查不到才算真的松了。
+                            if st.miss >= 3 {
+                                stale.push(*vk);
+                            }
                             continue;
                         }
+                        st.miss = 0;
                         let name = key_name(*vk);
                         if ignore.iter().any(|i| i.eq_ignore_ascii_case(&name)) {
                             st.reported = true;
@@ -294,6 +313,14 @@ pub fn start(cfg: WatchConfig, sink: impl Fn(KeyEvent) + Send + Sync + 'static) 
                             repeats: st.repeats,
                             foreground_title: foreground_title(),
                         });
+                    }
+                }
+                // 把"系统认为已松开"的键移出追踪表，下次按下重新开始计时。
+                if !stale.is_empty() {
+                    if let Ok(mut keys) = s.keys.lock() {
+                        for vk in stale {
+                            keys.remove(&vk);
+                        }
                     }
                 }
                 if hits.is_empty() {
