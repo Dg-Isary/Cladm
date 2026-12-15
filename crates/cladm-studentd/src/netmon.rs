@@ -116,7 +116,7 @@ pub fn run(hub: Arc<Hub>) {
         if started.elapsed() < STARTUP_GRACE {
             {
                 let mut link = hub.link.lock().unwrap_or_else(|p| p.into_inner());
-                *link = snap;
+                *link = snap.clone();
             }
             std::thread::sleep(Duration::from_millis(net.sample_ms.max(200)));
             continue;
@@ -124,7 +124,7 @@ pub fn run(hub: Arc<Hub>) {
 
         {
             let mut link = hub.link.lock().unwrap_or_else(|p| p.into_inner());
-            *link = snap;
+            *link = snap.clone();
         }
 
         if healthy {
@@ -178,11 +178,15 @@ pub fn run(hub: Arc<Hub>) {
                     since_ms: now_ms(),
                 });
                 tracing::warn!(
-                    "判定断网：{:?}（{}）—— 持续 {} ms，采样 {} 次",
+                    "判定断网：{:?}（{}）—— 持续 {} ms，采样 {} 次（网卡 {} oper_up={} media_connected={} has_route={}）",
                     reason,
                     reason.label(),
                     since.elapsed().as_millis(),
-                    fail_streak
+                    fail_streak,
+                    snap.if_alias,
+                    snap.oper_up,
+                    snap.media_connected,
+                    snap.has_route
                 );
             }
 

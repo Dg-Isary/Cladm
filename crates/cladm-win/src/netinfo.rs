@@ -20,6 +20,7 @@ use windows::Win32::NetworkManagement::IpHelper::{
     MIB_IF_TABLE2, MIB_IPFORWARD_TABLE2, MIB_UNICASTIPADDRESS_TABLE,
 };
 use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_INET};
+use windows::Win32::NetworkManagement::Ndis::{IfOperStatusUp, MediaConnectStateConnected};
 
 const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
 const IF_TYPE_TUNNEL: u32 = 131;
@@ -129,9 +130,14 @@ fn row_to_state(row: &MIB_IF_ROW2) -> IfState {
         alias: crate::array_to_string(&row.Alias),
         description: crate::array_to_string(&row.Description),
         // IF_OPER_STATUS::IfOperStatusUp == 1
-        oper_up: row.OperStatus.0 == 1,
-        // NET_IF_MEDIA_CONNECT_STATE::MediaConnectStateConnected == 0
-        media_connected: row.MediaConnectState.0 == 0,
+        oper_up: row.OperStatus == IfOperStatusUp,
+        // NET_IF_MEDIA_CONNECT_STATE: Unknown=0, Connected=1, Disconnected=2
+        //
+        // 曾经写成 `== 0`（把 Unknown 当成"已连接"）—— 正常在线的网卡返回的是 1，
+        // 于是 media_connected 恒为 false：上线 20 秒宽限一过就判 NoCable
+        // （HardDown），再按策略 180 秒后重启 —— 机器开机就进入重启循环。
+        // 以前被"教师端链路通就算网络正常"的短路掩盖了，去掉那条以后立刻暴露。
+        media_connected: row.MediaConnectState == MediaConnectStateConnected,
         mac: format_mac(&row.PhysicalAddress[..mac_len]),
         if_type: row.Type,
     }
@@ -397,5 +403,20 @@ mod tests {
         s.oper_up = true;
         s.media_connected = true;
         assert!(s.media_ok());
+    }
+
+    /// 回归：NET_IF_MEDIA_CONNECT_STATE 的 Connected 是 1，不是 0。
+    ///
+    /// 以前写成 `row.MediaConnectState.0 == 0`（那是 Unknown）——正常在线的网卡
+    /// 返回 1，于是 media_connected 恒为 false：一过启动宽限就判 NoCable → 重启，
+    /// 机器进入"不停重启"的循环。
+    #[test]
+    fn media_connected_checks_the_connected_value() {
+        use windows::Win32::NetworkManagement::Ndis::{
+            MediaConnectStateConnected, MediaConnectStateDisconnected, MediaConnectStateUnknown,
+        };
+        assert_eq!(MediaConnectStateConnected.0, 1);
+        assert_eq!(MediaConnectStateUnknown.0, 0);
+        assert_eq!(MediaConnectStateDisconnected.0, 2);
     }
 }
