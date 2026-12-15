@@ -207,6 +207,27 @@ pub fn push_roll_reject(
     });
 }
 
+/// 老师对某位学生的点名选择作出决定：确认（落姓名、结束场次）或退回。
+pub fn push_roll_confirm(
+    hub: &Arc<Hub>,
+    session_id: u64,
+    name: &str,
+    ok: bool,
+    reason: &str,
+) {
+    if ok {
+        hub.end_rollcall();
+        hub.set_display_name(Some(name.to_string()));
+        push_config(hub);
+    }
+    broadcast(&ServerMsg::RollConfirm {
+        session_id,
+        name: name.to_string(),
+        ok,
+        reason: reason.to_string(),
+    });
+}
+
 /// 到本机时间点了：弹全屏下课提示。
 pub fn push_dismissal(plan: &cladm_proto::DismissPlan) {
     // 全屏提示由界面进程弹；界面不在就等于"静默关机"，老师必须知道。
@@ -423,6 +444,32 @@ pub(crate) fn handle_client_msg(hub: &Arc<Hub>, msg: ClientMsg) -> bool {
                 mode,
                 matched: mode == RollMode::Pick || matched,
             });
+            false
+        }
+        ClientMsg::RollSelect {
+            session_id,
+            name,
+            mode,
+            matched,
+        } => {
+            // 学生只是"选中"了名字：报给老师等确认，**不结束场次、不写姓名**。
+            if !hub.rollcall_active(session_id) {
+                tracing::warn!("收到过期点名场次 {session_id} 的选择「{name}」，已忽略");
+                return false;
+            }
+            let mode = hub.rollcall_mode(session_id).unwrap_or(mode);
+            hub.record(Event::RollSelected {
+                session_id,
+                name,
+                mode,
+                matched: mode == RollMode::Pick || matched,
+            });
+            false
+        }
+        ClientMsg::RollUnselect { session_id } => {
+            if hub.rollcall_active(session_id) {
+                hub.record(Event::RollUnselected { session_id });
+            }
             false
         }
         ClientMsg::RollDismiss { session_id } => {

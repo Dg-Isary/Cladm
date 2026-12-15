@@ -25,7 +25,7 @@ use std::sync::{
 };
 
 use cladm_proto::{
-    AgentConfig, Command, DismissMode, DismissPlan, RollMode, TeacherMsg,
+    AgentConfig, Command, DismissMode, DismissPlan, Event, RollMode, TeacherMsg,
 };
 use serde_json::Value;
 use tauri::Manager;
@@ -581,6 +581,134 @@ fn class_import(
     Ok(serde_json::json!({ "parsed": entries.len(), "added": added }))
 }
 
+// ---------------------------------------------------------------------------
+// 点名确认：学生选中 → 老师确认（或退回）
+// ---------------------------------------------------------------------------
+
+/// 待老师确认的点名选择（最近一场）。
+#[tauri::command]
+fn roll_pending(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let sid = st(state.store.latest_roll_session())?.unwrap_or(0);
+    let rows = st(state.store.roll_pending(sid))?;
+    let roster = st(state.store.roll_roster(sid))?;
+    let pending: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|(seat, name, ts)| {
+            let class = roster
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, c)| c.clone())
+                .unwrap_or_default();
+            serde_json::json!({
+                "seat": seat,
+                "name": name,
+                "ts": ts,
+                "class": class,
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({ "sessionId": sid, "pending": pending }))
+}
+
+/// 老师确认某个座位的点名选择：占住名字 → 记 RollPicked → 通知学生端。
+#[tauri::command]
+fn confirm_roll(
+    state: tauri::State<'_, AppState>,
+    seat: String,
+) -> Result<serde_json::Value, String> {
+    let sid = st(state.store.latest_roll_session())?.unwrap_or(0);
+    let pending = st(state.store.roll_pending(sid))?;
+    let Some((_, name, _)) = pending.into_iter().find(|(s, _, _)| s == &seat) else {
+        return Err("这个座位没有待确认的选择".into());
+    };
+    let ok = st(state.store.try_claim(sid, &name, &seat))?;
+    let mode = state.roll.lock().unwrap_or_else(|p| p.into_inner()).mode;
+    st(state.store.clear_roll_pending(sid, &seat))?;
+
+    if ok {
+        let ev = Event::RollPicked {
+            session_id: sid,
+            name: name.clone(),
+            mode,
+            matched: true,
+        };
+        if let Err(e) = state.store.insert_event(&seat, &ev) {
+            tracing::warn!("写点名事件失败({seat}): {e}");
+        }
+        state.registry.send_to(
+            &seat,
+            &TeacherMsg::Command {
+                command: Command::ConfirmRollPick {
+                    session_id: sid,
+                    name: name.clone(),
+                },
+            },
+        );
+        tracing::info!("[{seat}] 点名「{name}」已确认");
+    } else {
+        // 名字被别的机器占住了：走原来的「代点被拒」流程。
+        let roster = st(state.store.roll_roster(sid))?;
+        let claimed = st(state.store.claimed_names(sid))?;
+        let remaining: Vec<String> = roster
+            .into_iter()
+            .map(|(n, _)| n)
+            .filter(|n| !claimed.contains(n))
+            .collect();
+        let reason = format!("「{name}」已被其他同学选走");
+        if let Err(e) = state.store.insert_event(
+            &seat,
+            &Event::RollConflict {
+                session_id: sid,
+                name: name.clone(),
+                by_seat: seat.clone(),
+            },
+        ) {
+            tracing::warn!("写点名冲突事件失败({seat}): {e}");
+        }
+        state.registry.send_to(
+            &seat,
+            &TeacherMsg::Command {
+                command: Command::RollReject {
+                    session_id: sid,
+                    name: name.clone(),
+                    reason,
+                    remaining,
+                },
+            },
+        );
+        tracing::warn!("[{seat}] 点名「{name}」被拒：已被其他同学选走");
+    }
+    Ok(serde_json::json!({ "ok": ok, "name": name }))
+}
+
+/// 老师退回某个座位的点名选择（学生可重选）。
+#[tauri::command]
+fn reject_roll(
+    state: tauri::State<'_, AppState>,
+    seat: String,
+    reason: Option<String>,
+) -> Result<(), String> {
+    let sid = st(state.store.latest_roll_session())?.unwrap_or(0);
+    let pending = st(state.store.roll_pending(sid))?;
+    let Some((_, name, _)) = pending.into_iter().find(|(s, _, _)| s == &seat) else {
+        return Err("这个座位没有待确认的选择".into());
+    };
+    let reason = reason.unwrap_or_else(|| "老师未确认".to_string());
+    st(state.store.clear_roll_pending(sid, &seat))?;
+    state.registry.send_to(
+        &seat,
+        &TeacherMsg::Command {
+            command: Command::RejectRollPick {
+                session_id: sid,
+                name: name.clone(),
+                reason: reason.clone(),
+            },
+        },
+    );
+    tracing::info!("[{seat}] 点名「{name}」被退回：{reason}");
+    Ok(())
+}
+
 #[tauri::command]
 fn assign_name(
     state: tauri::State<'_, AppState>,
@@ -1087,6 +1215,9 @@ fn main() {
             stop_rollcall,
             rollcall_report,
             export_rollcall,
+            roll_pending,
+            confirm_roll,
+            reject_roll,
             classes_list,
             class_names,
             class_save,

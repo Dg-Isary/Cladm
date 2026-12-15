@@ -250,6 +250,17 @@ pub enum Event {
         /// 这一位让老师能一眼看出"插班生/打错字"与"本班学生"的区别。
         matched: bool,
     },
+    /// 学生选中了一个名字（或手写了姓名），**等老师确认** —— 还没算签到。
+    RollSelected {
+        session_id: u64,
+        name: String,
+        mode: RollMode,
+        matched: bool,
+    },
+    /// 老师确认前，学生又点了一次：取消这次选择。
+    RollUnselected {
+        session_id: u64,
+    },
     /// 教师直接指定/清空了该座位的姓名。
     /// 教师端下发的重启/关机。
     ///
@@ -349,7 +360,9 @@ impl Event {
             Event::HealthCheckStart { .. } | Event::HealthCheck { .. } => "health",
             Event::RollPicked { .. }
             | Event::NameAssigned { .. }
-            | Event::RollDismissed { .. } => "rollcall",
+            | Event::RollDismissed { .. }
+            | Event::RollSelected { .. }
+            | Event::RollUnselected { .. } => "rollcall",
             Event::RollConflict { .. } => "rollcall",
             Event::DismissalScheduled { .. }
             | Event::DismissalFired { .. }
@@ -502,6 +515,24 @@ impl Event {
                 Some(n) => format!("点名：教师指定姓名「{}」", n),
                 None => "点名：已清除本机姓名".to_string(),
             },
+            Event::RollSelected {
+                session_id,
+                name,
+                mode,
+                matched,
+            } => {
+                let tag = if *matched { "" } else { "（不在名单）" };
+                format!(
+                    "点名：学生{}「{}」{}，等老师确认（场次 {}）",
+                    if *mode == RollMode::Typed { "手写" } else { "点选" },
+                    name,
+                    tag,
+                    session_id
+                )
+            }
+            Event::RollUnselected { session_id } => {
+                format!("点名：学生取消了选择（场次 {}）", session_id)
+            }
             Event::RollDismissed { session_id } => {
                 format!("点名：学生关闭了弹窗未选择（场次 {}）", session_id)
             }
@@ -1168,6 +1199,14 @@ pub enum Command {
         /// 还剩下的可选名字，学生端直接用这份重开弹窗。
         remaining: Vec<String>,
     },
+    /// 教师确认了某位学生的点名选择（只发给那一个座位）。
+    ConfirmRollPick { session_id: u64, name: String },
+    /// 教师退回了某位学生的点名选择。
+    RejectRollPick {
+        session_id: u64,
+        name: String,
+        reason: String,
+    },
     /// 请求一条即时状态（学生端会用 Heartbeat 立即回应）。
     RequestStatus,
 }
@@ -1293,6 +1332,17 @@ pub mod ipc {
             #[serde(default)]
             matched: bool,
         },
+        /// 学生选中了名字（或写了名字）：**只是申请**，要等老师确认。
+        RollSelect {
+            session_id: u64,
+            name: String,
+            #[serde(default)]
+            mode: super::RollMode,
+            #[serde(default)]
+            matched: bool,
+        },
+        /// 老师确认前，学生再点一次取消了选择。
+        RollUnselect { session_id: u64 },
         /// 学生关闭了点名弹窗但没有选择。
         RollDismiss { session_id: u64 },
         /// 界面主动请求重新下发一次当前信息（座位号、IP、主机名、悬浮策略）。
@@ -1354,6 +1404,14 @@ pub mod ipc {
             name: String,
             reason: String,
             remaining: Vec<String>,
+        },
+        /// 老师对学生的点名选择作出了决定：ok=true 确认，false 退回（带原因）。
+        RollConfirm {
+            session_id: u64,
+            name: String,
+            ok: bool,
+            #[serde(default)]
+            reason: String,
         },
         /// 让界面立刻回报一次状态。
         Ping,

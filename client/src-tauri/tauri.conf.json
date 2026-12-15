@@ -32,6 +32,7 @@
         "resizable": false,
         "focus": false,
         "shadow": false,
+        "windowEffects": { "effects": ["acrylic"] },
         "visible": true
       },
       {
@@ -47,6 +48,7 @@
         "resizable": false,
         "focus": false,
         "shadow": false,
+        "windowEffects": { "effects": ["acrylic"] },
         "visible": true
       },
       {
@@ -56,6 +58,7 @@
         "width": 460,
         "height": 580,
         "center": true,
+        "fullscreen": true,
         "alwaysOnTop": true,
         "resizable": false,
         "visible": false,

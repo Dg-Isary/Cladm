@@ -5,14 +5,14 @@
 }
 
 :root {
-  --bg: #0f172a;
-  --panel: #16213a;
-  --line: rgba(148, 163, 184, 0.22);
-  --fg: #e9eefb;
-  --dim: #93a3bd;
-  --accent: #60a5fa;
-  --ok: #34d399;
-  --bad: #f87171;
+  --bg: #f1f5f9;
+  --panel: #ffffff;
+  --line: rgba(15, 23, 42, 0.12);
+  --fg: #0f172a;
+  --dim: #64748b;
+  --accent: #2563eb;
+  --ok: #059669;
+  --bad: #dc2626;
 }
 
 * {
@@ -88,7 +88,7 @@ dd {
 input {
   width: 100%;
   padding: 7px 10px;
-  background: #0d1526;
+  background: #ffffff;
   border: 1px solid var(--line);
   border-radius: 7px;
   color: var(--fg);
@@ -110,7 +110,7 @@ button {
   padding: 7px 14px;
   font-size: 12px;
   color: var(--fg);
-  background: #1c2a44;
+  background: #e2e8f0;
   border: 1px solid var(--line);
   border-radius: 7px;
   cursor: pointer;
@@ -121,7 +121,7 @@ button:hover {
 }
 
 button.primary {
-  background: #1d4ed8;
+  background: #2563eb;
   border-color: #2563eb;
 }
 
@@ -133,7 +133,7 @@ button:disabled {
 .out {
   margin-top: 10px;
   padding: 9px 11px;
-  background: #0d1526;
+  background: #ffffff;
   border: 1px solid var(--line);
   border-radius: 7px;
   font-family: Consolas, monospace;

@@ -26,6 +26,10 @@
                  placeholder="输入姓氏或全名筛选…" />
           <button id="rc-clear" type="button" title="清空筛选">×</button>
         </div>
+        <div class="crumb" id="rc-crumb" hidden>
+          <button id="rc-back" type="button" class="ghost">← 返回姓氏</button>
+          <span id="rc-crumb-text"></span>
+        </div>
         <main>
           <div class="empty" id="rc-empty" hidden>没有匹配的姓名</div>
           <div class="grid" id="rc-list"></div>
@@ -35,9 +39,16 @@
       <!-- 形态二：手写姓名 -->
       <div id="rc-typed" hidden>
         <main class="typed-main">
-          <label class="typed-label" for="rc-name">请在下面写下你的姓名</label>
+          <label class="typed-label" for="rc-name">手写你的姓名：在下面的板上写，再点「识别」</label>
+          <canvas id="rc-ink" class="ink-canvas"></canvas>
+          <div class="row ink-row">
+            <button id="rc-ink-recognize" type="button" class="ghost">识别</button>
+            <button id="rc-ink-clear" type="button" class="ghost">清除</button>
+            <span class="typed-hint" id="rc-ink-hint"></span>
+          </div>
+          <div class="cands" id="rc-cands"></div>
           <input id="rc-name" type="text" maxlength="20" autocomplete="off"
-                 spellcheck="false" placeholder="例如：张三" />
+                 spellcheck="false" placeholder="识别结果会填到这里，也可以直接打字" />
           <p class="typed-hint" id="rc-typed-hint"></p>
           <button id="rc-submit" type="button" class="primary">提交</button>
         </main>

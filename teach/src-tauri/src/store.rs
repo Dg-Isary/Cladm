@@ -116,6 +116,15 @@ impl Store {
                 name       TEXT    NOT NULL,
                 class_name TEXT    NOT NULL DEFAULT '',
                 PRIMARY KEY (session_id, name)
+            );
+
+            -- 学生选中了名字、等老师确认（一轮里每个座位只留最新的一条）。
+            CREATE TABLE IF NOT EXISTS roll_pending (
+                session_id INTEGER NOT NULL,
+                seat       TEXT    NOT NULL,
+                name       TEXT    NOT NULL,
+                ts         INTEGER NOT NULL,
+                PRIMARY KEY (session_id, seat)
             );",
         )?;
 
@@ -585,6 +594,43 @@ impl Store {
         Ok(v.map(|x| x as u64))
     }
 
+    /// 记下某座位"待老师确认"的选择（同座位只留最新一条）。
+    pub fn set_roll_pending(&self, session_id: u64, seat: &str, name: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT OR REPLACE INTO roll_pending (session_id, seat, name, ts)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![session_id as i64, seat, name, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// 学生取消了选择（或已处理完）：删掉这条待确认。
+    pub fn clear_roll_pending(&self, session_id: u64, seat: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "DELETE FROM roll_pending WHERE session_id = ?1 AND seat = ?2",
+            params![session_id as i64, seat],
+        )?;
+        Ok(())
+    }
+
+    /// 一场点名里所有待确认的选择：座位、姓名、时间。
+    pub fn roll_pending(&self, session_id: u64) -> Result<Vec<(String, String, i64)>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT seat, name, ts FROM roll_pending WHERE session_id = ?1 ORDER BY ts",
+        )?;
+        let rows = stmt.query_map(params![session_id as i64], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// 当前生效场次里，这个座位占着的名字。
     ///
     /// 只认**最新场次**：教师发起下一次点名后，上一次的锁定就不再作数。
@@ -632,6 +678,11 @@ impl Store {
         // 应到名单同理：跟着场次一起过期，别让库无限长。
         let _ = conn.execute(
             "DELETE FROM roll_roster WHERE session_id IN
+             (SELECT session_id FROM roll_sessions WHERE started_ts < ?1)",
+            params![now_ms() - 86_400_000],
+        )?;
+        let _ = conn.execute(
+            "DELETE FROM roll_pending WHERE session_id IN
              (SELECT session_id FROM roll_sessions WHERE started_ts < ?1)",
             params![now_ms() - 86_400_000],
         )?;

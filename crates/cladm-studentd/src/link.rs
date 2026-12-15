@@ -352,6 +352,16 @@ fn handle_command(hub: &Arc<Hub>, cmd: Command) {
         Command::StopRollCall { session_id } => {
             crate::ipc::push_rollcall_stop(hub, session_id);
         }
+        Command::ConfirmRollPick { session_id, name } => {
+            crate::ipc::push_roll_confirm(hub, session_id, &name, true, "");
+        }
+        Command::RejectRollPick {
+            session_id,
+            name,
+            reason,
+        } => {
+            crate::ipc::push_roll_confirm(hub, session_id, &name, false, &reason);
+        }
         Command::ClearName => {
             // 教师发起了下一次点名：上一次锁定的姓名作废。
             if hub.set_display_name(None) {

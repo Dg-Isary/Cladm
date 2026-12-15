@@ -367,6 +367,27 @@ impl Bridge {
             ServiceToClient::Ping => {
                 let _ = self.app.emit("service-ping", ());
             }
+            ServiceToClient::RollConfirm {
+                session_id,
+                name,
+                ok,
+                reason,
+            } => {
+                // 老师对学生的选择作出了决定：确认 → 清掉待办（界面显示已确认）；
+                // 退回 → 保留待办，界面回到可重选的状态。
+                if ok {
+                    self.clear_pending_rollcall();
+                }
+                let _ = self.app.emit(
+                    "roll-confirm",
+                    serde_json::json!({
+                        "sessionId": session_id,
+                        "name": name,
+                        "ok": ok,
+                        "reason": reason,
+                    }),
+                );
+            }
         }
     }
 

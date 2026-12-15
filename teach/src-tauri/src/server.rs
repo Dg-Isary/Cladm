@@ -158,6 +158,29 @@ fn handle_agent(ctx: Arc<Ctx>, stream: TcpStream) {
                         {
                             arbitrate_pick(&ctx, &seat_id, *session_id, name);
                         }
+                        // 学生"选中 → 等老师确认"的流程：这里只记/清"待确认"。
+                        match &event {
+                            cladm_proto::Event::RollSelected {
+                                session_id, name, ..
+                            } => {
+                                if let Err(e) =
+                                    ctx.store.set_roll_pending(*session_id, &seat_id, name)
+                                {
+                                    tracing::warn!("记待确认点名失败({seat_id}): {e}");
+                                }
+                                tracing::info!(
+                                    "[{seat_id}] 选中「{name}」等老师确认（场次 {session_id}）"
+                                );
+                            }
+                            cladm_proto::Event::RollUnselected { session_id } => {
+                                let _ = ctx.store.clear_roll_pending(*session_id, &seat_id);
+                                tracing::info!("[{seat_id}] 取消了选择（场次 {session_id}）");
+                            }
+                            cladm_proto::Event::RollDismissed { session_id } => {
+                                let _ = ctx.store.clear_roll_pending(*session_id, &seat_id);
+                            }
+                            _ => {}
+                        }
                         if let Err(e) = ctx.store.insert_event(&seat_id, &event) {
                             tracing::warn!("写事件失败({seat_id}): {e}");
                         }

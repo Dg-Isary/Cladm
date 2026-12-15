@@ -8,6 +8,7 @@ pub mod desktop;
 pub mod discover;
 pub mod firewall;
 pub mod fs;
+pub mod ink;
 pub mod keyboard;
 pub mod logging;
 pub mod netinfo;

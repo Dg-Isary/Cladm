@@ -145,17 +145,36 @@ fn pick_name(app: tauri::AppHandle, session_id: u64, name: String) -> Result<(),
         }
         _ => (RollMode::Pick, true),
     };
-    b.send(&ClientToService::RollPick {
+    // 只是"选中"：要等老师在教师端确认。界面保持打开，学生还可以再点一次取消。
+    b.send(&ClientToService::RollSelect {
         session_id,
         name,
         mode,
         matched,
     });
-    b.clear_pending_rollcall();
-    if let Some(w) = app.get_webview_window("rollcall") {
-        let _ = w.hide();
-    }
     Ok(())
+}
+
+/// 学生在老师确认前再点一次：取消这次选择。
+#[tauri::command]
+fn unpick_name(app: tauri::AppHandle, session_id: u64) -> Result<(), String> {
+    let Some(b) = app.try_state::<Arc<bridge::Bridge>>() else {
+        return Err("界面尚未就绪".into());
+    };
+    b.send(&ClientToService::RollUnselect { session_id });
+    Ok(())
+}
+
+/// 点名手写板：把画布上的笔画交给 Windows 内置手写识别，返回候选字。
+///
+/// `strokes`：每个笔画是一串 `[x, y]`（画布坐标，像素）。
+#[tauri::command]
+fn ink_recognize(strokes: Vec<Vec<[f32; 2]>>) -> Result<Vec<String>, String> {
+    let strokes: Vec<Vec<(f32, f32)>> = strokes
+        .into_iter()
+        .map(|s| s.into_iter().map(|p| (p[0], p[1])).collect())
+        .collect();
+    cladm_win::ink::recognize(&strokes).map_err(|e| e.to_string())
 }
 
 /// 学生关掉了弹窗但没选 —— 这是一条"没点到"的线索，要上报。
@@ -528,6 +547,8 @@ fn main() {
             overlay_state,
             rollcall_state,
             pick_name,
+            unpick_name,
+            ink_recognize,
             dismiss_rollcall,
             dismissal_state,
             cfg_state,
@@ -671,6 +692,16 @@ fn main() {
                 let dw2 = dw.clone();
                 let _ = dw2.set_always_on_top(true);
                 dw.on_window_event(move |event| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                    }
+                });
+            }
+
+            // 点名窗全屏覆盖，不许关：Alt+F4 / 关闭按钮都拦掉。
+            if let Some(rw) = app.get_webview_window("rollcall") {
+                let _ = rw.set_always_on_top(true);
+                rw.on_window_event(move |event| {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                         api.prevent_close();
                     }

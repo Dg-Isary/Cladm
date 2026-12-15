@@ -97,6 +97,15 @@ function renderSeats() {
       const online = s.online;
       const isSel = selected.has(id);
       const name = namesBySeat.get(id) || "";
+      const pend = rollPending.get(id);
+      // 学生已选中、等老师确认：座位卡上直接给「确认 / 退回」。
+      const pendHtml = pend
+        ? `<div class="pending">
+             <span>待确认：<b>${esc(pend.name)}</b></span>
+             <button type="button" class="primary" data-confirm="${esc(id)}">确认</button>
+             <button type="button" class="ghost" data-reject="${esc(id)}">退回</button>
+           </div>`
+        : "";
       const link = s.link;
       const linkOk = link === "up" ? true : link ? false : null;
       const spool = s.pendingSpool;
@@ -124,13 +133,14 @@ function renderSeats() {
           ${toggleChip("拦截", s.blockEnabled)}
           ${spoolChip}
         </div>
+        ${pendHtml}
       </div>`;
     })
     .join("");
 
   grid.querySelectorAll(".seatcard").forEach((card) => {
     card.addEventListener("click", (ev) => {
-      if (ev.target.closest("[data-forget]")) return; // 删除按钮自己处理
+      if (ev.target.closest("[data-forget],[data-confirm],[data-reject]")) return; // 按钮自己处理
       const id = card.dataset.seat;
       if (card.classList.contains("known")) {
         // 离线机器下发了也没人收。
@@ -157,6 +167,46 @@ function renderSeats() {
       }
     });
   });
+
+  grid.querySelectorAll("[data-confirm]").forEach((btn) => {
+    btn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      try {
+        const r = await invoke("confirm_roll", { seat: btn.dataset.confirm });
+        toast(r.ok ? `已确认：${r.name}` : `「${r.name}」已被选走，已退回该学生`);
+        await refreshRollPending();
+        refreshSeats();
+      } catch (e) {
+        toast(`确认失败: ${e}`, true);
+      }
+    });
+  });
+
+  grid.querySelectorAll("[data-reject]").forEach((btn) => {
+    btn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      try {
+        await invoke("reject_roll", { seat: btn.dataset.reject, reason: null });
+        toast("已退回该学生的选择");
+        await refreshRollPending();
+        refreshSeats();
+      } catch (e) {
+        toast(`退回失败: ${e}`, true);
+      }
+    });
+  });
+}
+
+/// 学生「选中等确认」的名单：座位 → {name, class}。
+let rollPending = new Map();
+
+async function refreshRollPending() {
+  try {
+    const r = await invoke("roll_pending");
+    rollPending = new Map((r.pending || []).map((p) => [p.seat, p]));
+  } catch (e) {
+    console.error("读取待确认点名失败", e);
+  }
 }
 
 async function refreshSeats() {
@@ -1117,6 +1167,7 @@ $("rc-export-missing")?.addEventListener("click", () => exportRollcall("missing"
 
 // 定时刷新：座位与统计每 3 秒，当前页表格每 6 秒。
 setInterval(async () => {
+  await refreshRollPending();
   await refreshSeats();
   await refreshStats();
   await refreshBlockChip();
@@ -1133,6 +1184,7 @@ setInterval(() => {
 }, 6000);
 
 (async () => {
+  await refreshRollPending();
   await refreshStats();
   await refreshSeats();
   await refreshBlockChip();
