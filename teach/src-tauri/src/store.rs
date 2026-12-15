@@ -107,6 +107,15 @@ impl Store {
             CREATE TABLE IF NOT EXISTS roll_sessions (
                 session_id INTEGER PRIMARY KEY,
                 started_ts INTEGER NOT NULL
+            );
+
+            -- 一场点名的应到名单（姓名 + 班级）。签到结果在 roll_claims 里，
+            -- 「未签到」= 这里有的名字 roll_claims 里没有。
+            CREATE TABLE IF NOT EXISTS roll_roster (
+                session_id INTEGER NOT NULL,
+                name       TEXT    NOT NULL,
+                class_name TEXT    NOT NULL DEFAULT '',
+                PRIMARY KEY (session_id, name)
             );",
         )?;
 
@@ -519,6 +528,63 @@ impl Store {
         Ok(())
     }
 
+    /// 记下一场点名的应到名单（姓名 + 班级）。同一场重发覆盖旧名单。
+    pub fn set_roll_roster(&self, session_id: u64, entries: &[(String, String)]) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "DELETE FROM roll_roster WHERE session_id = ?1",
+            params![session_id as i64],
+        )?;
+        for (name, class) in entries {
+            conn.execute(
+                "INSERT OR IGNORE INTO roll_roster (session_id, name, class_name)
+                 VALUES (?1, ?2, ?3)",
+                params![session_id as i64, name, class],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// 一场点名的应到名单（姓名、班级，按录入顺序）。
+    pub fn roll_roster(&self, session_id: u64) -> Result<Vec<(String, String)>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT name, class_name FROM roll_roster WHERE session_id = ?1 ORDER BY rowid",
+        )?;
+        let rows = stmt.query_map(params![session_id as i64], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 一场点名已经签到的人（姓名、座位、时间）。
+    pub fn roll_signed(&self, session_id: u64) -> Result<Vec<(String, String, i64)>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT name, seat, ts FROM roll_claims WHERE session_id = ?1 ORDER BY ts, name",
+        )?;
+        let rows = stmt.query_map(params![session_id as i64], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 最近一场点名的场次号（没有就 None）。
+    pub fn latest_roll_session(&self) -> Result<Option<u64>> {
+        let conn = self.lock();
+        let v: Option<i64> = conn
+            .query_row("SELECT MAX(session_id) FROM roll_sessions", [], |r| {
+                r.get(0)
+            })
+            .ok()
+            .flatten();
+        Ok(v.map(|x| x as u64))
+    }
+
     /// 当前生效场次里，这个座位占着的名字。
     ///
     /// 只认**最新场次**：教师发起下一次点名后，上一次的锁定就不再作数。
@@ -563,12 +629,18 @@ impl Store {
             "DELETE FROM roll_claims WHERE ts < ?1",
             params![now_ms() - 86_400_000],
         )?;
+        // 应到名单同理：跟着场次一起过期，别让库无限长。
+        let _ = conn.execute(
+            "DELETE FROM roll_roster WHERE session_id IN
+             (SELECT session_id FROM roll_sessions WHERE started_ts < ?1)",
+            params![now_ms() - 86_400_000],
+        )?;
         Ok(a + b)
     }
 }
 
 /// 把时间戳渲染成 `YYYY-MM-DD HH:MM:SS`（UTC，排序稳定）。
-fn fmt_ts(ms: i64) -> String {
+pub fn fmt_ts(ms: i64) -> String {
     let secs = ms / 1000;
     let (y, m, d) = cladm_win::logging::civil_from_days(secs / 86_400);
     let rem = secs % 86_400;
@@ -855,6 +927,45 @@ mod tests {
         s.set_claim_for_seat(2, "st01", None).unwrap();
         assert_eq!(s.current_name_of("st01").unwrap(), None);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn roll_roster_tracks_names_classes_and_signed() {
+        let (s, dir) = store("roster");
+        s.start_roll_session(7).unwrap();
+        s.set_roll_roster(
+            7,
+            &[
+                ("张三".to_string(), "高一(1)班".to_string()),
+                ("李四".to_string(), "高一(1)班".to_string()),
+                ("王五".to_string(), "".to_string()),
+            ],
+        )
+        .unwrap();
+        assert!(s.try_claim(7, "张三", "st01").unwrap());
+        assert!(!s.try_claim(7, "李四", "st01").unwrap(), "一机只能占一个");
+
+        let roster = s.roll_roster(7).unwrap();
+        assert_eq!(roster.len(), 3);
+        assert_eq!(roster[0], ("张三".to_string(), "高一(1)班".to_string()));
+        assert_eq!(roster[2].1, "", "没班级的要能区分出来");
+
+        let signed = s.roll_signed(7).unwrap();
+        assert_eq!(signed.len(), 1);
+        assert_eq!(signed[0].0, "张三");
+        assert_eq!(signed[0].1, "st01");
+
+        // 未签到 = 应到 - 已签（这里只有张三签了）。
+        let claimed: Vec<String> = signed.iter().map(|(n, _, _)| n.clone()).collect();
+        let missing: Vec<&String> = roster
+            .iter()
+            .map(|(n, _)| n)
+            .filter(|n| !claimed.contains(n))
+            .collect();
+        assert_eq!(missing, vec!["李四", "王五"]);
+
+        assert_eq!(s.latest_roll_session().unwrap(), Some(7));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

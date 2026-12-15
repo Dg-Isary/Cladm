@@ -28,6 +28,7 @@
       <button data-tab="events">事件</button>
       <button data-tab="browse">浏览</button>
       <button data-tab="attendance">上机记录</button>
+      <button data-tab="classes">班级</button>
       <button data-tab="settings">策略</button>
     </nav>
 
@@ -155,6 +156,61 @@
             </thead>
             <tbody></tbody>
           </table>
+        </div>
+
+        <div class="toolbar" style="margin-top:14px">
+          <b id="rc-report-title">本次点名</b>
+          <span class="note" id="rc-report-summary">还没有点名记录</span>
+          <button id="rc-export-signed" class="ghost">导出已签到</button>
+          <button id="rc-export-missing" class="ghost">导出未签到</button>
+        </div>
+        <div class="split">
+          <div class="tablewrap">
+            <table id="rc-signed-table">
+              <thead>
+                <tr><th style="width:110px">姓名</th><th style="width:140px">班级</th><th style="width:70px">座位</th><th>签到时间</th></tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+          <div class="tablewrap">
+            <table id="rc-missing-table">
+              <thead>
+                <tr><th style="width:110px">未签到</th><th>班级</th></tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 班级 -->
+      <section id="tab-classes" class="tab">
+        <div class="toolbar">
+          <button id="cls-new" class="ghost">新建班级</button>
+          <input id="cls-name" placeholder="班级名（例如 高一(3)班）" style="width:220px" />
+          <button id="cls-save" class="primary">保存班级</button>
+          <button id="cls-del" class="ghost">删除班级</button>
+          <span class="note" id="cls-note"></span>
+        </div>
+        <div class="split">
+          <aside class="side">
+            <h3>班级</h3>
+            <ul id="cls-list"></ul>
+          </aside>
+          <div>
+            <p class="note">
+              名单：每行一个学生，写 <code>姓名</code> 或 <code>姓名,班级</code>。
+              点「批量入库」会按班级自动分组（同一人不会重复）。
+            </p>
+            <textarea id="cls-names" rows="16" spellcheck="false"
+              placeholder="张三&#10;李四,高一(2)班&#10;王五,高一(2)班"></textarea>
+            <div class="row">
+              <button id="cls-import" type="button" class="ghost">导入 CSV</button>
+              <input id="cls-file" type="file" accept=".csv,.txt,text/csv" hidden />
+              <button id="cls-merge" type="button" class="ghost">批量入库（按 姓名,班级 分组）</button>
+            </div>
+          </div>
         </div>
       </section>
 

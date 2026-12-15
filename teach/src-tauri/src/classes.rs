@@ -69,6 +69,76 @@ impl ClassBook {
     pub fn find(&self, name: &str) -> Option<&Class> {
         self.classes.iter().find(|c| c.name == name)
     }
+
+    /// 把一批 (姓名, 班级) 合并进名册：按班级分组、去重、保留首次出现的顺序。
+    /// 返回新增的学生条数（已存在的名字不算）。
+    pub fn merge_entries(&mut self, entries: &[(String, String)]) -> usize {
+        let mut added = 0usize;
+        for (name, class) in entries {
+            let name = name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let class = class.trim();
+            // 没写班级的学生也要留得住：归到「未分班」，不能丢，也不能建出一个没名字的班。
+            let class = if class.is_empty() { "未分班" } else { class };
+            let slot = match self.classes.iter_mut().find(|c| c.name == class) {
+                Some(s) => s,
+                None => {
+                    self.classes.push(Class {
+                        name: class.to_string(),
+                        names: Vec::new(),
+                    });
+                    self.classes.last_mut().expect("刚 push 过")
+                }
+            };
+            if !slot.names.iter().any(|n| n == name) {
+                slot.names.push(name.to_string());
+                added += 1;
+            }
+        }
+        self.classes.sort_by(|a, b| a.name.cmp(&b.name));
+        added
+    }
+}
+
+/// 把老师粘贴的名单文本解析成 (姓名, 班级)。
+///
+/// 每行一条，支持两种写法：
+/// * `张三` —— 班级用 default_class
+/// * `张三,高一(3)班` —— 显式班级（逗号、中文逗号、制表符都认，
+///   从 Excel 复制出来常见的就是制表符）
+///
+/// 第一行是表头（姓名/名字/学生/name/student）就丢掉。
+pub fn parse_roster_text(text: &str, default_class: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim_start_matches('\u{feff}').trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split([',', '，', '\t']);
+        let name = parts
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches('"')
+            .to_string();
+        let class = parts.next().unwrap_or("").trim().trim_matches('"');
+        if name.is_empty() {
+            continue;
+        }
+        if out.is_empty() && matches!(name.as_str(), "姓名" | "名字" | "学生" | "name" | "student") {
+            continue;
+        }
+        let class = if class.is_empty() {
+            default_class.trim().to_string()
+        } else {
+            class.to_string()
+        };
+        out.push((name, class));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -134,5 +204,38 @@ mod tests {
         });
         assert!(b.remove("A"));
         assert!(!b.remove("A"), "删不存在的应返回 false");
+    }
+
+    #[test]
+    fn roster_text_accepts_name_and_class_columns() {
+        let text = "姓名,班级\n张三,高一(1)班\n李四,高一(2)班\n王五\n赵六，高一(1)班";
+        let got = parse_roster_text(text, "高一(3)班");
+        assert_eq!(
+            got,
+            vec![
+                ("张三".to_string(), "高一(1)班".to_string()),
+                ("李四".to_string(), "高一(2)班".to_string()),
+                ("王五".to_string(), "高一(3)班".to_string()),
+                ("赵六".to_string(), "高一(1)班".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_entries_groups_by_class_and_dedups() {
+        let mut b = ClassBook::default();
+        let entries = vec![
+            ("张三".to_string(), "高一(1)班".to_string()),
+            ("李四".to_string(), "高一(2)班".to_string()),
+            ("张三".to_string(), "高一(1)班".to_string()),
+            ("王五".to_string(), "".to_string()),
+        ];
+        let added = b.merge_entries(&entries);
+        assert_eq!(added, 3, "重复的张三不能算新增");
+        assert_eq!(b.classes.len(), 3);
+        let c1 = b.find("高一(1)班").unwrap();
+        assert_eq!(c1.names, vec!["张三".to_string()]);
+        // 没写班级的归到「未分班」，不能丢。
+        assert_eq!(b.find("未分班").unwrap().names, vec!["王五".to_string()]);
     }
 }

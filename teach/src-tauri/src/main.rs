@@ -324,6 +324,7 @@ fn start_rollcall(
     state: tauri::State<'_, AppState>,
     names: Vec<String>,
     mode: RollMode,
+    class_name: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let session = state.session_seq.fetch_add(1, Ordering::SeqCst) + 1;
     // 记下本场名单：拒绝代点时要用它算"剩余可选"。
@@ -336,6 +337,15 @@ fn start_rollcall(
     // 登记场次（= 新的一次上机），并让所有学生端清空上一次锁定的姓名。
     if let Err(e) = state.store.start_roll_session(session) {
         tracing::warn!("登记点名场次失败: {e}");
+    }
+    // 记下应到名单（姓名 + 班级）：点名结束后要能导出「已签到 / 未签到」。
+    let class_name = class_name.unwrap_or_default().trim().to_string();
+    let roster: Vec<(String, String)> = names
+        .iter()
+        .map(|n| (n.clone(), class_name.clone()))
+        .collect();
+    if let Err(e) = state.store.set_roll_roster(session, &roster) {
+        tracing::warn!("记录点名应到名单失败: {e}");
     }
     let cleared = state.registry.broadcast(&TeacherMsg::Command {
         command: Command::ClearName,
@@ -377,6 +387,7 @@ fn classes_list(state: tauri::State<'_, AppState>) -> serde_json::Value {
         .map(|c| serde_json::json!({
             "name": c.name,
             "count": c.names.len(),
+            "names": c.names.clone(),
         }))
         .collect::<Vec<_>>())
 }
@@ -435,6 +446,139 @@ fn class_delete(state: tauri::State<'_, AppState>, name: String) -> Result<bool,
 fn stop_rollcall(state: tauri::State<'_, AppState>, session_id: u64) -> Result<usize, String> {    Ok(state.registry.broadcast(&TeacherMsg::Command {
         command: Command::StopRollCall { session_id },
     }))
+}
+
+/// 点名结果：已签到（姓名/班级/座位/时间）+ 未签到（应到但没人点）。
+/// `session_id` 不传 = 最近一场。
+#[tauri::command]
+fn rollcall_report(
+    state: tauri::State<'_, AppState>,
+    session_id: Option<u64>,
+) -> Result<serde_json::Value, String> {
+    let sid = match session_id {
+        Some(s) => s,
+        None => st(state.store.latest_roll_session())?.unwrap_or(0),
+    };
+    let roster = st(state.store.roll_roster(sid))?;
+    let signed = st(state.store.roll_signed(sid))?;
+
+    let class_of = |name: &str| -> String {
+        roster
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, c)| c.clone())
+            .unwrap_or_default()
+    };
+    let signed_names: Vec<String> = signed.iter().map(|(n, _, _)| n.clone()).collect();
+    let signed_json: Vec<serde_json::Value> = signed
+        .iter()
+        .map(|(name, seat, ts)| {
+            serde_json::json!({
+                "name": name,
+                "class": class_of(name),
+                "seat": seat,
+                "ts": ts,
+            })
+        })
+        .collect();
+    let missing_json: Vec<serde_json::Value> = roster
+        .iter()
+        .filter(|(n, _)| !signed_names.contains(n))
+        .map(|(name, class)| serde_json::json!({ "name": name, "class": class }))
+        .collect();
+
+    Ok(serde_json::json!({
+        "sessionId": sid,
+        "total": roster.len(),
+        "signed": signed_json,
+        "missing": missing_json,
+        "hasRoster": !roster.is_empty(),
+    }))
+}
+
+/// 导出点名结果 CSV：kind = signed（已签到）| missing（未签到）。
+#[tauri::command]
+fn export_rollcall(
+    state: tauri::State<'_, AppState>,
+    window: tauri::Window,
+    session_id: Option<u64>,
+    kind: String,
+) -> Result<String, String> {
+    let sid = match session_id {
+        Some(s) => s,
+        None => st(state.store.latest_roll_session())?.unwrap_or(0),
+    };
+    let roster = st(state.store.roll_roster(sid))?;
+    let signed = st(state.store.roll_signed(sid))?;
+    let class_of = |name: &str| -> String {
+        roster
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, c)| c.clone())
+            .unwrap_or_default()
+    };
+    let signed_names: Vec<String> = signed.iter().map(|(n, _, _)| n.clone()).collect();
+
+    let (title, headers, rows): (&str, Vec<&str>, Vec<Vec<String>>) = match kind.as_str() {
+        "signed" => (
+            "已签到",
+            vec!["姓名", "班级", "座位", "签到时间"],
+            signed
+                .iter()
+                .map(|(name, seat, ts)| {
+                    vec![
+                        name.clone(),
+                        class_of(name),
+                        seat.clone(),
+                        store::fmt_ts(*ts),
+                    ]
+                })
+                .collect(),
+        ),
+        "missing" => (
+            "未签到",
+            vec!["姓名", "班级"],
+            roster
+                .iter()
+                .filter(|(n, _)| !signed_names.contains(n))
+                .map(|(name, class)| vec![name.clone(), class.clone()])
+                .collect(),
+        ),
+        other => return Err(format!("未知导出类型: {other}")),
+    };
+    let body = store::to_csv(&headers, &rows);
+
+    let suggested = format!("点名-{title}-场次{sid}.csv");
+    let owner = window.hwnd().ok().map(|h| h.0 as isize);
+    let Some(path) =
+        cladm_win::shell::save_file_dialog(&format!("导出{title}"), &suggested, "csv", owner)
+    else {
+        return Ok(String::new()); // 用户取消
+    };
+    // Excel 认 UTF-8 BOM，否则中文会乱码。
+    let mut bytes = vec![0xEF, 0xBB, 0xBF];
+    bytes.extend_from_slice(body.as_bytes());
+    std::fs::write(&path, bytes).map_err(|e| format!("写文件失败: {e}"))?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+/// 批量把「姓名[,班级]」文本合并进班级名册（班级页的批量导入）。
+#[tauri::command]
+fn class_import(
+    state: tauri::State<'_, AppState>,
+    lines: String,
+    default_class: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let entries = classes::parse_roster_text(&lines, default_class.as_deref().unwrap_or(""));
+    if entries.is_empty() {
+        return Err("没有解析到任何学生（每行一个：姓名 或 姓名,班级）".into());
+    }
+    let path = state.root.clone();
+    let mut book = state.classes.lock().unwrap_or_else(|p| p.into_inner());
+    let added = book.merge_entries(&entries);
+    book.save(&path).map_err(|e| e.to_string())?;
+    tracing::info!("批量导入名单：解析 {} 条，新增 {added} 人", entries.len());
+    Ok(serde_json::json!({ "parsed": entries.len(), "added": added }))
 }
 
 #[tauri::command]
@@ -941,10 +1085,13 @@ fn main() {
             send_command,
             start_rollcall,
             stop_rollcall,
+            rollcall_report,
+            export_rollcall,
             classes_list,
             class_names,
             class_save,
             class_delete,
+            class_import,
             assign_name,
             start_dismissal,
             cancel_dismissal,

@@ -599,7 +599,11 @@ function openRollcall() {
       return toast("「从名单选择」需要先填名单", true);
     }
     try {
-      const r = await invoke("start_rollcall", { names, mode });
+      const r = await invoke("start_rollcall", {
+        names,
+        mode,
+        className: $("rc-class").value || null,
+      });
       window.__rcSession = r.session;
       if (r.sent === 0) {
         // 最常见的就是这个：一台在线的学生机都没有。
@@ -846,7 +850,11 @@ $("tabs").addEventListener("click", (e) => {
     .forEach((s) => s.classList.toggle("active", s.id === `tab-${activeTab}`));
   if (activeTab === "events") refreshEvents();
   if (activeTab === "browse") refreshBrowse();
-  if (activeTab === "attendance") refreshAttendance();
+  if (activeTab === "attendance") {
+    refreshAttendance();
+    refreshRollcallReport();
+  }
+  if (activeTab === "classes") refreshClasses();
   if (activeTab === "settings") {
     loadConfig();
     loadSettings();
@@ -939,6 +947,174 @@ $("br-table").addEventListener("click", async (e) => {
 $("cfg-save").addEventListener("click", saveConfig);
 $("rc-mode")?.addEventListener("change", () => {});
 
+// ---------------------------------------------------------------------------
+// 班级（名册管理）
+//
+// 一个班 = 班级名 + 学生姓名。名单页支持「姓名,班级」两列入库：
+// 批量导入时会自动按班级分组，导出点名结果时可带上班级。
+// ---------------------------------------------------------------------------
+
+let classesCache = [];
+
+async function refreshClasses() {
+  try {
+    classesCache = await invoke("classes_list");
+    const ul = $("cls-list");
+    if (!ul) return;
+    ul.innerHTML =
+      classesCache
+        .map(
+          (c) =>
+            `<li><button type="button" data-cls="${esc(c.name)}">${esc(c.name)} <span class="note">${c.count} 人</span></button></li>`,
+        )
+        .join("") || `<li class="note">还没有班级。填好名单后点「保存班级」。</li>`;
+  } catch (e) {
+    toast(`读取班级失败: ${e}`, true);
+  }
+}
+
+$("cls-list")?.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-cls]");
+  if (!b) return;
+  const cls = classesCache.find((c) => c.name === b.dataset.cls);
+  if (!cls) return;
+  $("cls-name").value = cls.name;
+  $("cls-names").value = (cls.names || []).join("\n");
+  $("cls-note").textContent = `「${cls.name}」${cls.count} 人`;
+});
+
+$("cls-new")?.addEventListener("click", () => {
+  $("cls-name").value = "";
+  $("cls-names").value = "";
+  $("cls-note").textContent = "新班级：填好名单后点「保存班级」";
+  $("cls-name").focus();
+});
+
+$("cls-save")?.addEventListener("click", async () => {
+  const name = $("cls-name").value.trim();
+  if (!name) return toast("先填班级名", true);
+  // 「姓名,班级」两列的写法：存到某个班时只取姓名列。
+  const names = [
+    ...new Set(
+      $("cls-names")
+        .value.split(/\r?\n/)
+        .map((s) => s.trim().split(/[,，\t]/)[0].trim())
+        .filter(Boolean),
+    ),
+  ];
+  if (!names.length) return toast("名单是空的", true);
+  try {
+    const n = await invoke("class_save", { name, names });
+    await refreshClasses();
+    $("cls-note").textContent = `已保存「${name}」${n} 人`;
+    toast(`已保存班级「${name}」${n} 人`);
+  } catch (e) {
+    toast(`保存失败: ${e}`, true);
+  }
+});
+
+$("cls-del")?.addEventListener("click", async () => {
+  const name = $("cls-name").value.trim();
+  if (!name) return toast("先选/填要删除的班级名", true);
+  if (!confirm(`删除班级「${name}」？`)) return;
+  try {
+    await invoke("class_delete", { name });
+    await refreshClasses();
+    $("cls-note").textContent = `已删除「${name}」`;
+    toast(`已删除班级「${name}」`);
+  } catch (e) {
+    toast(`删除失败: ${e}`, true);
+  }
+});
+
+// 「姓名,班级」批量入库：按班级分组、去重。
+$("cls-merge")?.addEventListener("click", async () => {
+  const lines = $("cls-names").value;
+  if (!lines.trim()) return toast("先把名单贴进文本框", true);
+  try {
+    const r = await invoke("class_import", {
+      lines,
+      defaultClass: $("cls-name").value.trim() || null,
+    });
+    await refreshClasses();
+    $("cls-note").textContent = `入库 ${r.parsed} 条，新增 ${r.added} 人`;
+    toast(`入库 ${r.parsed} 条，新增 ${r.added} 人`);
+  } catch (e) {
+    toast(`入库失败: ${e}`, true);
+  }
+});
+
+$("cls-import")?.addEventListener("click", () => $("cls-file").click());
+$("cls-file")?.addEventListener("change", async () => {
+  const f = $("cls-file").files && $("cls-file").files[0];
+  if (!f) return;
+  try {
+    const text = decodeRosterBuffer(await f.arrayBuffer());
+    $("cls-names").value = text.replace(/\r/g, "").replace(/^\u{feff}/, "").trim();
+    $("cls-note").textContent =
+      "已读入文件：点「批量入库（按 姓名,班级 分组）」或「保存班级」";
+    toast("已读入 CSV");
+  } catch (e) {
+    toast(`读取文件失败: ${e}`, true);
+  } finally {
+    $("cls-file").value = "";
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 点名结果：已签到 / 未签到（最近一场）
+// ---------------------------------------------------------------------------
+async function refreshRollcallReport() {
+  try {
+    const r = await invoke("rollcall_report", {});
+    const title = $("rc-report-title");
+    const sum = $("rc-report-summary");
+    const signedBody = $("rc-signed-table")?.querySelector("tbody");
+    const missingBody = $("rc-missing-table")?.querySelector("tbody");
+    if (!title || !sum || !signedBody || !missingBody) return;
+    if (!r.sessionId) {
+      title.textContent = "本次点名";
+      sum.textContent = "还没有点名记录";
+      signedBody.innerHTML = "";
+      missingBody.innerHTML = "";
+      return;
+    }
+    title.textContent = `第 ${r.sessionId} 次点名`;
+    sum.textContent =
+      `应到 ${r.total} 人 · 已签到 ${r.signed.length} 人 · 未签到 ${r.missing.length} 人` +
+      (r.hasRoster ? "" : "（这一场没有名单，只有一个签到记录）");
+    signedBody.innerHTML =
+      r.signed
+        .map(
+          (s) =>
+            `<tr><td>${esc(s.name)}</td><td>${esc(s.class || "")}</td><td>${esc(s.seat)}</td><td class="mono">${fmtTime(s.ts)}</td></tr>`,
+        )
+        .join("") || `<tr><td colspan="4" class="empty">还没有人签到</td></tr>`;
+    missingBody.innerHTML =
+      r.missing
+        .map((s) => `<tr><td>${esc(s.name)}</td><td>${esc(s.class || "")}</td></tr>`)
+        .join("") || `<tr><td colspan="2" class="empty">没有未签到的人</td></tr>`;
+  } catch (e) {
+    toast(`读取点名结果失败: ${e}`, true);
+  }
+}
+
+async function exportRollcall(kind) {
+  try {
+    const path = await invoke("export_rollcall", { sessionId: null, kind });
+    if (!path) {
+      toast("已取消导出");
+      return;
+    }
+    toast(`已导出到 ${path}`);
+  } catch (e) {
+    toast(`导出失败: ${e}`, true);
+  }
+}
+
+$("rc-export-signed")?.addEventListener("click", () => exportRollcall("signed"));
+$("rc-export-missing")?.addEventListener("click", () => exportRollcall("missing"));
+
 // 定时刷新：座位与统计每 3 秒，当前页表格每 6 秒。
 setInterval(async () => {
   await refreshSeats();
@@ -950,7 +1126,10 @@ setInterval(async () => {
 setInterval(() => {
   if (activeTab === "events") refreshEvents();
   if (activeTab === "browse") refreshBrowse();
-  if (activeTab === "attendance") refreshAttendance();
+  if (activeTab === "attendance") {
+    refreshAttendance();
+    refreshRollcallReport();
+  }
 }, 6000);
 
 (async () => {

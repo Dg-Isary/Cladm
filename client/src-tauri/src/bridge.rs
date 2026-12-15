@@ -277,10 +277,12 @@ impl Bridge {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner()) =
                     Some((session_id, mode, names.clone()));
-                if let Some(w) = self.app.get_webview_window("rollcall") {
-                    let _ = w.show();
-                    let _ = w.set_focus();
-                }
+                crate::diag_global(&format!(
+                    "收到点名开始：场次 {session_id}，{} 个名字，模式 {:?}",
+                    names.len(),
+                    mode
+                ));
+                self.show_rollcall_window();
                 let _ = self.app.emit(
                     "rollcall-start",
                     serde_json::json!({
@@ -343,10 +345,7 @@ impl Bridge {
                 {
                     slot.2 = remaining.clone();
                 }
-                if let Some(w) = self.app.get_webview_window("rollcall") {
-                    let _ = w.show();
-                    let _ = w.set_focus();
-                }
+                self.show_rollcall_window();
                 let _ = self.app.emit(
                     "roll-reject",
                     serde_json::json!({
@@ -458,6 +457,27 @@ impl Bridge {
             .pending_rollcall
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    /// 弹出点名名单窗口。**任何一步失败都要留一条日志** ——
+    /// 之前这里是 `let _ = w.show();`：窗口找不到或显示失败都静默，
+    /// 老师端只知道"学生端没弹窗"，查不出是哪个环节断的。
+    fn show_rollcall_window(&self) {
+        match self.app.get_webview_window("rollcall") {
+            Some(w) => {
+                if let Err(e) = w.show() {
+                    tracing::warn!("点名窗口显示失败: {e}");
+                    crate::diag_global(&format!("点名窗口显示失败: {e}"));
+                }
+                if let Err(e) = w.set_focus() {
+                    tracing::warn!("点名窗口置前失败: {e}");
+                }
+            }
+            None => {
+                tracing::warn!("找不到点名窗口 rollcall —— 学生端弹不出名单");
+                crate::diag_global("找不到点名窗口 rollcall —— 学生端弹不出名单");
+            }
+        }
     }
 
     fn emit_overlay(&self, seat: &SeatInfo, overlay: &OverlayPolicy) {
