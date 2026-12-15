@@ -1,9 +1,10 @@
-//! 断网监测。
+//! 断网监测（只看本机证据）。
 //!
-//! 三路证据交叉，全部是本地或低频的：
 //! 1. 网卡介质状态 + 默认路由（本地，微秒级，拔线立刻可见）
 //! 2. 网关 ARP 应答（低频探测，识别"线插着但上游断了"）
-//! 3. 教师端心跳（只在 `probe_teacher` 开启时作为旁证）
+//!
+//! **教师端在不在线不参与任何判定**：老师还没开机不等于学生断网；
+//! 只有本机硬件层面的断开（拔网线 / 禁用网卡）才按策略重启。
 //!
 //! 用 `confirm_failures` 做迟滞：连续多次判定不健康才算断网，避免交换机
 //! 闪断、ARP 抖动造成误报。
@@ -17,9 +18,6 @@ use cladm_win::netinfo;
 
 use crate::config::now_ms;
 use crate::hub::Hub;
-
-/// 教师端失联多少秒后单独告警（此时本机网络是好的）。
-const TEACHER_LOST_ALERT: Duration = Duration::from_secs(30);
 
 /// 启动后这段时间内不判定断网。
 ///
@@ -51,14 +49,8 @@ pub(crate) enum Verdict {
     SoftBad,
 }
 
-/// 判定一次采样。
-///
-/// `teacher_ok` 权重最高：教师端链路是通的，就说明网络**能用**，
-/// 不管本地路由表长什么样（不少机房不配默认网关）。
-pub(crate) fn classify(snap: &cladm_win::netinfo::LinkSnapshot, teacher_ok: bool) -> Verdict {
-    if teacher_ok {
-        return Verdict::Ok;
-    }
+/// 判定一次采样（只看本机证据，与教师端在不在线无关）。
+pub(crate) fn classify(snap: &cladm_win::netinfo::LinkSnapshot) -> Verdict {
     if !snap.media_connected || !snap.oper_up {
         return Verdict::HardDown;
     }
@@ -74,8 +66,6 @@ pub fn run(hub: Arc<Hub>) {
     // 当前这段"不健康"是什么时候开始的，以及是哪一类。
     let mut unhealthy_since: Option<(Instant, Verdict)> = None;
     let mut down_since: Option<Instant> = None;
-    let mut teacher_lost_since: Option<Instant> = None;
-    let mut teacher_lost_reported = false;
     let mut last_probe = Instant::now() - Duration::from_secs(60);
 
     while !hub.stop.load(Ordering::SeqCst) {
@@ -118,17 +108,9 @@ pub fn run(hub: Arc<Hub>) {
 
         let snap = netinfo::snapshot(do_probe, gateway_override);
 
-        // 交叉验证：教师端链路是通的，就说明网络**能用**。
-        //
-        // 机房常见的坑：没有网关（或网关不在本机路由表里）时
-        // has_route 永远是 false，会被判成"网线断开"而且永不恢复 ——
-        // 可教师端明明连着。链路能通就是最硬的证据。
-        let teacher_ok = hub.teacher_connected.load(Ordering::Relaxed);
-        let verdict = classify(&snap, teacher_ok);
+        // 只看本机证据判定；教师端在不在线不参与（老师还没开机 ≠ 学生断网）。
+        let verdict = classify(&snap);
         let healthy = verdict == Verdict::Ok;
-        if verdict == Verdict::SoftBad && !snap.has_route && teacher_ok {
-            tracing::debug!("本机没有默认路由，但教师端链路正常 → 不算断网");
-        }
 
         // 启动宽限：这段时间不判定、不计数。
         if started.elapsed() < STARTUP_GRACE {
@@ -237,41 +219,6 @@ pub fn run(hub: Arc<Hub>) {
             }
         }
 
-        // ---- 教师端失联（本机网络正常时才有意义）----
-        if healthy && net.probe_teacher {
-            let connected = hub.teacher_connected.load(Ordering::Relaxed);
-            match (connected, teacher_lost_since) {
-                (true, Some(since)) => {
-                    if teacher_lost_reported {
-                        hub.record(Event::NetRestored {
-                            reason: LinkState::NoTeacher,
-                            since_ms: now_ms() - since.elapsed().as_millis() as i64,
-                            duration_ms: since.elapsed().as_millis() as i64,
-                        });
-                    }
-                    teacher_lost_since = None;
-                    teacher_lost_reported = false;
-                }
-                (false, None) => {
-                    teacher_lost_since = Some(Instant::now());
-                }
-                (false, Some(since)) => {
-                    if !teacher_lost_reported && since.elapsed() >= TEACHER_LOST_ALERT {
-                        teacher_lost_reported = true;
-                        hub.record(Event::TeacherLost {
-                            since_ms: now_ms() - since.elapsed().as_millis() as i64,
-                            duration_ms: since.elapsed().as_millis() as i64,
-                        });
-                        tracing::warn!("与教师端失联 {} 秒", since.elapsed().as_secs());
-                    }
-                }
-                (true, None) => {}
-            }
-        } else {
-            teacher_lost_since = None;
-            teacher_lost_reported = false;
-        }
-
         std::thread::sleep(Duration::from_millis(net.sample_ms.max(200)));
     }
 }
@@ -297,22 +244,25 @@ mod tests {
     }
 
     #[test]
-    fn teacher_link_overrides_local_evidence() {
-        // 机房不配默认网关时 has_route 永远是 false。只要教师链路通，
-        // 就必须算健康 —— 否则会一直报"断网"而且永远等不到恢复。
-        assert_eq!(classify(&snap(true, true, false, None), true), Verdict::Ok);
-        assert_eq!(classify(&snap(false, false, false, None), true), Verdict::Ok);
+    fn verdict_ignores_teacher_presence() {
+        // 判定只看本机证据：教师端在不在线都一样。
+        // 介质正常且有路由 → 健康（老师没开机也不报断网）。
+        assert_eq!(classify(&snap(true, true, true, None)), Verdict::Ok);
+        // 没路由 → SoftBad（只告警，不重启）。
+        assert_eq!(classify(&snap(true, true, false, None)), Verdict::SoftBad);
+        // 拔线 / 网卡禁用 → HardDown（按策略重启）。
+        assert_eq!(classify(&snap(false, false, false, None)), Verdict::HardDown);
     }
 
     #[test]
     fn unplugged_cable_is_hard_down() {
         // 拔线 / 网卡禁用：确定性事件，和"网关丢包"不是一回事。
         assert_eq!(
-            classify(&snap(false, false, false, None), false),
+            classify(&snap(false, false, false, None)),
             Verdict::HardDown
         );
         assert_eq!(
-            classify(&snap(true, false, true, Some(true)), false),
+            classify(&snap(true, false, true, Some(true))),
             Verdict::HardDown
         );
     }
@@ -321,32 +271,32 @@ mod tests {
     fn missing_route_or_gateway_is_soft() {
         // 介质正常但没默认路由：可能是机房拓扑，属模糊情形。
         assert_eq!(
-            classify(&snap(true, true, false, None), false),
+            classify(&snap(true, true, false, None)),
             Verdict::SoftBad
         );
         // 网关单次不应答：更模糊（交换机遇发丢包很常见）。
         assert_eq!(
-            classify(&snap(true, true, true, Some(false)), false),
+            classify(&snap(true, true, true, Some(false))),
             Verdict::SoftBad
         );
         // 一路正常。
         assert_eq!(
-            classify(&snap(true, true, true, Some(true)), false),
+            classify(&snap(true, true, true, Some(true))),
             Verdict::Ok
         );
         // 本轮没探测网关（None）不算失败。
-        assert_eq!(classify(&snap(true, true, true, None), false), Verdict::Ok);
+        assert_eq!(classify(&snap(true, true, true, None)), Verdict::Ok);
     }
 
     #[test]
     fn gateway_probe_is_off_by_default() {
-        // 默认不发任何额外网络请求：教师链路已经覆盖"网络可用"，
-        // 而 SendARP 会阻塞到超时、还会在多客户端场景引入额外流量。
+        // 默认不发任何额外网络请求：SendARP 会阻塞到超时、
+        // 还会在多客户端场景引入额外流量。
         let p = cladm_proto::NetPolicy::default();
         assert!(!p.gateway_probe, "默认不该对网关发 ARP");
         // 不探测时 gateway_reachable 恒为 None，classify 不该因此判坏。
         assert_eq!(
-            classify(&snap(true, true, true, None), false),
+            classify(&snap(true, true, true, None)),
             Verdict::Ok
         );
     }
@@ -363,7 +313,6 @@ mod tests {
 
     #[test]
     fn hysteresis_constants_are_sane() {
-        assert!(TEACHER_LOST_ALERT >= Duration::from_secs(10));
         assert!(STARTUP_GRACE >= Duration::from_secs(10), "开机瞬间网卡还没就绪");
     }
 

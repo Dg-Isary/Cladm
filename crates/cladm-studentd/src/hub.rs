@@ -84,8 +84,6 @@ pub struct Hub {
 
     // ---- 断网判定 ----
     pub link: Mutex<LinkSnapshot>,
-    /// 最近一次与教师端成功交互的时间（用于判定 NoTeacher）。
-    pub last_teacher_ok: Mutex<Option<Instant>>,
 
     // ---- 唤醒教师链路立即发送 ----
     wake: Mutex<bool>,
@@ -143,7 +141,6 @@ impl Hub {
             config_rev: AtomicU64::new(rev),
             started_at: Instant::now(),
             link: Mutex::new(LinkSnapshot::default()),
-            last_teacher_ok: Mutex::new(None),
             wake: Mutex::new(false),
             cond: Condvar::new(),
             ipc_epoch: AtomicU32::new(0),
@@ -282,45 +279,21 @@ impl Hub {
         had
     }
 
-    pub fn mark_teacher_ok(&self) {
-        *self.last_teacher_ok.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
-    }
-
-    /// 与教师端失联了多久；`None` 表示从未成功过。
-    pub fn teacher_lost_for(&self) -> Option<Duration> {
-        self.last_teacher_ok
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .map(|t| t.elapsed())
-    }
-
-    /// 综合三路证据得出对外展示的链路状态。
+    /// 由本机证据得出对外展示的链路状态。
     ///
-    /// 优先级：介质断开 > 网关不可达 > 连不上教师端 > 正常。
-    /// 这个顺序反映“问题离本机多远”，越靠前越确定是学生侧问题。
+    /// **教师端在不在线不参与**：老师还没开机、或教师机在重启，都不该让
+    /// 学生机显示"网络异常"。只反映本机到网络这一层的情况：
+    /// 介质断开 > 网关不可达 / 无路由 > 正常。
     pub fn current_link_state(&self) -> LinkState {
         let snap = self.link.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        // **教师链路交叉验证**：教师端连着就说明网络确实可用。
-        // 机房常见情况是没有默认网关（或网关不在本机路由表里），于是
-        // `has_route` 永远是 false —— 只看本地证据会一直报红（教师端看到的就是
-        // "网络"标签红），可学生分明在用网。遇到这种矛盾以"能连上教师端"为准。
-        let teacher_ok = self.teacher_connected.load(Ordering::Relaxed);
-
-        if !snap.media_ok() && !teacher_ok {
+        if !snap.media_ok() {
             if !snap.media_connected || !snap.oper_up {
                 return LinkState::NoCable;
             }
             return LinkState::NoGateway;
         }
-        if snap.gateway_reachable == Some(false) && !teacher_ok {
+        if snap.gateway_reachable == Some(false) {
             return LinkState::NoGateway;
-        }
-        let cfg = self.config();
-        if cfg.net.probe_teacher && !teacher_ok {
-            match self.teacher_lost_for() {
-                Some(d) if d > Duration::from_secs(20) => return LinkState::NoTeacher,
-                _ => {}
-            }
         }
         LinkState::Up
     }

@@ -82,7 +82,6 @@ pub fn run(hub: Arc<Hub>) {
                 backoff = Duration::from_millis(500);
                 tracing::info!("已连上教师端 {addr}");
                 hub.teacher_connected.store(true, Ordering::SeqCst);
-                hub.mark_teacher_ok();
                 if let Err(e) = session(&hub, stream) {
                     tracing::warn!("教师链路中断: {e}");
                 }
@@ -158,12 +157,10 @@ fn session(hub: &Arc<Hub>, stream: TcpStream) -> Result<()> {
         loop {
             match rx.try_recv() {
                 Ok(Inbound::Msg(msg)) => {
-                    hub.mark_teacher_ok();
                     handle_teacher_msg(hub, msg);
                 }
                 Ok(Inbound::Line(line)) => {
-                    // 解析失败也要算“链路活着”，否则会误判失联。
-                    hub.mark_teacher_ok();
+                    // 解析失败也记一条（只作诊断，不参与任何判定）。
                     tracing::debug!("教师端发来无法解析的行: {}", truncate(&line, 200));
                 }
                 Ok(Inbound::Closed(reason)) => {
@@ -189,7 +186,6 @@ fn session(hub: &Arc<Hub>, stream: TcpStream) -> Result<()> {
             // 记一条：卡键这类"当地产生了但教师端没看到"的事件，
             // 全靠这行判断到底补传了没有。
             tracing::info!("已补传 {} 条待发消息（游标 → {cursor}）", msgs.len());
-            hub.mark_teacher_ok();
             hub.spool.maybe_compact().ok();
             continue; // 可能还有更多，立刻继续
         }
@@ -199,7 +195,6 @@ fn session(hub: &Arc<Hub>, stream: TcpStream) -> Result<()> {
             let hb = hub.heartbeat();
             writer.write_all(&encode_line(&AgentMsg::Heartbeat { hb }))?;
             writer.flush()?;
-            hub.mark_teacher_ok();
             last_hb = Instant::now();
         }
 
