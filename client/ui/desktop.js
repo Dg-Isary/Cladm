@@ -23,7 +23,7 @@ function setText(node, value, fallback = "—") {
   if (node.textContent !== v) node.textContent = v;
 }
 
-function renderSeat(seat, shortId) {
+function renderSeat(seat, shortId, connected = true) {
   // 大字显示机号：数字座位号取末两位（st60 → 60）；"Master" 这类没有数字的
   // 显示完整名字（不能截成 "er"）。太长时缩小字号，别撑出卡片。
   const label = shortId || seat?.seat_id || "";
@@ -32,8 +32,10 @@ function renderSeat(seat, shortId) {
   if (seat?.seat_id) el.seat.title = seat.seat_id;
   setText(el.ip, seat?.ip, "—");
   setText(el.hostname, seat?.hostname, "—");
-  el.dot.className = "dot " + (seat ? "ok" : "warn");
-  el.dot.title = seat ? "已连上服务" : "尚未收到服务推送";
+  // 本机先显示（local）时还没连上服务：点是灰的，别误报"已连上服务"。
+  const ok = connected && !!seat;
+  el.dot.className = "dot " + (ok ? "ok" : "warn");
+  el.dot.title = ok ? "已连上服务" : "尚未连上服务（显示的是本机信息）";
 }
 
 /** 常驻提示：教师端策略里带，一直显示；清空就隐藏。 */
@@ -69,7 +71,7 @@ function showNotice(text, timeoutSecs) {
 (async () => {
   try {
     await event?.listen("overlay", (e) => {
-      renderSeat(e.payload?.seat ?? null, e.payload?.shortId);
+      renderSeat(e.payload?.seat ?? null, e.payload?.shortId, !e.payload?.local);
       renderHint(e.payload?.overlay?.hint);
     });
     await event?.listen("display-name", (e) => renderName(e.payload?.name));
@@ -81,7 +83,7 @@ function showNotice(text, timeoutSecs) {
     // 主动补拉一次，否则会一直显示 "--"。
     const snap = await core?.invoke("overlay_state");
     if (snap) {
-      renderSeat(snap.seat ?? null, snap.shortId);
+      renderSeat(snap.seat ?? null, snap.shortId, !snap.local);
       renderHint(snap.overlay?.hint);
       if (snap.name !== undefined) renderName(snap.name);
     }

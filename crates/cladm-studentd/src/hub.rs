@@ -510,24 +510,8 @@ impl Hub {
 /// 所以座位号的写法是自由的（`st01` / `PC1` / `A3-05` 都能归到 `01`、`05`），
 /// 老师不用为了让程序认出来去改主机名。
 pub fn seat_id_from_hostname(host: &str) -> String {
-    let h = host.trim();
-    if h.is_empty() {
-        return String::new();
-    }
-    // 从末尾往前收集连续数字。
-    let digits: String = h
-        .chars()
-        .rev()
-        .take_while(|c| c.is_ascii_digit())
-        .collect::<Vec<char>>()
-        .into_iter()
-        .rev()
-        .collect();
-    if digits.is_empty() {
-        return h.to_string(); // 末尾不是数字
-    }
-    let n: u64 = digits.parse().unwrap_or(0);
-    format!("{n:02}")
+    // 实现已移到 cladm-proto：客户端在没连上服务时也要用同一套规则本地算机和显示。
+    cladm_proto::seat_id_from_hostname(host)
 }
 
 fn resolve_seat(cfg: &AgentConfig) -> SeatInfo {

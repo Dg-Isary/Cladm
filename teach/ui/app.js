@@ -616,13 +616,14 @@ function openRollcall() {
 }
 
 // ---- 下课（冒泡） ----
-function openDismiss() {
+function openDismiss(presetMode) {
   const total = selected.size || seatsCache.filter((s) => s.online).length;
+  const startAct = presetMode === "restart" ? "重启" : "关机";
   openDialog(`
-    <h2>下课：冒泡式关机</h2>
+    <h2>下课：冒泡式${startAct}</h2>
     <p class="note">把 ${total} 台机器<b>分成若干批</b>撒在设定的时间内：
     同一批同时弹全屏提示，批次之间随机错开。执行者是系统服务，
-    学生结束界面也拦不住关机。</p>
+    学生结束界面也拦不住关机/重启。</p>
     <div class="row">动作
       <select id="dm-mode">
         <option value="shutdown">关机</option>
@@ -637,19 +638,22 @@ function openDismiss() {
     ${dialogFoot("dlg-ok", "开始下课", true)}
   `);
   bindCancel();
+  if (presetMode) $("dm-mode").value = presetMode;
 
   const preview = () => {
     const win = Number($("dm-window").value) || 60;
     const nb = Math.max(1, Number($("dm-batches").value) || 6);
     const cd = Number($("dm-countdown").value) || 10;
     const per = Math.ceil(total / nb);
+    const word = $("dm-mode").value === "restart" ? "重启" : "关机";
     $("dm-preview").innerHTML =
       `约 <b>${per} 台同时</b>，共 ${nb} 批，平均每 <b>${(win / nb).toFixed(1)} 秒</b>一批；
-       第一台 ${cd} 秒后关机，最后一台约 ${win + cd} 秒后关机。`;
+       第一台 ${cd} 秒后${word}，最后一台约 ${win + cd} 秒后${word}。`;
   };
   ["dm-window", "dm-batches", "dm-countdown"].forEach((id) =>
     $(id).addEventListener("input", preview),
   );
+  $("dm-mode").addEventListener("change", preview);
   preview();
 
   $("dlg-ok").addEventListener("click", async () => {
@@ -865,7 +869,8 @@ $("btn-clear-sel").addEventListener("click", () => {
 $("btn-msg").addEventListener("click", openMessage);
 $("btn-restart").addEventListener("click", openRestart);
 $("btn-rollcall").addEventListener("click", openRollcall);
-$("btn-dismiss").addEventListener("click", openDismiss);
+$("btn-dismiss").addEventListener("click", () => openDismiss("shutdown"));
+$("btn-dismiss-restart").addEventListener("click", () => openDismiss("restart"));
 
 $("btn-lock").addEventListener("click", async () => {
   if (!selected.size) return toast("先选择座位（或全选在线）", true);

@@ -60,6 +60,16 @@ pub struct Bridge {
 impl Bridge {
     /// 建立桥并启动后台连接线程。
     pub fn start(app: AppHandle) -> Arc<Self> {
+        // 先用本机信息把界面点亮：座位号 / IP / 主机名本来就能在本机算出来，
+        // 不该等服务的 Config 推送。姓名（点名结果）必须等服务推，不在这里。
+        // 服务 Config 到了以后会覆盖这份（那里可能有 seat_id_override 等）。
+        let local = local_seat_info();
+        let seeded = serde_json::json!({
+            "seat": local,
+            "shortId": short_seat_id(&local),
+            "overlay": OverlayPolicy::default(),
+            "local": true,
+        });
         let b = Arc::new(Self {
             app,
             writer: Mutex::new(None),
@@ -69,7 +79,7 @@ impl Bridge {
             pending_rollcall: Mutex::new(None),
             pending_dismissal: Mutex::new(None),
             focus_guard: Mutex::new(None),
-            last_overlay: Mutex::new(None),
+            last_overlay: Mutex::new(Some(seeded)),
             last_name: Mutex::new(None),
         });
 
@@ -513,6 +523,26 @@ impl Bridge {
     #[allow(dead_code)]
     pub fn is_connected(&self) -> bool {
         *self.connected.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+/// 本机自己算一份座位信息（座位号 / 主机名 / IP / MAC / 用户 / 系统 / 版本）。
+///
+/// 与服务端 `Hub::resolve_seat` 用同一套规则（`seat_id_from_hostname` 已搬到
+/// cladm-proto）。本机没有 seat_id_override 的信息，等服务 Config 到了以服务为准。
+pub fn local_seat_info() -> SeatInfo {
+    let hostname = cladm_win::sys::computer_name();
+    let seat_id = cladm_proto::seat_id_from_hostname(&hostname);
+    SeatInfo {
+        seat_id,
+        hostname,
+        ip: cladm_win::netinfo::primary_ipv4()
+            .map(|i| i.to_string())
+            .unwrap_or_default(),
+        mac: cladm_win::netinfo::primary_mac(),
+        user: cladm_win::sys::user_name(),
+        os: cladm_win::sys::os_description(),
+        agent_version: env!("CARGO_PKG_VERSION").to_string(),
     }
 }
 

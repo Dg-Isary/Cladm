@@ -581,6 +581,42 @@ pub struct BrowseRecord {
     pub record_id: String,
 }
 
+/// 从主机名推导座位号：**从末尾往前取连续数字**，不足两位补零。
+///
+/// 末尾不是数字（纯字母 / 字母结尾）就直接用主机名。
+///
+/// | 主机名 | 座位号 | 说明 |
+/// |---|---|---|
+/// | `st01` / `st1` | `01` | 末尾数字，补零到两位 |
+/// | `PC5` | `05` | 同上 |
+/// | `st100` | `100` | 超过两位原样，不截断 |
+/// | `ISARY-5A3AC6` | `06` | 前面无论多长都只看末尾数字 |
+/// | `A3-05` | `05` | 教室号-座位号这种写法也行 |
+/// | `st` / `Master` | `st` / `Master` | 末尾不是数字：用整个主机名 |
+/// | `st01a` | `st01a` | 字母结尾：用主机名 |
+///
+/// 服务端（Hub 的座位号）与客户端（界面未连上服务时的本地兜底显示）共用这一份规则。
+pub fn seat_id_from_hostname(host: &str) -> String {
+    let h = host.trim();
+    if h.is_empty() {
+        return String::new();
+    }
+    // 从末尾往前收集连续数字。
+    let digits: String = h
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<Vec<char>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if digits.is_empty() {
+        return h.to_string(); // 末尾不是数字
+    }
+    let n: u64 = digits.parse().unwrap_or(0);
+    format!("{n:02}")
+}
+
 /// 座位号的自然排序键：末尾数字按**数值**比，没有数字的排在后面。
 ///
 /// 纯字符串排序会把 `01,02,…,09,10,11` 排成 `01,10,11,02`，
