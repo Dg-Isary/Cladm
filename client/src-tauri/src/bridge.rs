@@ -202,6 +202,16 @@ impl Bridge {
                     serde_json::json!({ "text": text, "timeoutSecs": timeout_secs }),
                 );
             }
+            ServiceToClient::LockScreen { on } => {
+                // 界面在用户会话，这里 LockWorkStation 才真的锁得掉。
+                // 服务在 session 0 调必然失败（以前就是这么坏的）。
+                if on {
+                    match cladm_win::sys::lock_workstation() {
+                        Ok(()) => tracing::info!("已按教师要求锁定工作站"),
+                        Err(e) => tracing::warn!("锁屏失败: {e}"),
+                    }
+                }
+            }
             ServiceToClient::DisplayName { name } => {
                 // 同样缓存：页面晚加载时靠快照补。
                 *self.last_name.lock().unwrap_or_else(|p| p.into_inner()) = Some(name.clone());

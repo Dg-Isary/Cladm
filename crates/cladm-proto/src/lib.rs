@@ -1300,6 +1300,12 @@ pub mod ipc {
         },
         /// 下课被取消：关掉全屏提示。
         DismissalCancelled { session_id: u64 },
+        /// 锁屏：由**界面进程**在用户会话里执行。
+        ///
+        /// 为什么必须界面来做：服务运行在 session 0，`LockWorkStation`
+        /// 只作用于调用者所在会话 —— 从服务调必然失败（以前还会顺手
+        /// 记一条 Tamper，看起来像"学生篡改"）。
+        LockScreen { on: bool },
         /// 点名提交被拒绝：重开弹窗，并说明原因。
         RollReject {
             session_id: u64,

@@ -320,15 +320,10 @@ fn handle_command(hub: &Arc<Hub>, cmd: Command) {
             crate::ipc::push_message(hub, &text, timeout_secs);
         }
         Command::LockScreen { on } => {
-            if on {
-                match cladm_win::sys::lock_workstation() {
-                    Ok(()) => tracing::info!("已锁定工作站"),
-                    Err(e) => hub.record(cladm_proto::Event::Tamper {
-                        what: "锁屏".into(),
-                        detail: e.to_string(),
-                    }),
-                }
-            }
+            // 服务在 session 0，`LockWorkStation` 只作用于调用者所在会话，
+            // 从服务直接调必然失败（还曾误记一条 Tamper —— 看起来像学生篡改）。
+            // 推给界面，它在用户会话里调。
+            crate::ipc::push_lock_screen(hub, on);
         }
         Command::Restart { delay_secs } => {
             hub.record(cladm_proto::Event::TeacherPower {

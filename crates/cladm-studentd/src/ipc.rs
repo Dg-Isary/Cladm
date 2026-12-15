@@ -111,8 +111,24 @@ pub fn connected_clients() -> usize {
     slots().lock().map(|v| v.len()).unwrap_or(0)
 }
 
+/// 教师端要求锁屏：交给**界面**在用户会话里执行。
+///
+/// 服务自己在 session 0，`LockWorkStation` 只作用于调用者所在会话，
+/// 从服务调必然失败（还会误记一条 Tamper，看起来像"学生篡改"）。
+pub fn push_lock_screen(_hub: &Arc<Hub>, on: bool) {
+    if connected_clients() == 0 {
+        tracing::warn!("锁屏命令无法执行：界面进程未连接（锁屏必须在用户会话里调用）");
+    } else {
+        tracing::info!("推送锁屏：on={on}");
+    }
+    broadcast(&ServerMsg::LockScreen { on });
+}
+
 /// 教师端要求弹窗。
 pub fn push_message(_hub: &Arc<Hub>, text: &str, timeout_secs: u32) {
+    if connected_clients() == 0 {
+        tracing::warn!("教师消息无法显示：界面进程未连接");
+    }
     broadcast(&ServerMsg::Message {
         text: text.to_string(),
         timeout_secs,
