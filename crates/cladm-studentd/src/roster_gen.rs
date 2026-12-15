@@ -38,16 +38,42 @@ fn source_binary(name: &str) -> Option<PathBuf> {
     }
 }
 
+/// 名册条目指纹是否与给定源二进制一致。
+fn entry_matches_source(e: &RosterEntry, src: &Path) -> bool {
+    matches!(
+        cladm_win::watchdog::fingerprint(src),
+        Some((size, crc)) if size == e.size && crc == e.crc32
+    )
+}
+
 /// 现有名册是否可直接沿用。
+///
+/// **升级后必须重建**：随机名副本是上一版 cladm-client.exe / cladm-guard.exe
+/// 拷出来的。以前这里只比对"副本 ↔ 名册里记录的指纹"（两边都是旧的，自然一致），
+/// 于是装了新版以后界面进程其实还是旧版 —— 例如 "Master" 仍被截成 "er"、
+/// 新加的诊断日志与轮询代码根本不存在。
+/// 这里额外要求：每份副本的指纹必须与**当前安装目录里的源二进制**一致。
 fn reusable(_paths: &Paths, r: &Roster) -> bool {
-    r.is_complete()
-        && r.entries.iter().all(|e| {
-            let p = e.path_buf();
-            p.exists() && std::path::Path::new(&e.backup).exists()
-        })
-        && r.entries
-            .iter()
-            .all(|e| cladm_win::watchdog::entry_matches(e))
+    if !r.is_complete() {
+        return false;
+    }
+    let Some(client) = source_binary(SRC_CLIENT) else {
+        return false;
+    };
+    let Some(guard) = source_binary(SRC_GUARD) else {
+        return false;
+    };
+    r.entries.iter().all(|e| {
+        let p = e.path_buf();
+        if !p.exists() || !std::path::Path::new(&e.backup).exists() {
+            return false;
+        }
+        if !cladm_win::watchdog::entry_matches(e) {
+            return false;
+        }
+        let src = if e.role == ROLE_OVERLAY { &client } else { &guard };
+        entry_matches_source(e, src)
+    })
 }
 
 /// 清掉上一轮生成的随机文件（尽力而为，失败不影响主流程）。
@@ -191,6 +217,31 @@ mod tests {
             3,
             "互锁必须是三个角色，缺一个就断链"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归：升级后源 exe 变了，旧随机名副本不能再被沿用。
+    #[test]
+    fn stale_copy_is_not_reused_after_source_changes() {
+        let dir = std::env::temp_dir().join(format!("cladm-rg-src-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join(SRC_CLIENT);
+        std::fs::write(&src, b"version-1").unwrap();
+        let (size, crc) = cladm_win::watchdog::fingerprint(&src).unwrap();
+        let e = RosterEntry {
+            role: ROLE_OVERLAY.into(),
+            file_name: "x.exe".into(),
+            path: String::new(),
+            args: String::new(),
+            backup: String::new(),
+            size,
+            crc32: crc,
+        };
+        assert!(entry_matches_source(&e, &src), "同一份源应匹配");
+        // 装上新版：源 exe 变了 → 旧条目必须算不匹配 → 名册重建（副本换新版）
+        std::fs::write(&src, b"version-2-longer").unwrap();
+        assert!(!entry_matches_source(&e, &src), "源变了就不能沿用旧副本");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
