@@ -135,6 +135,17 @@ fn handle_agent(ctx: Arc<Ctx>, stream: TcpStream) {
                         ctx.registry.touch(&seat_id, Some(hb));
                     }
                     Some(AgentMsg::Event { event }) => {
+                        // 卡键事件不在 is_alert() 里（按着不放是"提醒"不是"告警"），
+                        // 所以教师端收到时原来**一条日志都不留** —— 排查"学生端判定了
+                        // 但老师没看到"时分不清是没收到还是没显示。明确记一条。
+                        if let cladm_proto::Event::KeyStuck {
+                            key_name, held_ms, ..
+                        } = &event
+                        {
+                            tracing::info!(
+                                "[{seat_id}] 收到卡键事件：{key_name} 按住 {held_ms} ms（将入库）"
+                            );
+                        }
                         if event.is_alert() {
                             tracing::warn!("[{seat_id}] {}", event.summary());
                         }
