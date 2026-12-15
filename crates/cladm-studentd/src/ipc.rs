@@ -351,6 +351,13 @@ pub(crate) fn handle_client_msg(hub: &Arc<Hub>, msg: ClientMsg) -> bool {
             push_config(hub);
             false
         }
+        ClientMsg::RequestConfig => {
+            // 界面主动拉配置：直接回推一次当前座位号/IP/主机名/策略。
+            // 界面每几秒问一次，推丢了也能在下一次补上。
+            tracing::debug!("界面请求配置，回推一次");
+            push_config(hub);
+            false
+        }
         ClientMsg::KeyStuck {
             vk,
             key,
@@ -557,6 +564,59 @@ mod tests {
             }
             other => panic!("第一条消息应是 Config，实际: {other:?}"),
         }
+
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = cladm_win::pipe::connect(&name, 1, Duration::from_millis(100));
+        srv.join().ok();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 界面主动拉配置（RequestConfig）必须换来一份 Config。
+    ///
+    /// 真机 60 台只有 4 台显示机号/IP/主机名 —— 推送不可靠，改成界面
+    /// 每几秒拉一次。这里验证"拉"这一路是通的。
+    #[test]
+    fn request_config_replies_with_config() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let (hub, dir) = fixture("request-config");
+        let stop = Arc::new(AtomicBool::new(false));
+        let name = format!("cladm-reqcfg-{}", std::process::id());
+        let hub2 = hub.clone();
+        let stop2 = stop.clone();
+        let n = name.clone();
+        let srv = std::thread::spawn(move || {
+            cladm_win::pipe::serve(&n, stop2, move |conn| handle_conn(&hub2, conn));
+        });
+        std::thread::sleep(Duration::from_millis(300));
+
+        let mut c = cladm_win::pipe::connect(&name, 10, Duration::from_millis(100))
+            .expect("客户端应能连上");
+
+        // 先把接入时推的那条 Config（以及紧随的 DisplayName）读掉。
+        for _ in 0..8 {
+            let line = c.read_line().expect("读").expect("不应 EOF");
+            let msg: ServiceToClient = serde_json::from_str(&line).expect("可解析");
+            if matches!(msg, ServiceToClient::Config { .. }) {
+                break;
+            }
+        }
+
+        // 发请求：应再收到一份 Config。
+        let req = serde_json::to_string(&ClientToService::RequestConfig).unwrap();
+        c.write_line(&req).expect("发 RequestConfig");
+        let mut got = false;
+        for _ in 0..8 {
+            let line = c.read_line().expect("读").expect("不应 EOF");
+            let msg: ServiceToClient = serde_json::from_str(&line).expect("可解析");
+            if matches!(msg, ServiceToClient::Config { .. }) {
+                got = true;
+                break;
+            }
+        }
+        assert!(got, "RequestConfig 应换来一份 Config");
 
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = cladm_win::pipe::connect(&name, 1, Duration::from_millis(100));

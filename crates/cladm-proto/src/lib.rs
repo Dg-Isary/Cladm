@@ -1259,6 +1259,12 @@ pub mod ipc {
         },
         /// 学生关闭了点名弹窗但没有选择。
         RollDismiss { session_id: u64 },
+        /// 界面主动请求重新下发一次当前信息（座位号、IP、主机名、悬浮策略）。
+        ///
+        /// 为什么需要：真机 60 台里只有 4 台显示了机号/IP/主机名 ——
+        /// 服务端的「连上就推」不可靠（丢一次就永远 "--"）。
+        /// 界面每隔几秒拉一次，丢了下一次就补上，不依赖那一下推送。
+        RequestConfig,
         /// 界面正常退出前的告别，服务据此不再立刻重启。
         Bye,
     }
@@ -1407,6 +1413,24 @@ mod ipc_tests {
             }
             other => panic!("期望 KeyStuck，得到 {other:?}"),
         }
+    }
+
+    #[test]
+    fn request_config_roundtrips() {
+        // 界面轮询用：必须能序列化/反序列化，否则服务端解析失败 → 永不回推。
+        let s = encode(&ClientToService::RequestConfig);
+        let back: ClientToService = serde_json::from_str(&s).unwrap();
+        assert!(matches!(back, ClientToService::RequestConfig));
+        // 同一枚举里的其它变体不受影响。
+        let h = encode(&ClientToService::Hello {
+            pid: Some(1),
+            version: None,
+            session: None,
+        });
+        assert!(matches!(
+            serde_json::from_str::<ClientToService>(&h).unwrap(),
+            ClientToService::Hello { .. }
+        ));
     }
 
     #[test]

@@ -78,7 +78,39 @@ impl Bridge {
             .name("cladm-client-ipc".into())
             .spawn(move || inner.connect_loop())
             .ok();
+
+        // 主动拉取配置：服务端「连上就推」不可靠 —— 真机 60 台里只有 4 台
+        // 显示了机号/IP/主机名，说明那一下推送丢了就是永久 "--"。
+        // 没拿到配置时每 2 秒拉一次；拿到后每 20 秒刷新一次（IP 可能变）。
+        let poller = b.clone();
+        std::thread::Builder::new()
+            .name("cladm-client-cfgpoll".into())
+            .spawn(move || poller.config_poll_loop())
+            .ok();
+
         b
+    }
+
+    fn config_poll_loop(self: Arc<Self>) {
+        let mut ticks: u32 = 0;
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+            let online = *self
+                .connected
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if !online {
+                ticks = 0;
+                continue;
+            }
+            let got = GOT_CONFIG.load(std::sync::atomic::Ordering::Relaxed);
+            ticks += 1;
+            if got && ticks < 10 {
+                continue; // 拿到之后每 20 秒拉一次刷新
+            }
+            ticks = 0;
+            let _ = self.send_raw(&encode(&ClientToService::RequestConfig));
+        }
     }
 
     fn connect_loop(self: Arc<Self>) {
