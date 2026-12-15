@@ -59,7 +59,10 @@ fn register(writer: Arc<Mutex<File>>) -> u64 {
         .name(format!("cladm-ipc-w{id}"))
         .spawn(move || {
             while let Ok(line) = rx.recv() {
-                if pipe::write_shared(&writer, &line).is_err() {
+                // 写失败必须留痕：以前这里是静默 break —— 真机上
+                // "连上了却一直显示 --"时，分不清是没发出去还是没收到。
+                if let Err(e) = pipe::write_shared(&writer, &line) {
+                    tracing::warn!("IPC 写失败（连接 #{id}），停止向它推送: {e}");
                     break;
                 }
             }
@@ -93,13 +96,18 @@ pub fn broadcast(msg: &ServerMsg) {
         Err(p) => p.into_inner().iter().map(|s| (s.id, s.tx.clone())).collect(),
     };
     let mut dead = Vec::new();
+    let mut full = 0usize;
     for (id, tx) in targets {
         match tx.try_send(line.clone()) {
             Ok(()) => {}
             // 队列满：丢弃这一条。界面下一次收到 Config 会自我纠正。
-            Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+            Err(std::sync::mpsc::TrySendError::Full(_)) => full += 1,
             Err(std::sync::mpsc::TrySendError::Disconnected(_)) => dead.push(id),
         }
+    }
+    if full > 0 {
+        // 只在真的丢消息时说一声（正常情况下不会发生：一个连接 256 条缓冲）。
+        tracing::warn!("IPC 队列已满，丢弃 {full} 个客户端的这条消息");
     }
     for id in dead {
         unregister(id);
@@ -138,6 +146,9 @@ pub fn push_message(_hub: &Arc<Hub>, text: &str, timeout_secs: u32) {
 /// 推送当前的座位号、悬浮策略与显示姓名。
 pub fn push_config(hub: &Arc<Hub>) {
     let cfg = hub.config();
+    let n = connected_clients();
+    // 常规每 10 秒会推一次，用 debug 避免刷屏；连接建立时由 handle_conn 记 info。
+    tracing::debug!("推送配置：{n} 个连接，座位号 {}", hub.seat_info().seat_id);
     broadcast(&ServerMsg::Config {
         seat: hub.seat_info(),
         overlay: cfg.overlay,
@@ -273,7 +284,14 @@ pub(crate) fn handle_conn(hub: &Arc<Hub>, mut conn: pipe::Connection) {
     let started = std::time::Instant::now();
     tracing::info!("IPC 客户端接入（{id}），当前在线 {} 个", connected_clients());
     // 接入即推一次配置，界面不用等下一次策略变更。
+    //
+    // 这一条要留痕：真机出现"连上了却显示 --"时，靠它判断服务端到底有没有
+    // 把配置交出去（以及交给了几个连接）。
     push_config(hub);
+    tracing::info!(
+        "新连接 #{id} 的配置已入队（Config + DisplayName），当前在线 {} 个",
+        connected_clients()
+    );
 
     loop {
         match conn.read_line() {
@@ -326,6 +344,11 @@ pub(crate) fn handle_client_msg(hub: &Arc<Hub>, msg: ClientMsg) -> bool {
                 version.unwrap_or_default(),
                 session
             );
+            // 接入时已经推过一次配置（handle_conn）；这里收到 Hello 后再推一次。
+            //
+            // 真机日志出现过"连上了、Hello 也到了，但界面 6 秒内没收到配置"：
+            // 第一次推送若因管道瞬时问题丢了，这一次就是补偿机会。
+            push_config(hub);
             false
         }
         ClientMsg::KeyStuck {
@@ -495,6 +518,52 @@ mod tests {
     ///
     /// 用临时文件充当"写入端"，绕开命名管道的时序不确定性，但仍然走
     /// 真实的 `register` / 写线程 / `broadcast` 路径。
+    #[test]
+    fn client_receives_config_on_connect() {
+        // 复现真机：overlay 连上 IPC、发 Hello，服务端立刻 push_config。
+        // 界面必须能读到 Config —— 否则会显示 "--"（日志里正是
+        // "6 秒内未收到服务配置"）。
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let (hub, dir) = fixture("cfg-on-connect");
+        let stop = Arc::new(AtomicBool::new(false));
+        let name = format!("cladm-cfg-{}", std::process::id());
+        let hub2 = hub.clone();
+        let stop2 = stop.clone();
+        let n = name.clone();
+        let srv = std::thread::spawn(move || {
+            cladm_win::pipe::serve(&n, stop2, move |conn| handle_conn(&hub2, conn));
+        });
+        std::thread::sleep(Duration::from_millis(300));
+
+        let mut c = cladm_win::pipe::connect(&name, 10, Duration::from_millis(100))
+            .expect("客户端应能连上");
+        let hello = serde_json::to_string(&ClientToService::Hello {
+            pid: Some(1),
+            version: Some("test".into()),
+            session: None,
+        })
+        .unwrap();
+        c.write_line(&hello).expect("发 Hello");
+
+        // push_config 先发 Config，再发 DisplayName —— 第一条应该是 Config。
+        let line = c.read_line().expect("读一行").expect("不应 EOF");
+        let msg: ServiceToClient = serde_json::from_str(&line).expect("应是可解析的服务消息");
+        match msg {
+            ServiceToClient::Config { seat, .. } => {
+                assert!(!seat.seat_id.is_empty(), "Config 里应带座位号");
+            }
+            other => panic!("第一条消息应是 Config，实际: {other:?}"),
+        }
+
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = cladm_win::pipe::connect(&name, 1, Duration::from_millis(100));
+        srv.join().ok();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn push_rollcall_start_enqueues_message() {
         use std::sync::atomic::AtomicBool;

@@ -27,6 +27,8 @@ type Writer = Arc<Mutex<File>>;
 
 /// 是否已经收到过服务配置（诊断用）。
 static GOT_CONFIG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 解析失败只记一次（避免每行都刷）。
+static PARSE_FAIL_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub struct Bridge {
     app: AppHandle,
@@ -127,7 +129,13 @@ impl Bridge {
                                 match serde_json::from_str::<ServiceToClient>(&line) {
                                     Ok(msg) => self.handle(msg),
                                     Err(e) => {
-                                        tracing::debug!("无法解析服务消息: {e}；原文: {line}")
+                                        // 以前是 debug：真机上"连上了却一直显示 --"时
+                                        // 完全看不出是**解析失败**（新旧版本 proto 不一致、
+                                        // 或消息被截断）还是**根本没收到**。
+                                        // 只在第一次失败时记，避免每行都刷。
+                                        if !PARSE_FAIL_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                                            tracing::warn!("无法解析服务消息: {e}；原文前 200 字: {}", &line.chars().take(200).collect::<String>());
+                                        }
                                     }
                                 }
                             }
