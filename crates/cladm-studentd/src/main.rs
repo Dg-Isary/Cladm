@@ -79,6 +79,34 @@ struct Args {
     doctor: bool,
 }
 
+/// panic 也要留痕：把原因追加到 `<数据目录>/logs/panic.log`。
+///
+/// 为什么必须要有：服务是 Windows service，没有控制台/标准错误；而 release 又是
+/// `panic=abort`，任何线程 panic 都会直接终止整个进程 —— 日志里只剩"到某一行
+/// 就没了"，查不出崩溃原因，也不会被服务管理器自动拉起（真机 st46 就这样）。
+/// panic hook 在 abort 之前仍然会被调用，所以这里能写下最后一条线索。
+fn install_panic_hook(paths: &Paths) {
+    let log = paths.log_dir().join("panic.log");
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write as _;
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let msg = format!("{ms} panic: {info}\n");
+        if let Some(dir) = log.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)
+        {
+            let _ = f.write_all(msg.as_bytes());
+        }
+    }));
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
 
@@ -111,6 +139,7 @@ fn main() -> Result<()> {
         }
     };
     paths.ensure().ok();
+    install_panic_hook(&paths);
 
     // 管理类操作不需要完整日志栈，先做掉。
     if args.doctor {

@@ -32,5 +32,8 @@ cladm-win = { path = "crates/cladm-win" }
 opt-level = "s"
 lto = true
 codegen-units = 1
-panic = "abort"
+# 用 unwind（而不是 abort）：`spawn_subsystems` 里每个子系统线程都包了
+# catch_unwind —— panic=abort 时那层防护根本不起作用，任何一个子系统 panic
+# 都会把整个服务带走（且服务没有 stderr，日志突然断掉，看不出原因）。
+panic = "unwind"
 strip = true

@@ -18,13 +18,15 @@ use windows::Win32::System::Services::{
     SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
     SERVICE_ACCEPT_PRESHUTDOWN, SERVICE_ACCEPT_SESSIONCHANGE, SERVICE_ACCEPT_SHUTDOWN,
     SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION,
+    SERVICE_CONFIG_FAILURE_ACTIONS,
     SERVICE_CONTROL_CONTINUE, SERVICE_CONTROL_DEVICEEVENT, SERVICE_CONTROL_INTERROGATE,
     SERVICE_CONTROL_PAUSE, SERVICE_CONTROL_POWEREVENT,
     SERVICE_CONTROL_PRESHUTDOWN, SERVICE_CONTROL_SESSIONCHANGE, SERVICE_CONTROL_SHUTDOWN,
-    SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_RUNNING,
+    SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW,
+    SERVICE_RUNNING,
     SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE,
     SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
-    SC_MANAGER_ALL_ACCESS,
+    SC_ACTION, SC_ACTION_RESTART, SC_MANAGER_ALL_ACCESS,
 };
 
 /// SERVICE_ACCEPT_DEVICEEVENT：windows crate 的 Services 模块没导出它（只到 0x800）。
@@ -372,6 +374,39 @@ pub fn install(exe_path: &str, description: &str) -> Result<()> {
             svc,
             SERVICE_CONFIG_DESCRIPTION,
             Some(&sd as *const _ as *const c_void),
+        );
+
+        // 失败恢复动作：服务异常退出后由 SCM 自动拉起（5s / 15s / 60s）。
+        //
+        // 之前只设了 SERVICE_AUTO_START（开机自启），**没有失败恢复** ——
+        // 服务一旦 panic/被杀就彻底没了，SCM 不会重启它，学生机界面随之失联
+        // （st46 的日志：服务日志到某一行突然结束、之后没有"收到停止指令"，
+        //  而且没有人再把它拉起来）。
+        let mut actions = [
+            SC_ACTION {
+                Type: SC_ACTION_RESTART,
+                Delay: 5_000,
+            },
+            SC_ACTION {
+                Type: SC_ACTION_RESTART,
+                Delay: 15_000,
+            },
+            SC_ACTION {
+                Type: SC_ACTION_RESTART,
+                Delay: 60_000,
+            },
+        ];
+        let failure = SERVICE_FAILURE_ACTIONSW {
+            dwResetPeriod: 3600,
+            lpRebootMsg: PWSTR::null(),
+            lpCommand: PWSTR::null(),
+            cActions: actions.len() as u32,
+            lpsaActions: actions.as_mut_ptr(),
+        };
+        let _ = ChangeServiceConfig2W(
+            svc,
+            SERVICE_CONFIG_FAILURE_ACTIONS,
+            Some(&failure as *const _ as *const c_void),
         );
 
         let _ = CloseServiceHandle(svc);
