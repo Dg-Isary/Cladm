@@ -11,8 +11,10 @@ const el = {
 };
 
 function renderSeat(seat, shortId) {
-  // 两位机号是主体，完整主机名放提示
-  el.seat.textContent = shortId || seat?.seat_id || "--";
+  // 数字机号是主体（st60 → 60）；非数字名字（Master）整段显示，不截成 "er"
+  const label = shortId || seat?.seat_id || "--";
+  el.seat.textContent = label;
+  el.seat.classList.toggle("long", label.length > 2);
   if (seat?.seat_id) el.seat.title = seat.seat_id;
   el.dot.className = "dot " + (seat ? "ok" : "warn");
 }

@@ -66,6 +66,12 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
+/* 非数字机号（如主机名 Master）：整段显示，字号小一点，别撑出卡片 */
+.seat.long {
+  font-size: 26px;
+  letter-spacing: 0;
+}
+
 .dot {
   width: 9px;
   height: 9px;

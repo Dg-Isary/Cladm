@@ -521,6 +521,28 @@ mod tests {
         (Arc::new(hub), dir)
     }
 
+    /// 关掉测试里的管道服务线程。
+    ///
+    /// serve 线程只有在 `ConnectNamedPipe` 返回之后才会检查 stop —— 如果这一个
+    /// 瞬间它还没回到 ConnectNamedPipe，单次 connect 会失败，`join()` 就永远卡住
+    /// （并发跑测试时踩到过）。所以先置 stop，再**反复** connect 直到它退出。
+    fn stop_pipe_server(
+        name: &str,
+        stop: &Arc<std::sync::atomic::AtomicBool>,
+        srv: std::thread::JoinHandle<()>,
+    ) {
+        use std::sync::atomic::Ordering;
+        stop.store(true, Ordering::SeqCst);
+        for _ in 0..100 {
+            let _ = cladm_win::pipe::connect(name, 1, std::time::Duration::from_millis(20));
+            if srv.is_finished() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = srv.join();
+    }
+
     /// 教师下发点名 → 服务端把它排进 IPC 队列。
     ///
     /// 用临时文件充当"写入端"，绕开命名管道的时序不确定性，但仍然走
@@ -555,19 +577,22 @@ mod tests {
         .unwrap();
         c.write_line(&hello).expect("发 Hello");
 
-        // push_config 先发 Config，再发 DisplayName —— 第一条应该是 Config。
-        let line = c.read_line().expect("读一行").expect("不应 EOF");
-        let msg: ServiceToClient = serde_json::from_str(&line).expect("应是可解析的服务消息");
-        match msg {
-            ServiceToClient::Config { seat, .. } => {
-                assert!(!seat.seat_id.is_empty(), "Config 里应带座位号");
+        // push_config 先发 Config、再发 DisplayName；但测试并行跑时所有连接共享
+        // 同一个推送列表，别的测试的广播可能先到 —— 所以不要求"第一条"，只要
+        // 若干条内能读到 Config 即可。
+        let mut got = None;
+        for _ in 0..32 {
+            let line = c.read_line().expect("读一行").expect("不应 EOF");
+            let msg: ServiceToClient = serde_json::from_str(&line).expect("应是可解析的服务消息");
+            if let ServiceToClient::Config { seat, .. } = msg {
+                got = Some(seat.seat_id);
+                break;
             }
-            other => panic!("第一条消息应是 Config，实际: {other:?}"),
         }
+        let seat_id = got.expect("连接后应能读到 Config");
+        assert!(!seat_id.is_empty(), "Config 里应带座位号");
 
-        stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        let _ = cladm_win::pipe::connect(&name, 1, Duration::from_millis(100));
-        srv.join().ok();
+        stop_pipe_server(&name, &stop, srv);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -596,7 +621,7 @@ mod tests {
             .expect("客户端应能连上");
 
         // 先把接入时推的那条 Config（以及紧随的 DisplayName）读掉。
-        for _ in 0..8 {
+        for _ in 0..32 {
             let line = c.read_line().expect("读").expect("不应 EOF");
             let msg: ServiceToClient = serde_json::from_str(&line).expect("可解析");
             if matches!(msg, ServiceToClient::Config { .. }) {
@@ -608,7 +633,7 @@ mod tests {
         let req = serde_json::to_string(&ClientToService::RequestConfig).unwrap();
         c.write_line(&req).expect("发 RequestConfig");
         let mut got = false;
-        for _ in 0..8 {
+        for _ in 0..32 {
             let line = c.read_line().expect("读").expect("不应 EOF");
             let msg: ServiceToClient = serde_json::from_str(&line).expect("可解析");
             if matches!(msg, ServiceToClient::Config { .. }) {
@@ -618,9 +643,7 @@ mod tests {
         }
         assert!(got, "RequestConfig 应换来一份 Config");
 
-        stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        let _ = cladm_win::pipe::connect(&name, 1, Duration::from_millis(100));
-        srv.join().ok();
+        stop_pipe_server(&name, &stop, srv);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

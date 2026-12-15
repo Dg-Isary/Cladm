@@ -24,8 +24,11 @@ function setText(node, value, fallback = "—") {
 }
 
 function renderSeat(seat, shortId) {
-  // 大字显示两位机号（st60 → 60）；完整名字留在提示里
-  setText(el.seat, shortId || seat?.seat_id, "--");
+  // 大字显示机号：数字座位号取末两位（st60 → 60）；"Master" 这类没有数字的
+  // 显示完整名字（不能截成 "er"）。太长时缩小字号，别撑出卡片。
+  const label = shortId || seat?.seat_id || "";
+  setText(el.seat, label, "--");
+  el.seat.classList.toggle("long", label.length > 2);
   if (seat?.seat_id) el.seat.title = seat.seat_id;
   setText(el.ip, seat?.ip, "—");
   setText(el.hostname, seat?.hostname, "—");

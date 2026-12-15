@@ -516,11 +516,11 @@ impl Bridge {
     }
 }
 
-/// 机号的"两位短号"。
+/// 机号的"大字显示"。
 ///
-/// 老师的要求：屏幕上看的就是 **st60 → 60** 这种两位数字，字号最大；
-/// 姓名退成附属信息。规则是取结尾的数字串（最多两位），没有数字就取末两字符，
-/// 这样 st01/st60/jf03 都能得到可读的两位。
+/// 老师的要求：数字座位号显示 **st60 → 60** 这种两位数字，字号最大；
+/// 但**没有数字的名字（如主机名 Master）要原样显示，不能截成 er**。
+/// 规则：末段有数字就取最后两位数字；没有数字就返回整个 seat_id。
 pub fn short_seat_id(seat: &SeatInfo) -> String {
     let raw = if seat.seat_id.trim().is_empty() {
         seat.hostname.trim()
@@ -542,9 +542,8 @@ pub fn short_seat_id(seat: &SeatInfo) -> String {
         let n = digits.len();
         return digits[n.saturating_sub(2)..].to_string();
     }
-    let chars: Vec<char> = raw.chars().collect();
-    let n = chars.len();
-    chars[n.saturating_sub(2)..].iter().collect()
+    // 末尾不是数字（例如主机名 "Master"）：整段显示。
+    raw.to_string()
 }
 
 #[cfg(test)]
@@ -567,9 +566,18 @@ mod tests {
     }
 
     #[test]
-    fn short_id_falls_back_to_last_chars() {
-        assert_eq!(short_seat_id(&seat("abc")), "bc");
+    fn short_id_keeps_full_name_when_no_digits() {
+        // 主机名 Master 这类没有数字的：显示完整名字，不能截成 "er"。
+        assert_eq!(short_seat_id(&seat("Master")), "Master");
+        assert_eq!(short_seat_id(&seat("abc")), "abc");
         assert_eq!(short_seat_id(&seat("x")), "x");
         assert_eq!(short_seat_id(&seat("")), "--");
+        // seat_id 为空时退回 hostname，同样整段显示。
+        let s = SeatInfo {
+            seat_id: String::new(),
+            hostname: "Master".into(),
+            ..Default::default()
+        };
+        assert_eq!(short_seat_id(&s), "Master");
     }
 }

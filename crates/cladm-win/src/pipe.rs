@@ -7,8 +7,8 @@
 //! SYSTEM 与管理员，用户会话里的界面进程会连不上。
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
-use std::os::windows::io::FromRawHandle;
+use std::io::{Read, Write};
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -24,6 +24,7 @@ use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, NAMED_PIPE_MODE, PIPE_READMODE_BYTE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    PeekNamedPipe,
 };
 
 /// 允许 SYSTEM、管理员、Everyone 完全访问；远程客户端被 `PIPE_REJECT_REMOTE_CLIENTS` 拒绝。
@@ -82,23 +83,60 @@ fn security_attributes_from(
 /// 写入端是 `Arc<Mutex<File>>`：服务需要在别的线程主动推送（教师弹窗、
 /// 悬浮条策略、点名名单），而读取端被会话线程独占。
 pub struct Connection {
-    reader: BufReader<File>,
+    reader: File,
+    /// 已从管道读出、还没组成完整行的字节。
+    pending: Vec<u8>,
     writer: Arc<Mutex<File>>,
     label: String,
 }
 
 impl Connection {
     /// 读一行。对端关闭返回 `Ok(None)`。
+    ///
+    /// **不能用阻塞 `ReadFile`**：Windows 上同步管道有挂起读的时候，另一线程对
+    /// 同一管道实例的 `WriteFile` 会被卡住（服务端的读循环永远挂在读上，于是
+    /// "推配置"落到写线程里就不回来了 —— 真机表现为连上了却一直收不到配置）。
+    /// 这里改成 `PeekNamedPipe` + 短睡眠轮询：只有确认有数据才去读，绝不挂起。
     pub fn read_line(&mut self) -> Result<Option<String>> {
-        let mut line = String::new();
-        let n = self
-            .reader
-            .read_line(&mut line)
-            .with_context(|| format!("读取管道失败 ({})", self.label))?;
-        if n == 0 {
-            return Ok(None);
+        loop {
+            if let Some(pos) = self.pending.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = self.pending.drain(..=pos).collect();
+                return Ok(Some(
+                    String::from_utf8_lossy(&line)
+                        .trim_end_matches(['\r', '\n'])
+                        .to_string(),
+                ));
+            }
+            let mut avail: u32 = 0;
+            let peeked = unsafe {
+                PeekNamedPipe(
+                    HANDLE(self.reader.as_raw_handle()),
+                    None,
+                    0,
+                    None,
+                    Some(&mut avail),
+                    None,
+                )
+            };
+            if peeked.is_err() {
+                // 管道已关（对端退出/句柄失效）——按 EOF 处理。
+                return Ok(None);
+            }
+            if avail == 0 {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            }
+            let want = (avail as usize).min(4096);
+            let mut buf = [0u8; 4096];
+            let n = self
+                .reader
+                .read(&mut buf[..want])
+                .with_context(|| format!("读取管道失败 ({})", self.label))?;
+            if n == 0 {
+                return Ok(None);
+            }
+            self.pending.extend_from_slice(&buf[..n]);
         }
-        Ok(Some(line.trim_end_matches(['\r', '\n']).to_string()))
     }
 
     pub fn write_line(&mut self, s: &str) -> Result<()> {
@@ -118,8 +156,12 @@ impl Connection {
 /// 向任意共享写入端写一行。
 pub fn write_shared(writer: &Arc<Mutex<File>>, s: &str) -> Result<()> {
     let mut f = writer.lock().unwrap_or_else(|p| p.into_inner());
-    f.write_all(s.as_bytes())?;
-    f.write_all(b"\n")?;
+    // 一次性写出，避免"内容一次 + 换行一次"两次 WriteFile 之间的中间状态
+    // （测试里出现过第一次 479 字节写完、紧接着的 1 字节换行写永久阻塞）。
+    let mut buf = Vec::with_capacity(s.len() + 1);
+    buf.extend_from_slice(s.as_bytes());
+    buf.push(b'\n');
+    f.write_all(&buf)?;
     f.flush()?;
     Ok(())
 }
@@ -197,7 +239,8 @@ where
             continue;
         };
         let conn = Connection {
-            reader: BufReader::new(file),
+            reader: file,
+            pending: Vec::new(),
             writer: Arc::new(Mutex::new(writer)),
             label,
         };
@@ -218,7 +261,8 @@ pub fn connect(name: &str, attempts: u32, gap: Duration) -> Result<Connection> {
             Ok(file) => {
                 let writer = file.try_clone()?;
                 return Ok(Connection {
-                    reader: BufReader::new(file),
+                    reader: file,
+                    pending: Vec::new(),
                     writer: Arc::new(Mutex::new(writer)),
                     label: format!("client-{i}"),
                 });
@@ -382,6 +426,46 @@ mod tests {
         }
         unsafe {
             let _ = CloseHandle(handle);
+        }
+    }
+
+    /// 回归：handler 线程阻塞在 read_line 时，另一线程仍能往同一连接写一行。
+    ///
+    /// Windows 同步管道上，挂起的阻塞读会把同一管道实例的 WriteFile 卡死
+    /// （见 Connection::read_line 的说明）—— 服务端的读循环一直挂着，推送就发不出去。
+    #[test]
+    fn concurrent_read_write_does_not_block() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        for round in 0..50u32 {
+            let name = format!("cladm-rw-{}-{round}", std::process::id());
+            let stop = Arc::new(AtomicBool::new(false));
+            let (ns, ss) = (name.clone(), stop.clone());
+            let srv = std::thread::spawn(move || {
+                serve(&ns, ss, |mut conn| {
+                    let w = conn.writer();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(10));
+                        let _ = write_shared(&w, &"x".repeat(479));
+                    });
+                    let _ = conn.read_line();
+                });
+            });
+            std::thread::sleep(Duration::from_millis(30));
+            let mut c = connect(&name, 10, Duration::from_millis(50)).expect("connect");
+            let got = c.read_line().expect("read").expect("not eof");
+            assert_eq!(got.len(), 479, "round {round}");
+            stop.store(true, Ordering::SeqCst);
+            for _ in 0..50 {
+                let _ = connect(&name, 1, Duration::from_millis(10));
+                if srv.is_finished() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = srv.join();
         }
     }
 }
