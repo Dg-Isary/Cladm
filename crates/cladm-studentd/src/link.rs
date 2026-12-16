@@ -328,7 +328,11 @@ fn handle_command(hub: &Arc<Hub>, cmd: Command) {
             // 机器马上要重启：让互锁三进程先停，别在关机过程中反复拉起界面
             // （日志里那串"悬浮界面被重启第 2/3/4 次"就是这么来的）。
             let _ = cladm_win::sys::set_stop_all(&hub.paths.root, true);
-            let _ = cladm_win::sys::power_action(true, delay_secs);
+            if let Err(e) = cladm_win::sys::power_action(true, delay_secs) {
+                tracing::warn!("教师远程重启失败: {e}");
+                // 没关成就把标记撤掉，别让界面/互锁永远不再被拉起。
+                let _ = cladm_win::sys::set_stop_all(&hub.paths.root, false);
+            }
         }
         Command::Shutdown { delay_secs } => {
             hub.record(cladm_proto::Event::TeacherPower {
@@ -336,7 +340,10 @@ fn handle_command(hub: &Arc<Hub>, cmd: Command) {
                 delay_secs,
             });
             let _ = cladm_win::sys::set_stop_all(&hub.paths.root, true);
-            let _ = cladm_win::sys::power_action(false, delay_secs);
+            if let Err(e) = cladm_win::sys::power_action(false, delay_secs) {
+                tracing::warn!("教师远程关机失败: {e}");
+                let _ = cladm_win::sys::set_stop_all(&hub.paths.root, false);
+            }
         }
         Command::HealthCheck { entries } => {
             let hub2 = hub.clone();

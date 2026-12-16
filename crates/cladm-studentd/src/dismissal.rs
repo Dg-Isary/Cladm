@@ -113,7 +113,7 @@ fn run(hub: Arc<Hub>, plan: DismissPlan, cancel: Arc<AtomicBool>) {
         err: None,
     });
 
-    let result = power(plan.mode);
+    let result = fire_power(&hub, plan.mode);
     match &result {
         Ok(method) => {
             tracing::info!("{}已下达（{method}）", plan.mode.label());
@@ -130,6 +130,21 @@ fn run(hub: Arc<Hub>, plan: DismissPlan, cancel: Arc<AtomicBool>) {
             });
         }
     }
+}
+
+/// 执行电源动作：先立全局停止标记，再关机/重启；
+/// 没关成就把标记撤掉（否则 supervisor 会一直不再拉起界面，等于界面失联）。
+///
+/// 标记的作用：supervisor 看到它就不再拉起界面/看门进程，互锁的三进程也会自行退出 ——
+/// 否则关机过程中界面进程被系统结束，服务那 1.5 秒一轮的检查会把它重新拉起来，
+/// 连记好几条「悬浮界面被重启第 N 次」（tamper 误报）。
+fn fire_power(hub: &Arc<Hub>, mode: DismissMode) -> anyhow::Result<&'static str> {
+    let _ = cladm_win::sys::set_stop_all(&hub.paths.root, true);
+    let r = power(mode);
+    if r.is_err() {
+        let _ = cladm_win::sys::set_stop_all(&hub.paths.root, false);
+    }
+    r
 }
 
 /// 真正执行关机/重启。
@@ -296,6 +311,22 @@ mod tests {
     fn cancelling_unknown_session_is_noop() {
         let (hub, dir) = fixture("unknown");
         assert!(!cancel(&hub, 999, "test"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 执行电源动作前必须先立全局停止标记：supervisor 看到它就不会在关机过程中
+    /// 反复拉起界面（那会记一串「悬浮界面被重启第 N 次」tamper 误报）。
+    /// 测试里 `power()` 是 dry-run（总是 Ok），标记应保持为已立状态。
+    #[test]
+    fn firing_power_sets_stop_all_flag() {
+        let (hub, dir) = fixture("stopall");
+        assert!(!cladm_win::sys::stop_all_requested(&hub.paths.root));
+        let r = fire_power(&hub, DismissMode::Restart);
+        assert!(r.is_ok(), "测试替身应返回 Ok: {r:?}");
+        assert!(
+            cladm_win::sys::stop_all_requested(&hub.paths.root),
+            "fail 后要立 stop-all，supervisor 才不会再拉界面"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

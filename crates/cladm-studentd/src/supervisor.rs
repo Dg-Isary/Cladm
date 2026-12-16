@@ -85,8 +85,26 @@ pub fn run(hub: Arc<Hub>) {
     let mut next_roster_attempt = Instant::now();
     // 降级只提示一次，避免每轮刷屏。
     let mut degraded_logged = false;
+    // 全局停止只提示一次。
+    let mut stopping_logged = false;
 
     while !hub.stop.load(Ordering::SeqCst) {
+        // 全局停止中（教师远程重启/关机、下课关机/重启、服务停止）：**不拉起任何同伴**。
+        //
+        // 以前这里不看 stop-all：关机流程一开始界面进程被系统结束，这一轮检查
+        // 看到"不在运行"，就立刻把它拉起来并记一条 `ClientRestarted`
+        // （日志里成串的「悬浮界面被重启第 2/3/4 次」、tamper 误报）。
+        // 线程不退出：电源动作万一失败、标记被撤回，还能接着管。
+        if cladm_win::sys::stop_all_requested(&hub.paths.root) {
+            if !stopping_logged {
+                stopping_logged = true;
+                tracing::info!("检测到全局停止标记：暂停拉起悬浮界面/互锁进程");
+            }
+            std::thread::sleep(Duration::from_millis(1500));
+            continue;
+        }
+        stopping_logged = false;
+
         // 名册不全就一直重试；失败时走降级模式，至少保证界面在。
         let need_roster = roster
             .as_ref()

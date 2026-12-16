@@ -20,7 +20,18 @@ use crate::hub::Hub;
 /// 累计"被杀"的统计窗口。
 const TAMPER_WINDOW: Duration = Duration::from_secs(600);
 
+/// 开机宽限：服务随系统启动时，极域常常还没被登录脚本/自启拉起。
+/// 这段时间里只探测、不判"消失"、不拉起 —— 否则每台机器一开机
+/// 就会报一条 `eclass_missing`（看起来像学生杀了极域）并多余地重复拉起一次。
+const STARTUP_GRACE: Duration = Duration::from_secs(60);
+
+/// 启动宽限是否已过（纯函数，便于单测）。
+fn boot_grace_over(elapsed: Duration) -> bool {
+    elapsed >= STARTUP_GRACE
+}
+
 pub fn run(hub: Arc<Hub>) {
+    let started = Instant::now();
     let mut misses: u32 = 0;
     let mut missing_since: Option<Instant> = None;
     let mut missing_reported = false;
@@ -72,6 +83,15 @@ pub fn run(hub: Arc<Hub>) {
 
         let alive = cladm_win::process::is_running(&pol.process_name);
         hub.eclass_alive.store(alive, Ordering::Relaxed);
+
+        // 开机宽限内不判"消失"（也不计入迟滞次数）：极域还没被自启。
+        if !alive && !boot_grace_over(started.elapsed()) {
+            misses = 0;
+            missing_since = None;
+            missing_reported = false;
+            std::thread::sleep(Duration::from_millis(pol.poll_ms.max(500)));
+            continue;
+        }
 
         if alive {
             if misses > 0 {
@@ -213,5 +233,15 @@ mod tests {
     #[test]
     fn empty_config_is_an_error_not_a_panic() {
         assert!(launch_first_available(&[]).is_err());
+    }
+
+    /// 开机宽限：刚开机极域还没被自启拉起时，不应判"消失"（否则每台机器
+    /// 一开机就报一条 eclass_missing + 多余拉起一次）。宽限过后才正常判定。
+    #[test]
+    fn boot_grace_suppresses_post_boot_missing_alarm() {
+        assert!(!boot_grace_over(Duration::from_secs(0)));
+        assert!(!boot_grace_over(Duration::from_secs(30)));
+        assert!(boot_grace_over(Duration::from_secs(60)));
+        assert!(boot_grace_over(Duration::from_secs(90)));
     }
 }
