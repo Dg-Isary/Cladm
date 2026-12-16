@@ -180,20 +180,31 @@ html[data-textmode="rainbow"] .name,
 html[data-textmode="rainbow"] .meta {
   background-image: linear-gradient(
     90deg,
-    #ff5f6d,
-    #ffc371,
-    #f9f871,
-    #7ee787,
-    #4dd0e1,
-    #a78bfa,
-    #ff5f6d
+    #ff4d4d,
+    #ffa64d,
+    #ffff4d,
+    #a6ff4d,
+    #4dff4d,
+    #4dffa6,
+    #4dffff,
+    #4da6ff,
+    #4d4dff,
+    #a64dff,
+    #ff4dff,
+    #ff4da6,
+    #ff4d4d
   );
-  background-size: 300% 100%;
+  /* 平滑：整圈色相（0°→360° 每 30° 一个停靠点，首尾同色）铺满 2 倍宽，
+     滚动一个完整周期（2×容器宽）→ 任意时刻连续、循环处无缝（不再"断联"）。 */
+  background-size: 200% 100%;
+  background-repeat: repeat;
   -webkit-background-clip: text;
   background-clip: text;
   -webkit-text-fill-color: transparent;
   color: transparent;
-  -webkit-text-stroke: 0;
+  /* 炫彩也要 1px 黑描边，压在花哨壁纸上才看得清。 */
+  -webkit-text-stroke: 1px #000;
+  paint-order: stroke fill;
   text-shadow: none;
-  animation: cladm-rainbow 4s linear infinite;
+  animation: cladm-rainbow 3s linear infinite;
 }
