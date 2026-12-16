@@ -145,15 +145,16 @@ pub fn push_message(_hub: &Arc<Hub>, text: &str, timeout_secs: u32) {
 
 /// 推送当前的座位号、悬浮策略与显示姓名。
 pub fn push_config(hub: &Arc<Hub>) {
-    let cfg = hub.config();
-    let n = connected_clients();
-    // 常规每 10 秒会推一次，用 debug 避免刷屏；连接建立时由 handle_conn 记 info。
-    tracing::debug!("推送配置：{n} 个连接，座位号 {}", hub.seat_info().seat_id);
-    broadcast(&ServerMsg::Config {
-        seat: hub.seat_info(),
-        overlay: cfg.overlay,
-        key: cfg.key,
-    });
+        let cfg = hub.config();
+        let n = connected_clients();
+        // 常规每 10 秒会推一次，用 debug 避免刷屏；连接建立时由 handle_conn 记 info。
+        tracing::debug!("推送配置：{n} 个连接，座位号 {}", hub.seat_info().seat_id);
+        broadcast(&ServerMsg::Config {
+            seat: hub.seat_info(),
+            overlay: cfg.overlay,
+            key: cfg.key,
+            appearance: cfg.appearance,
+        });
     broadcast(&ServerMsg::DisplayName {
         name: hub.display_name(),
     });
@@ -535,6 +536,7 @@ mod tests {
             },
             overlay: OverlayPolicy::default(),
             key: cladm_proto::KeyPolicy::default(),
+            appearance: cladm_proto::AppearancePolicy::default(),
         };
         let s = serde_json::to_string(&msg).unwrap();
         assert!(s.contains("\"t\":\"config\""));

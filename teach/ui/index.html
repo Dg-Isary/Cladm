@@ -269,6 +269,32 @@
             <label class="row">垂直偏移 <input id="cfg-ov-y" type="number" value="8" /></label>
           </fieldset>
 
+          <fieldset>
+            <legend>信息条外观</legend>
+            <p class="hint">
+              文字颜色模式：深色（浅底）/ 浅色（深底或透明条）/ 固定颜色 / 炫彩（流动渐变）。
+              任务栏条背景保持透明；桌面信息条是浅色卡片底。
+            </p>
+            <label class="row">任务栏条
+              <select id="cfg-app-tb-mode">
+                <option value="dark">深色</option>
+                <option value="light">浅色</option>
+                <option value="fixed">固定颜色</option>
+                <option value="rainbow">炫彩</option>
+              </select>
+              <input id="cfg-app-tb-color" type="color" value="#ffffff" title="固定颜色" />
+            </label>
+            <label class="row">桌面信息条
+              <select id="cfg-app-ds-mode">
+                <option value="dark">深色</option>
+                <option value="light">浅色</option>
+                <option value="fixed">固定颜色</option>
+                <option value="rainbow">炫彩</option>
+              </select>
+              <input id="cfg-app-ds-color" type="color" value="#0f172a" title="固定颜色" />
+            </label>
+          </fieldset>
+
       <fieldset>
         <legend>点名</legend>
         <label class="row">姓名保留（小时） <input id="cfg-name-ttl" type="number" min="0" value="12" /></label>

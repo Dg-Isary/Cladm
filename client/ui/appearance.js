@@ -1,11 +1,10 @@
 // 信息条外观：文字颜色模式。
 //
-// 设置持久化在 <数据目录>/appearance.json，由 Rust 侧 appearance_get /
-// appearance_set 两个命令读写；保存后 Rust 会广播 appearance-changed 事件，
-// 任务栏条、桌面信息条收到事件后立即重绘。
+// **由教师端策略统一下发**：服务把 Config 推给界面（Rust bridge 缓存并广播
+// appearance-changed 事件）；页面加载时先用 overlay_state 里的快照补一次。
+// 前端只负责把 { taskbar:{mode,color}, desktop:{mode,color} } 套到 CSS 变量上。
 //
 // 模式：dark(深色) / light(浅色) / fixed(固定颜色) / rainbow(炫彩)
-// 任务栏条与桌面信息条各自独立保存。
 
 const CLADM_APPEARANCE = (() => {
   const MODES = ["dark", "light", "fixed", "rainbow"];
@@ -56,21 +55,5 @@ const CLADM_APPEARANCE = (() => {
     }
   }
 
-  async function load() {
-    try {
-      const raw = await window.__TAURI__?.core?.invoke("appearance_get");
-      return normalize(raw);
-    } catch (e) {
-      console.error("读取外观设置失败", e);
-      return defaults();
-    }
-  }
-
-  async function save(settings) {
-    const data = normalize(settings);
-    await window.__TAURI__?.core?.invoke("appearance_set", { value: data });
-    return data;
-  }
-
-  return { MODES, defaults, normalize, apply, load, save };
+  return { MODES, defaults, normalize, apply };
 })();

@@ -777,6 +777,10 @@ async function loadConfig() {
     $("cfg-name-ttl").value = c.name_ttl_hours ?? 12;
     $("cfg-ov-x").value = c.overlay?.offset_x ?? 12;
     $("cfg-ov-y").value = c.overlay?.offset_y ?? 8;
+    $("cfg-app-tb-mode").value = c.appearance?.taskbar?.mode ?? "light";
+    $("cfg-app-tb-color").value = c.appearance?.taskbar?.color ?? "#ffffff";
+    $("cfg-app-ds-mode").value = c.appearance?.desktop?.mode ?? "dark";
+    $("cfg-app-ds-color").value = c.appearance?.desktop?.color ?? "#0f172a";
 
     $("cfg-teacher").value = c.teacher_addr ?? "";
     $("cfg-rev").textContent = `当前策略 r${c.rev ?? 0}`;
@@ -814,6 +818,10 @@ async function saveConfig() {
   c.name_ttl_hours = Math.max(0, Number($("cfg-name-ttl").value) || 0);
   c.overlay.offset_x = Number($("cfg-ov-x").value) || 0;
   c.overlay.offset_y = Number($("cfg-ov-y").value) || 0;
+  c.appearance = {
+    taskbar: { mode: $("cfg-app-tb-mode").value, color: $("cfg-app-tb-color").value },
+    desktop: { mode: $("cfg-app-ds-mode").value, color: $("cfg-app-ds-color").value },
+  };
 
   c.teacher_addr = $("cfg-teacher").value.trim() || null;
 

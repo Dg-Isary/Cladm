@@ -78,6 +78,10 @@ function showNotice(text, timeoutSecs) {
     await event?.listen("teacher-message", (e) =>
       showNotice(e.payload?.text, e.payload?.timeoutSecs),
     );
+    // 教师端策略下发的信息条文字外观（深色/浅色/固定颜色/炫彩）
+    await event?.listen("appearance-changed", (e) => {
+      CLADM_APPEARANCE.apply("desktop", e.payload ?? {});
+    });
 
     // 服务可能在页面加载完之前就推过一次（那时监听还没注册，事件已丢失）。
     // 主动补拉一次，否则会一直显示 "--"。
@@ -86,20 +90,9 @@ function showNotice(text, timeoutSecs) {
       renderSeat(snap.seat ?? null, snap.shortId, !snap.local);
       renderHint(snap.overlay?.hint);
       if (snap.name !== undefined) renderName(snap.name);
+      if (snap.appearance) CLADM_APPEARANCE.apply("desktop", snap.appearance);
     }
   } catch (err) {
     console.error("桌面层订阅失败", err);
-  }
-})();
-
-// 文字颜色设置（深色 / 浅色 / 固定颜色 / 炫彩）。
-(async () => {
-  try {
-    CLADM_APPEARANCE.apply("desktop", await CLADM_APPEARANCE.load());
-    await event?.listen("appearance-changed", (e) => {
-      CLADM_APPEARANCE.apply("desktop", e.payload ?? {});
-    });
-  } catch (err) {
-    console.error("桌面信息条外观设置失败", err);
   }
 })();

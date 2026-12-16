@@ -115,6 +115,10 @@ fn overlay_state(app: tauri::AppHandle) -> Option<serde_json::Value> {
     if let (Some(name), Some(obj)) = (b.name_snapshot(), snap.as_object_mut()) {
         obj.insert("name".into(), serde_json::json!(name));
     }
+    // 信息条文字外观：教师端策略下发（联上服务后会更新这份快照）。
+    if let (Some(ap), Some(obj)) = (b.appearance_snapshot(), snap.as_object_mut()) {
+        obj.insert("appearance".into(), ap);
+    }
     Some(snap)
 }
 
@@ -366,32 +370,6 @@ fn cfg_open_data_dir() -> Result<String, String> {
     Ok(dir.to_string_lossy().to_string())
 }
 
-/// 信息条文字颜色设置（深色/浅色/固定颜色/炫彩）。
-///
-/// 存在 `<数据目录>/appearance.json`；没保存过就返回空对象，前端用默认值兜底。
-#[tauri::command]
-fn appearance_get() -> serde_json::Value {
-    let dir = data_dir();
-    std::fs::read_to_string(dir.join("appearance.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .unwrap_or_else(|| serde_json::json!({}))
-}
-
-/// 保存外观设置，并通知任务栏条 / 桌面信息条立即重绘。
-#[tauri::command]
-fn appearance_set(app: tauri::AppHandle, value: serde_json::Value) -> Result<(), String> {
-    let dir = data_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let path = dir.join("appearance.json");
-    let text = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?;
-    std::fs::write(&path, text).map_err(|e| e.to_string())?;
-
-    use tauri::Emitter;
-    let _ = app.emit("appearance-changed", value);
-    Ok(())
-}
-
 /// 往数据目录的 logs 里追加一条诊断。
 ///
 /// 为什么需要：真机上"界面起不来/闪一下就没了"时，窗口已经没了，
@@ -585,8 +563,6 @@ fn main() {
             cfg_service_install,
             cfg_service_start,
             cfg_open_data_dir,
-            appearance_get,
-            appearance_set
         ])
         .setup(move |app| {
             let handle = app.handle().clone();

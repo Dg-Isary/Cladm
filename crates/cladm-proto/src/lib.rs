@@ -929,6 +929,74 @@ impl Default for OverlayPolicy {
     }
 }
 
+/// 信息条文字颜色模式（教师端策略下发）。
+///
+/// `dark` / `light` / `fixed` / `rainbow` —— 与前端 appearance.js 的取值一一对应。
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TextColorMode {
+    /// 深色文字（浅底）
+    #[default]
+    Dark,
+    /// 浅色文字（深底或透明条）
+    Light,
+    /// 固定颜色（`color` 字段）
+    Fixed,
+    /// 炫彩（流动渐变）
+    Rainbow,
+}
+
+/// 一条信息条的文字外观。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct BarAppearance {
+    pub mode: TextColorMode,
+    /// `mode=Fixed` 时的颜色，`#RRGGBB`。
+    pub color: String,
+}
+
+impl Default for BarAppearance {
+    fn default() -> Self {
+        Self {
+            mode: TextColorMode::Dark,
+            color: "#0f172a".into(),
+        }
+    }
+}
+
+/// 两条信息条（任务栏条 / 桌面信息条）的文字外观策略。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct AppearancePolicy {
+    pub taskbar: BarAppearance,
+    pub desktop: BarAppearance,
+}
+
+impl Default for AppearancePolicy {
+    fn default() -> Self {
+        Self {
+            // 任务栏条是透明底（压在系统任务栏上）：默认浅色字 + 描边
+            taskbar: BarAppearance {
+                mode: TextColorMode::Light,
+                color: "#ffffff".into(),
+            },
+            // 桌面信息条是浅色卡片：默认深色字
+            desktop: BarAppearance::default(),
+        }
+    }
+}
+
+/// 颜色是否是 `#RGB` / `#RRGGBB` / `#RRGGBBAA`。
+fn valid_hex_color(s: &str) -> bool {
+    let t = s.trim();
+    match t.strip_prefix('#') {
+        Some(h) if h.len() == 3 || h.len() == 6 || h.len() == 8 => {
+            h.chars().all(|c| c.is_ascii_hexdigit())
+        }
+        _ => false,
+    }
+}
+
 /// 教师端下发给学生端的完整策略集合。
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct AgentConfig {
@@ -946,6 +1014,9 @@ pub struct AgentConfig {
     pub block: BlockPolicy,
     #[serde(default)]
     pub overlay: OverlayPolicy,
+    /// 信息条的文字颜色（教师端统一下发）。
+    #[serde(default)]
+    pub appearance: AppearancePolicy,
     /// spool 目录。学生机有还原时，这里应指向不受还原保护的分区。
     #[serde(default)]
     pub spool_dir: Option<String>,
@@ -979,9 +1050,10 @@ impl Default for AgentConfig {
             net: NetPolicy::default(),
             eclass: EclassPolicy::default(),
             key: KeyPolicy::default(),
-            block: BlockPolicy::default(),
-            overlay: OverlayPolicy::default(),
-            spool_dir: None,
+                block: BlockPolicy::default(),
+                overlay: OverlayPolicy::default(),
+                appearance: AppearancePolicy::default(),
+                spool_dir: None,
             teacher_addr: None,
             seat_id_override: None,
             name_ttl_hours: default_name_ttl_hours(),
@@ -1018,6 +1090,13 @@ impl AgentConfig {
         }
         if self.key.stuck_ms == 0 {
             self.key.stuck_ms = 3000;
+        }
+        // 外观：颜色不合法就退回该条的默认色（避免把乱码写进 CSS）
+        if !valid_hex_color(&self.appearance.taskbar.color) {
+            self.appearance.taskbar.color = "#ffffff".into();
+        }
+        if !valid_hex_color(&self.appearance.desktop.color) {
+            self.appearance.desktop.color = "#0f172a".into();
         }
         self
     }
@@ -1288,7 +1367,7 @@ pub enum ProtoError {
 /// 这些类型放在协议 crate 里，是为了让服务端和界面端用同一份定义 ——
 /// 两边各写一份迟早会漂移。
 pub mod ipc {
-    use super::{KeyPolicy, OverlayPolicy, SeatInfo};
+    use super::{AppearancePolicy, KeyPolicy, OverlayPolicy, SeatInfo};
     use serde::{Deserialize, Serialize};
 
     /// 管道名。服务端创建，界面端连接。
@@ -1367,6 +1446,9 @@ pub mod ipc {
             seat: SeatInfo,
             overlay: OverlayPolicy,
             key: KeyPolicy,
+            /// 信息条文字外观（教师端策略）。旧服务不带这个字段也能反序列化。
+            #[serde(default)]
+            appearance: AppearancePolicy,
         },
         /// 教师端弹窗。
         Message { text: String, timeout_secs: u32 },
@@ -1427,7 +1509,8 @@ pub mod ipc {
 mod ipc_tests {
     use super::ipc::*;
     use super::{
-        decode_line, encode_line, DismissMode, DismissPlan, Event, KeyPolicy, OverlayPolicy, SeatInfo,
+        decode_line, encode_line, AppearancePolicy, DismissMode, DismissPlan, Event, KeyPolicy,
+        OverlayPolicy, SeatInfo,
     };
 
     #[test]
@@ -1536,10 +1619,34 @@ mod ipc_tests {
             },
             overlay: OverlayPolicy::default(),
             key: KeyPolicy::default(),
+            appearance: AppearancePolicy::default(),
         };
         let s = encode(&m);
         assert!(s.contains("\"t\":\"config\""));
         assert!(s.contains("st09"));
+    }
+
+    /// 信息条外观：默认值、非法颜色兜底、以及给前端用的 snake_case 字段值。
+    #[test]
+    fn appearance_defaults_and_serialization() {
+        let c = super::AgentConfig::default();
+        assert_eq!(c.appearance.taskbar.mode, super::TextColorMode::Light);
+        assert_eq!(c.appearance.taskbar.color, "#ffffff");
+        assert_eq!(c.appearance.desktop.mode, super::TextColorMode::Dark);
+        assert_eq!(c.appearance.desktop.color, "#0f172a");
+
+        let mut bad = c.clone();
+        bad.appearance.taskbar.color = "red".into();
+        bad.appearance.desktop.color = "#12".into();
+        let fixed = bad.normalized();
+        assert_eq!(fixed.appearance.taskbar.color, "#ffffff", "非法颜色退回默认");
+        assert_eq!(fixed.appearance.desktop.color, "#0f172a");
+
+        // 前端 appearance.js 的 normalize 认的就是 dark/light/fixed/rainbow
+        let j = serde_json::to_value(&fixed.appearance).unwrap();
+        assert_eq!(j["taskbar"]["mode"], "light");
+        assert_eq!(j["desktop"]["mode"], "dark");
+        assert_eq!(j["taskbar"]["color"], "#ffffff");
     }
 
     #[test]

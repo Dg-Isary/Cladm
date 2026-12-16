@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cladm_proto::ipc::{encode, ClientToService, ServiceToClient};
-use cladm_proto::{DismissMode, KeyPolicy, OverlayPolicy, RollMode, SeatInfo};
+use cladm_proto::{AppearancePolicy, DismissMode, KeyPolicy, OverlayPolicy, RollMode, SeatInfo};
 
 /// 下课提示的当前状态（窗口晚于事件就绪时用来补状态）。
 #[derive(Clone, Debug, serde::Serialize)]
@@ -55,6 +55,8 @@ pub struct Bridge {
     last_overlay: Mutex<Option<serde_json::Value>>,
     /// 最后一次收到的姓名（`None` 表示明确清除）。
     last_name: Mutex<Option<Option<String>>>,
+    /// 最后一次收到的信息条文字外观（教师端策略）。
+    last_appearance: Mutex<Option<serde_json::Value>>,
 }
 
 impl Bridge {
@@ -68,6 +70,7 @@ impl Bridge {
             "seat": local,
             "shortId": short_seat_id(&local),
             "overlay": OverlayPolicy::default(),
+            "appearance": serde_json::to_value(AppearancePolicy::default()).unwrap_or(serde_json::Value::Null),
             "local": true,
         });
         let b = Arc::new(Self {
@@ -81,6 +84,7 @@ impl Bridge {
             focus_guard: Mutex::new(None),
             last_overlay: Mutex::new(Some(seeded)),
             last_name: Mutex::new(None),
+            last_appearance: Mutex::new(Some(serde_json::to_value(AppearancePolicy::default()).unwrap_or(serde_json::Value::Null))),
         });
 
         let inner = b.clone();
@@ -228,7 +232,12 @@ impl Bridge {
 
     fn handle(&self, msg: ServiceToClient) {
         match msg {
-            ServiceToClient::Config { seat, overlay, key } => {
+            ServiceToClient::Config {
+                seat,
+                overlay,
+                key,
+                appearance,
+            } => {
                 if !GOT_CONFIG.swap(true, std::sync::atomic::Ordering::Relaxed) {
                     crate::diag_global(&format!(
                         "收到服务配置：seat_id={} hostname={}",
@@ -241,6 +250,14 @@ impl Bridge {
                 *self.key_policy.lock().unwrap_or_else(|p| p.into_inner()) = key;
 
                 self.emit_overlay(&seat, &overlay);
+                // 信息条文字外观：教师端策略 → 广播给两个信息条窗口
+                if let Ok(ap) = serde_json::to_value(&appearance) {
+                    *self
+                        .last_appearance
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()) = Some(ap.clone());
+                    let _ = self.app.emit("appearance-changed", ap);
+                }
             }
             ServiceToClient::Message {
                 text,
@@ -523,6 +540,14 @@ impl Bridge {
     /// 当前缓存的姓名快照。
     pub fn name_snapshot(&self) -> Option<Option<String>> {
         self.last_name
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// 当前缓存的信息条外观快照（教师端策略下发；还没收到就是 None）。
+    pub fn appearance_snapshot(&self) -> Option<serde_json::Value> {
+        self.last_appearance
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()

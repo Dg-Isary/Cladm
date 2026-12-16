@@ -31,27 +31,19 @@ function renderName(name) {
       renderSeat(e.payload?.seat ?? null, e.payload?.shortId, !e.payload?.local);
     });
     await event?.listen("display-name", (e) => renderName(e.payload?.name));
+    // 教师端策略下发的信息条文字外观（深色/浅色/固定颜色/炫彩）
+    await event?.listen("appearance-changed", (e) => {
+      CLADM_APPEARANCE.apply("taskbar", e.payload ?? {});
+    });
 
     // 补拉：服务可能在页面加载完之前就推过，那时监听还没注册。
     const snap = await core?.invoke("overlay_state");
     if (snap) {
       renderSeat(snap.seat ?? null, snap.shortId, !snap.local);
       if (snap.name !== undefined) renderName(snap.name);
+      if (snap.appearance) CLADM_APPEARANCE.apply("taskbar", snap.appearance);
     }
   } catch (err) {
     console.error("任务栏条订阅失败", err);
-  }
-})();
-
-// 文字颜色设置（深色 / 浅色 / 固定颜色 / 炫彩）。
-// 保存后 Rust 广播 appearance-changed，所有信息条窗口一起刷新。
-(async () => {
-  try {
-    CLADM_APPEARANCE.apply("taskbar", await CLADM_APPEARANCE.load());
-    await event?.listen("appearance-changed", (e) => {
-      CLADM_APPEARANCE.apply("taskbar", e.payload ?? {});
-    });
-  } catch (err) {
-    console.error("任务栏条外观设置失败", err);
   }
 })();
