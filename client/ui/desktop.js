@@ -91,3 +91,15 @@ function showNotice(text, timeoutSecs) {
     console.error("桌面层订阅失败", err);
   }
 })();
+
+// 文字颜色设置（深色 / 浅色 / 固定颜色 / 炫彩）。
+(async () => {
+  try {
+    CLADM_APPEARANCE.apply("desktop", await CLADM_APPEARANCE.load());
+    await event?.listen("appearance-changed", (e) => {
+      CLADM_APPEARANCE.apply("desktop", e.payload ?? {});
+    });
+  } catch (err) {
+    console.error("桌面信息条外观设置失败", err);
+  }
+})();

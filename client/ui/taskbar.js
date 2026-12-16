@@ -42,3 +42,16 @@ function renderName(name) {
     console.error("任务栏条订阅失败", err);
   }
 })();
+
+// 文字颜色设置（深色 / 浅色 / 固定颜色 / 炫彩）。
+// 保存后 Rust 广播 appearance-changed，所有信息条窗口一起刷新。
+(async () => {
+  try {
+    CLADM_APPEARANCE.apply("taskbar", await CLADM_APPEARANCE.load());
+    await event?.listen("appearance-changed", (e) => {
+      CLADM_APPEARANCE.apply("taskbar", e.payload ?? {});
+    });
+  } catch (err) {
+    console.error("任务栏条外观设置失败", err);
+  }
+})();

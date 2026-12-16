@@ -97,3 +97,51 @@ body {
 .dot.warn {
   background: var(--warn);
 }
+
+/* ===== 文字颜色模式（由 appearance.js 写 data-textmode） ===== */
+
+/* 浅色文字：任务栏/壁纸底色深浅不定，补一圈细边保证能看清 */
+html[data-textmode="light"] .seat,
+html[data-textmode="light"] .name {
+  text-shadow:
+    1px 0 0 rgba(0, 0, 0, 0.75), -1px 0 0 rgba(0, 0, 0, 0.75),
+    0 1px 0 rgba(0, 0, 0, 0.75), 0 -1px 0 rgba(0, 0, 0, 0.75),
+    0 2px 4px rgba(0, 0, 0, 0.85);
+}
+
+@keyframes cladm-rainbow {
+  from {
+    background-position: 0% 50%;
+  }
+  to {
+    background-position: 200% 50%;
+  }
+}
+
+/* 炫彩：文字用流动渐变填充 */
+html[data-textmode="rainbow"] .seat,
+html[data-textmode="rainbow"] .name {
+  background-image: linear-gradient(
+    90deg,
+    #ff5f6d,
+    #ffc371,
+    #f9f871,
+    #7ee787,
+    #4dd0e1,
+    #a78bfa,
+    #ff5f6d
+  );
+  background-size: 300% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  color: transparent;
+  -webkit-text-stroke: 0;
+  text-shadow: none;
+  animation: cladm-rainbow 4s linear infinite;
+}
+
+html[data-textmode="rainbow"] .name:empty::after {
+  color: var(--dim);
+  -webkit-text-fill-color: var(--dim);
+}

@@ -14,7 +14,7 @@
         "title": "cladm 学生端配置",
         "url": "config.html",
         "width": 560,
-        "height": 660,
+        "height": 780,
         "resizable": true,
         "visible": false,
         "center": true
@@ -48,7 +48,6 @@
         "resizable": false,
         "focus": false,
         "shadow": false,
-        "windowEffects": { "effects": ["acrylic"] },
         "visible": true
       },
       {

@@ -131,3 +131,38 @@ async function loadService() {
 
 loadState();
 loadService();
+
+// ---- 信息条外观（文字颜色模式） ----
+const appEl = {
+  tbMode: document.getElementById("app-tb-mode"),
+  tbColor: document.getElementById("app-tb-color"),
+  dsMode: document.getElementById("app-ds-mode"),
+  dsColor: document.getElementById("app-ds-color"),
+  out: document.getElementById("appearance-out"),
+};
+
+async function loadAppearance() {
+  try {
+    const s = await CLADM_APPEARANCE.load();
+    appEl.tbMode.value = s.taskbar.mode;
+    appEl.tbColor.value = s.taskbar.color;
+    appEl.dsMode.value = s.desktop.mode;
+    appEl.dsColor.value = s.desktop.color;
+  } catch (e) {
+    say2(appEl.out, "读取外观失败: " + e, "bad");
+  }
+}
+
+document.getElementById("btn-appearance-save").addEventListener("click", async () => {
+  try {
+    const saved = await CLADM_APPEARANCE.save({
+      taskbar: { mode: appEl.tbMode.value, color: appEl.tbColor.value },
+      desktop: { mode: appEl.dsMode.value, color: appEl.dsColor.value },
+    });
+    say2(appEl.out, "已保存：" + JSON.stringify(saved), "ok");
+  } catch (e) {
+    say2(appEl.out, "保存失败: " + e, "bad");
+  }
+});
+
+loadAppearance();
