@@ -81,7 +81,7 @@ body {
 
 .name:empty::after {
   content: "未点名";
-  color: var(--dim);
+  color: var(--name-color);
 }
 
 .dot {

@@ -115,7 +115,7 @@ body {
 .name.pending {
   font-size: 13px;
   font-weight: 400;
-  color: var(--dim);
+  color: var(--name-color);
 }
 
 .meta {
