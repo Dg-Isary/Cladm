@@ -216,9 +216,9 @@ button.primary:active {
   border: 1px solid var(--line);
   border-radius: 12px;
   cursor: pointer;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  /* 姓名（含「已选，再点取消」提示）要完整显示：不截断，过长就换行 */
+  white-space: normal;
+  overflow-wrap: anywhere;
   transition: background 110ms ease, border-color 110ms ease, transform 60ms ease,
     box-shadow 110ms ease;
 }
