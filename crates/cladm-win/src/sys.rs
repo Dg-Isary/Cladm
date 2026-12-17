@@ -588,3 +588,31 @@ pub fn set_overlay_disabled(data_dir: &std::path::Path, off: bool) -> std::io::R
         Ok(())
     }
 }
+
+/// 本机本地时间（系统时区），用于教师端定时任务（"每天 17:30" 这类）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalTime {
+    pub year: u16,
+    pub month: u16,
+    pub day: u16,
+    /// 0 = 周日 … 6 = 周六
+    pub weekday: u16,
+    pub hour: u16,
+    pub minute: u16,
+    pub second: u16,
+}
+
+/// 读一次本机本地时间（`GetLocalTime`）。
+pub fn local_time() -> LocalTime {
+    use windows::Win32::System::SystemInformation::GetLocalTime;
+    let st = unsafe { GetLocalTime() };
+    LocalTime {
+        year: st.wYear,
+        month: st.wMonth,
+        day: st.wDay,
+        weekday: st.wDayOfWeek,
+        hour: st.wHour,
+        minute: st.wMinute,
+        second: st.wSecond,
+    }
+}

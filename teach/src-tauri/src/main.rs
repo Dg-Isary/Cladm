@@ -18,9 +18,9 @@ mod registry;
 mod server;
 mod store;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,
 };
 
@@ -28,7 +28,7 @@ use cladm_proto::{
     AgentConfig, Command, DismissMode, DismissPlan, Event, RollMode, TeacherMsg,
 };
 use serde_json::Value;
-use tauri::Manager;
+use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
 use crate::policy::Policy;
 use crate::registry::Registry;
@@ -41,13 +41,20 @@ struct AppState {
     registry: Arc<Registry>,
     policy: Arc<Policy>,
     listeners: Mutex<ListenerStatus>,
-    session_seq: AtomicU64,
+    /// 点名/下课场次序号（定时任务线程与命令共用）。
+    session_seq: Arc<AtomicU64>,
     /// 当前点名场次（与 server::Ctx 共享同一份，拒绝代点时要用）。
     roll: Arc<Mutex<server::RollSession>>,
     /// 与 Ctx 共享：改绑定 IP 立即生效，不用重启。
     advertise_ip: Arc<std::sync::RwLock<Option<String>>>,
     /// 班级名册：点名时直接选班级，不用每次手打一列名字。
     classes: Arc<Mutex<classes::ClassBook>>,
+    /// 教师端本机配置文件（teacher-settings.json）读-改-写的互斥。
+    settings_gate: Arc<Mutex<()>>,
+    /// 点名等待窗口的「自动确认」总开关（与配置文件同步）。
+    auto_confirm: Arc<AtomicBool>,
+    /// 定时任务（与配置文件同步，定时线程每秒看一次）。
+    timers: Arc<Mutex<Vec<settings::TimerTask>>>,
 }
 
 #[derive(Default, Clone, serde::Serialize)]
@@ -78,6 +85,34 @@ fn data_dir() -> PathBuf {
 
 fn st<T: serde::Serialize>(r: anyhow::Result<T>) -> Result<T, String> {
     r.map_err(|e| e.to_string())
+}
+
+/// 改教师端配置文件（teacher-settings.json）：读 → 改 → 写。
+fn edit_settings<T>(
+    gate: &Mutex<()>,
+    root: &Path,
+    f: impl FnOnce(&mut settings::TeacherSettings) -> T,
+) -> Result<T, String> {
+    let _g = gate.lock().unwrap_or_else(|p| p.into_inner());
+    let mut s = settings::load(root);
+    let out = f(&mut s);
+    settings::save(root, &s).map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+/// 取下一个场次号：**必须大于**数据库里已有的最大场次（教师端重启后内存计数从 0 开始，
+/// 而 roll_sessions / roll_roster / roll_claims 是持久化的 —— 不这样的话新场次号
+/// 会撞上上次运行留下的旧号，`latest_roll_session` 指向旧场次，待确认/名单/占用全对不上，
+/// 表现为「学生选了名字老师端看不到、确认报没有待确认的选择」）。
+fn next_seq(seq: &AtomicU64, latest_existing: u64) -> u64 {
+    let mut cur = seq.load(Ordering::SeqCst);
+    loop {
+        let next = cur.max(latest_existing) + 1;
+        match seq.compare_exchange(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return next,
+            Err(v) => cur = v,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -321,18 +356,22 @@ fn send_command(
 
 #[tauri::command]
 fn start_rollcall(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     names: Vec<String>,
     mode: RollMode,
     class_name: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    let session = state.session_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    // 场次号必须大于库里已有的最大场次（见 next_seq 的说明）。
+    let latest = st(state.store.latest_roll_session())?.unwrap_or(0);
+    let session = next_seq(&state.session_seq, latest);
     // 记下本场名单：拒绝代点时要用它算"剩余可选"。
     {
         let mut roll = state.roll.lock().unwrap_or_else(|p| p.into_inner());
         roll.session_id = session;
         roll.names = names.clone();
         roll.mode = mode;
+        roll.active = true;
     }
     // 登记场次（= 新的一次上机），并让所有学生端清空上一次锁定的姓名。
     if let Err(e) = state.store.start_roll_session(session) {
@@ -366,6 +405,8 @@ fn start_rollcall(
     } else {
         tracing::info!("点名场次 {session} 已下发到 {sent} 台");
     }
+    // 老师点「点名」→ 拉起「等待签到」窗口（学生一选中就亮起，显示座位号）。
+    show_roll_wait_window(&app);
     Ok(serde_json::json!({ "session": session, "sent": sent }))
 }
 
@@ -443,11 +484,196 @@ fn class_delete(state: tauri::State<'_, AppState>, name: String) -> Result<bool,
 }
 
 #[tauri::command]
-fn stop_rollcall(state: tauri::State<'_, AppState>, session_id: u64) -> Result<usize, String> {    Ok(state.registry.broadcast(&TeacherMsg::Command {
+fn stop_rollcall(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    session_id: u64,
+) -> Result<usize, String> {
+    {
+        let mut roll = state.roll.lock().unwrap_or_else(|p| p.into_inner());
+        if roll.session_id == session_id {
+            roll.active = false;
+        }
+    }
+    if let Some(w) = app.get_webview_window("rollwait") {
+        let _ = w.hide();
+    }
+    Ok(state.registry.broadcast(&TeacherMsg::Command {
         command: Command::StopRollCall { session_id },
     }))
 }
 
+/// 点名「等待签到」窗口：拉起（已存在就显示并置前）。
+fn show_roll_wait_window(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("rollwait") {
+        let _ = w.show();
+        let _ = w.set_focus();
+        return;
+    }
+    match WebviewWindowBuilder::new(app, "rollwait", WebviewUrl::App(PathBuf::from("rollwait.html")))
+        .title("点名 · 等待签到")
+        .inner_size(820.0, 640.0)
+        .min_inner_size(520.0, 360.0)
+        .build()
+    {
+        Ok(w) => {
+            let _ = w.set_focus();
+        }
+        Err(e) => {
+            tracing::warn!("打开等待签到窗口失败: {e}");
+        }
+    }
+}
+
+/// 等待签到窗口轮询的状态：名单 + 待确认（已选中、还没确认）+ 已签到。
+#[tauri::command]
+fn roll_wait_state(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let (roll_sid, active, mode) = {
+        let r = state.roll.lock().unwrap_or_else(|p| p.into_inner());
+        (r.session_id, r.active, r.mode)
+    };
+    let latest = st(state.store.latest_roll_session())?.unwrap_or(0);
+    let sid = if roll_sid != 0 { roll_sid } else { latest };
+    let roster = if sid != 0 {
+        st(state.store.roll_roster(sid))?
+    } else {
+        Vec::new()
+    };
+    let pending = if sid != 0 {
+        st(state.store.roll_pending(sid))?
+    } else {
+        Vec::new()
+    };
+    let signed = if sid != 0 {
+        st(state.store.roll_signed(sid))?
+    } else {
+        Vec::new()
+    };
+    let pending_json: Vec<Value> = pending
+        .iter()
+        .map(|(seat, name, ts)| serde_json::json!({ "seat": seat, "name": name, "ts": ts }))
+        .collect();
+    let signed_json: Vec<Value> = signed
+        .iter()
+        .map(|(name, seat, ts)| serde_json::json!({ "name": name, "seat": seat, "ts": ts }))
+        .collect();
+    Ok(serde_json::json!({
+        "sessionId": sid,
+        "active": active && sid == latest,
+        "mode": mode,
+        "autoConfirm": state.auto_confirm.load(Ordering::Relaxed),
+        "online": state.registry.online_ids().len(),
+        "roster": roster.iter().map(|(name, class)| serde_json::json!({ "name": name, "class": class })).collect::<Vec<_>>(),
+        "pending": pending_json,
+        "signed": signed_json,
+    }))
+}
+
+/// 等待签到窗口的「确认总开关」：一键确认全部待确认的选择。
+#[tauri::command]
+fn confirm_all_roll(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let sid = st(state.store.latest_roll_session())?.unwrap_or(0);
+    let pending = st(state.store.roll_pending(sid))?;
+    let mut confirmed = 0u32;
+    let mut failed: Vec<String> = Vec::new();
+    for (seat, _name, _ts) in pending {
+        match confirm_roll_impl(&state.store, &state.registry, &state.roll, &seat) {
+            Ok((_, true)) => confirmed += 1,
+            Ok((_, false)) => failed.push(seat),
+            Err(e) => failed.push(format!("{seat}: {e}")),
+        }
+    }
+    tracing::info!("一键确认全部：成功 {confirmed}，失败 {}", failed.len());
+    Ok(serde_json::json!({ "confirmed": confirmed, "failed": failed }))
+}
+
+/// 等待签到窗口的「自动确认」总开关（写配置文件 + 立即生效）。
+#[tauri::command]
+fn set_roll_auto_confirm(
+    state: tauri::State<'_, AppState>,
+    on: bool,
+) -> Result<serde_json::Value, String> {
+    edit_settings(&state.settings_gate, &state.root, |s| {
+        s.auto_confirm_roll = on;
+    })?;
+    state.auto_confirm.store(on, Ordering::SeqCst);
+    tracing::info!("点名自动确认总开关：{}", if on { "开" } else { "关" });
+    Ok(serde_json::json!({ "autoConfirm": on }))
+}
+
+/// 关掉「等待签到」窗口（稍后在座位页逐一确认）。
+#[tauri::command]
+fn hide_roll_wait(app: tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("rollwait") {
+        let _ = w.hide();
+    }
+}
+
+/// 当前生效场次里每个座位占着的姓名（座位 → 姓名）。
+#[tauri::command]
+fn seat_names(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let sid = st(state.store.latest_roll_session())?.unwrap_or(0);
+    let rows = if sid != 0 {
+        st(state.store.roll_signed(sid))?
+    } else {
+        Vec::new()
+    };
+    let mut map = serde_json::Map::new();
+    for (name, seat, _ts) in rows {
+        map.insert(seat, Value::String(name));
+    }
+    Ok(Value::Object(map))
+}
+
+/// 手动清除姓名（不用等下一次点名）：给这些座位下 AssignName{None}，
+/// 并把教师端占用表里该座位的名字删掉，同时清掉它的待确认选择。
+/// `seats` 为空 = 所有在线座位。
+#[tauri::command]
+fn clear_names(state: tauri::State<'_, AppState>, seats: Vec<String>) -> Result<usize, String> {
+    let targets = if seats.is_empty() {
+        state.registry.online_ids()
+    } else {
+        seats
+    };
+    let sid = st(state.store.latest_roll_session())?.unwrap_or(0);
+    let mut n = 0;
+    for seat in &targets {
+        if sid != 0 {
+            let _ = state.store.set_claim_for_seat(sid, seat, None);
+            let _ = state.store.clear_roll_pending(sid, seat);
+        }
+        if state.registry.send_to(
+            seat,
+            &TeacherMsg::Command {
+                command: Command::AssignName { name: None },
+            },
+        ) {
+            n += 1;
+        }
+    }
+    tracing::info!("手动清除姓名：{n} 台");
+    Ok(n)
+}
+
+/// 保存定时任务列表（整表覆盖写配置文件 + 更新定时线程的副本）。
+#[tauri::command]
+fn save_timers(
+    state: tauri::State<'_, AppState>,
+    timers: Vec<settings::TimerTask>,
+) -> Result<serde_json::Value, String> {
+    let saved = edit_settings(&state.settings_gate, &state.root, |s| {
+        s.timers = timers;
+        s.timers.clone()
+    })?;
+    let normalized = settings::TeacherSettings {
+        timers: saved,
+        ..Default::default()
+    }
+    .normalized()
+    .timers;
+    *state.timers.lock().unwrap_or_else(|p| p.into_inner()) = normalized.clone();
+    Ok(serde_json::json!({ "timers": normalized }))
+}
 /// 点名结果：已签到（姓名/班级/座位/时间）+ 未签到（应到但没人点）。
 /// `session_id` 不传 = 最近一场。
 #[tauri::command]
@@ -610,20 +836,21 @@ fn roll_pending(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, 
     Ok(serde_json::json!({ "sessionId": sid, "pending": pending }))
 }
 
-/// 老师确认某个座位的点名选择：占住名字 → 记 RollPicked → 通知学生端。
-#[tauri::command]
-fn confirm_roll(
-    state: tauri::State<'_, AppState>,
-    seat: String,
-) -> Result<serde_json::Value, String> {
-    let sid = st(state.store.latest_roll_session())?.unwrap_or(0);
-    let pending = st(state.store.roll_pending(sid))?;
-    let Some((_, name, _)) = pending.into_iter().find(|(s, _, _)| s == &seat) else {
+/// 确认某个座位的待确认选择（老师点确认 / 等待窗口的总开关 / 自动确认共用）。
+pub(crate) fn confirm_roll_impl(
+    store: &Store,
+    registry: &Registry,
+    roll: &Arc<Mutex<server::RollSession>>,
+    seat: &str,
+) -> Result<(String, bool), String> {
+    let sid = st(store.latest_roll_session())?.unwrap_or(0);
+    let pending = st(store.roll_pending(sid))?;
+    let Some((_, name, _)) = pending.into_iter().find(|(s, _, _)| s == seat) else {
         return Err("这个座位没有待确认的选择".into());
     };
-    let ok = st(state.store.try_claim(sid, &name, &seat))?;
-    let mode = state.roll.lock().unwrap_or_else(|p| p.into_inner()).mode;
-    st(state.store.clear_roll_pending(sid, &seat))?;
+    let ok = st(store.try_claim(sid, &name, seat))?;
+    let mode = roll.lock().unwrap_or_else(|p| p.into_inner()).mode;
+    st(store.clear_roll_pending(sid, seat))?;
 
     if ok {
         let ev = Event::RollPicked {
@@ -632,11 +859,11 @@ fn confirm_roll(
             mode,
             matched: true,
         };
-        if let Err(e) = state.store.insert_event(&seat, &ev) {
+        if let Err(e) = store.insert_event(seat, &ev) {
             tracing::warn!("写点名事件失败({seat}): {e}");
         }
-        state.registry.send_to(
-            &seat,
+        registry.send_to(
+            seat,
             &TeacherMsg::Command {
                 command: Command::ConfirmRollPick {
                     session_id: sid,
@@ -647,26 +874,26 @@ fn confirm_roll(
         tracing::info!("[{seat}] 点名「{name}」已确认");
     } else {
         // 名字被别的机器占住了：走原来的「代点被拒」流程。
-        let roster = st(state.store.roll_roster(sid))?;
-        let claimed = st(state.store.claimed_names(sid))?;
+        let roster = st(store.roll_roster(sid))?;
+        let claimed = st(store.claimed_names(sid))?;
         let remaining: Vec<String> = roster
             .into_iter()
             .map(|(n, _)| n)
             .filter(|n| !claimed.contains(n))
             .collect();
         let reason = format!("「{name}」已被其他同学选走");
-        if let Err(e) = state.store.insert_event(
-            &seat,
+        if let Err(e) = store.insert_event(
+            seat,
             &Event::RollConflict {
                 session_id: sid,
                 name: name.clone(),
-                by_seat: seat.clone(),
+                by_seat: seat.to_string(),
             },
         ) {
             tracing::warn!("写点名冲突事件失败({seat}): {e}");
         }
-        state.registry.send_to(
-            &seat,
+        registry.send_to(
+            seat,
             &TeacherMsg::Command {
                 command: Command::RollReject {
                     session_id: sid,
@@ -678,9 +905,18 @@ fn confirm_roll(
         );
         tracing::warn!("[{seat}] 点名「{name}」被拒：已被其他同学选走");
     }
-    Ok(serde_json::json!({ "ok": ok, "name": name }))
+    Ok((name, ok))
 }
 
+/// 老师确认某个座位的点名选择：占住名字 → 记 RollPicked → 通知学生端。
+#[tauri::command]
+fn confirm_roll(
+    state: tauri::State<'_, AppState>,
+    seat: String,
+) -> Result<serde_json::Value, String> {
+    let (name, ok) = confirm_roll_impl(&state.store, &state.registry, &state.roll, &seat)?;
+    Ok(serde_json::json!({ "ok": ok, "name": name }))
+}
 /// 老师退回某个座位的点名选择（学生可重选）。
 #[tauri::command]
 fn reject_roll(
@@ -739,9 +975,11 @@ fn assign_name(
 /// 为什么不是"一台接一台 12 秒"：61 台 × 12 秒 = 12 分钟，走廊会堵；
 /// 老师要的是"一分钟内分批走完" —— 所以这里按批次分组，批次起点均匀铺开
 /// 再加随机抖动，同一批的机器**同时**收到全屏提示。
-#[tauri::command]
-fn start_dismissal(
-    state: tauri::State<'_, AppState>,
+///
+/// 界面「开始下课」与「定时任务」共用这一份逻辑（定时任务用配置文件里的参数）。
+fn do_start_dismissal(
+    registry: &Registry,
+    seq: &AtomicU64,
     mode: DismissMode,
     window_secs: Option<u32>,
     batches: Option<u32>,
@@ -751,14 +989,14 @@ fn start_dismissal(
 ) -> Result<Value, String> {
     let mut ids = match seats {
         Some(list) if !list.is_empty() => list,
-        _ => state.registry.online_ids(),
+        _ => registry.online_ids(),
     };
     if ids.is_empty() {
         return Err("当前没有在线座位".into());
     }
     shuffle(&mut ids);
 
-    let session = state.session_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let session = seq.fetch_add(1, Ordering::SeqCst) + 1;
     let total = ids.len() as u32;
     let window_ms = u64::from(window_secs.unwrap_or(60).clamp(10, 600)) * 1000;
     let countdown_ms = u64::from(countdown_secs.unwrap_or(10).clamp(3, 120)) * 1000;
@@ -793,7 +1031,7 @@ fn start_dismissal(
         }
         .normalized();
         let at_ms = plan.fire_delay_ms();
-        if state.registry.send_to(
+        if registry.send_to(
             seat,
             &TeacherMsg::Command {
                 command: Command::StartDismissal { plan },
@@ -826,6 +1064,47 @@ fn start_dismissal(
     }))
 }
 
+
+/// 冒泡式下课（界面入口）：所填参数同时写进教师端配置文件
+/// （老师要求：下课关机/下课重启的内容要保存，下次对话框/定时任务沿用）。
+#[tauri::command]
+fn start_dismissal(
+    state: tauri::State<'_, AppState>,
+    mode: DismissMode,
+    window_secs: Option<u32>,
+    batches: Option<u32>,
+    countdown_secs: Option<u32>,
+    reason: Option<String>,
+    seats: Option<Vec<String>>,
+) -> Result<Value, String> {
+    let win = window_secs.unwrap_or(60).clamp(10, 600);
+    let bat = batches.unwrap_or(6).max(1);
+    let cd = countdown_secs.unwrap_or(10).clamp(3, 120);
+    let rs = reason.unwrap_or_else(|| "下课".into());
+    let res = do_start_dismissal(
+        &state.registry,
+        &state.session_seq,
+        mode,
+        Some(win),
+        Some(bat),
+        Some(cd),
+        Some(rs.clone()),
+        seats,
+    )?;
+    if let Err(e) = edit_settings(&state.settings_gate, &state.root, |s| {
+        let d = match mode {
+            DismissMode::Shutdown => &mut s.dismiss.shutdown,
+            DismissMode::Restart => &mut s.dismiss.restart,
+        };
+        d.window_secs = win;
+        d.batches = bat;
+        d.countdown_secs = cd;
+        d.reason = rs;
+    }) {
+        tracing::warn!("保存下课默认参数失败: {e}");
+    }
+    Ok(res)
+}
 /// 无符号随机数（不需要密码学质量，只要不可预测且均匀）。
 fn rand_below(n: u64) -> u64 {
     if n == 0 {
@@ -884,7 +1163,27 @@ fn get_settings(state: tauri::State<'_, AppState>) -> Value {
             })
         })
         .collect();
-    serde_json::json!({ "advertiseIp": s.advertise_ip, "localIps": ips })
+    let lt = cladm_win::sys::local_time();
+    let dm = |d: &settings::DismissDefaults| {
+        serde_json::json!({
+            "windowSecs": d.window_secs,
+            "batches": d.batches,
+            "countdownSecs": d.countdown_secs,
+            "reason": d.reason,
+        })
+    };
+    serde_json::json!({
+        "advertiseIp": s.advertise_ip,
+        "localIps": ips,
+        "dismiss": {
+            "shutdown": dm(&s.dismiss.shutdown),
+            "restart": dm(&s.dismiss.restart),
+        },
+        "autoConfirmRoll": s.auto_confirm_roll,
+        "timers": s.timers,
+        "now": format!("{:02}:{:02}", lt.hour, lt.minute),
+        "weekday": lt.weekday,
+    })
 }
 
 /// 设置绑定 IP。传空 = 不绑定（学端用回包源地址，多网卡自动适配）。
@@ -901,8 +1200,9 @@ fn apply_settings(
             return Err(format!("不是合法的 IPv4 地址：{ip}"));
         }
     }
-    settings::save(&state.root, &settings::TeacherSettings { advertise_ip: clean.clone() })
-        .map_err(|e| e.to_string())?;
+    edit_settings(&state.settings_gate, &state.root, |s| {
+        s.advertise_ip = clean.clone();
+    })?;
     *state
         .advertise_ip
         .write()
@@ -1012,6 +1312,7 @@ fn run_headless(root: PathBuf) {
         policy: policy.clone(),
         roll: Arc::new(Mutex::new(server::RollSession::default())),
         advertise_ip: Arc::new(std::sync::RwLock::new(settings::load(&root).advertise_ip)),
+        auto_confirm: Arc::new(AtomicBool::new(settings::load(&root).auto_confirm_roll)),
     });
 
     // 端口全部靠协商：不占用任何固定端口，实际端口写进发现应答告诉学生端。
@@ -1035,6 +1336,77 @@ fn run_headless(root: PathBuf) {
     // 常驻；Ctrl+C 结束。
     loop {
         std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+}
+
+/// 定时任务线程：每 5 秒看一次本机时间，命中「已启用 + 时间一致 + 星期匹配」的任务，
+/// 就按配置文件里该动作（下课关机/下课重启）的下课参数发起一次冒泡式下课。
+/// 同一分钟内只触发一次（按 id + 当天日期时间记）。
+fn spawn_timer_scheduler(
+    root: PathBuf,
+    registry: Arc<Registry>,
+    seq: Arc<AtomicU64>,
+    timers: Arc<Mutex<Vec<settings::TimerTask>>>,
+) {
+    let spawned = std::thread::Builder::new()
+        .name("cladm-teach-timers".into())
+        .spawn(move || {
+            let mut last_fired: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                let lt = cladm_win::sys::local_time();
+                let hm = format!("{:02}:{:02}", lt.hour, lt.minute);
+                let day = format!("{:04}-{:02}-{:02}", lt.year, lt.month, lt.day);
+                let weekday = lt.weekday;
+                let tasks = timers.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                for t in tasks {
+                    if !t.enabled || t.time != hm {
+                        continue;
+                    }
+                    if t.repeat == "weekdays" && (weekday == 0 || weekday == 6) {
+                        continue;
+                    }
+                    let key = format!("{day} {hm}");
+                    if last_fired.get(&t.id).map(|v| v == &key).unwrap_or(false) {
+                        continue;
+                    }
+                    last_fired.insert(t.id.clone(), key);
+                    let s = settings::load(&root);
+                    let (mode, d) = match t.mode.as_str() {
+                        "restart" => (DismissMode::Restart, &s.dismiss.restart),
+                        _ => (DismissMode::Shutdown, &s.dismiss.shutdown),
+                    };
+                    let reason = if t.reason.trim().is_empty() {
+                        d.reason.clone()
+                    } else {
+                        t.reason.clone()
+                    };
+                    match do_start_dismissal(
+                        &registry,
+                        &seq,
+                        mode,
+                        Some(d.window_secs),
+                        Some(d.batches),
+                        Some(d.countdown_secs),
+                        Some(reason),
+                        None,
+                    ) {
+                        Ok(v) => tracing::info!(
+                            "定时任务 {}（{}）已执行：{} 台已排队",
+                            t.time,
+                            t.mode,
+                            v["queued"]
+                        ),
+                        Err(e) => tracing::warn!("定时任务 {}（{}）执行失败: {e}", t.time, t.mode),
+                    }
+                }
+                // 历史记录只保留当天的（每天换 key 自然重新触发）。
+                last_fired.retain(|_, v| v.starts_with(&day));
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!("启动定时任务线程失败: {e}");
     }
 }
 
@@ -1218,6 +1590,13 @@ fn main() {
             roll_pending,
             confirm_roll,
             reject_roll,
+            roll_wait_state,
+            confirm_all_roll,
+            set_roll_auto_confirm,
+            hide_roll_wait,
+            seat_names,
+            clear_names,
+            save_timers,
             classes_list,
             class_names,
             class_save,
@@ -1235,11 +1614,21 @@ fn main() {
             db_diag
         ])
         .setup(move |app| {
+            let boot_settings = settings::load(&setup_root);
+            // 重启后场次号从库里已有的最大值续上，避免撞旧场次（见 next_seq）。
+            let boot_latest = setup_store
+                .latest_roll_session()
+                .ok()
+                .flatten()
+                .unwrap_or(0);
+            let session_seq = Arc::new(AtomicU64::new(boot_latest));
+            let auto_confirm = Arc::new(AtomicBool::new(boot_settings.auto_confirm_roll));
+            let timers = Arc::new(Mutex::new(boot_settings.timers.clone()));
             // 界面命令与服务器共用同一份点名场次状态。
             let roll = Arc::new(Mutex::new(server::RollSession::default()));
             // 绑定 IP：Ctx 与 AppState 共用同一把锁，界面改了立即生效。
             let ctx_advertise = Arc::new(std::sync::RwLock::new(
-                settings::load(&setup_root).advertise_ip,
+                boot_settings.advertise_ip.clone(),
             ));
             let ctx = Arc::new(server::Ctx {
                 store: setup_store.clone(),
@@ -1247,6 +1636,7 @@ fn main() {
                 policy: setup_policy.clone(),
                 roll: roll.clone(),
                 advertise_ip: ctx_advertise.clone(),
+                auto_confirm: auto_confirm.clone(),
             });
 
             let mut status = ListenerStatus::default();
@@ -1270,11 +1660,22 @@ fn main() {
                 registry: setup_registry.clone(),
                 policy: setup_policy.clone(),
                 listeners: Mutex::new(status),
-                session_seq: AtomicU64::new(0),
+                session_seq: session_seq.clone(),
                 roll,
                 advertise_ip: ctx_advertise,
                 classes: Arc::new(Mutex::new(classes::ClassBook::load(&setup_root))),
+                settings_gate: Arc::new(Mutex::new(())),
+                auto_confirm,
+                timers: timers.clone(),
             });
+
+            // 定时任务：每 5 秒看一次本机时间，到点按配置文件里的参数发起下课。
+            spawn_timer_scheduler(
+                setup_root.clone(),
+                setup_registry.clone(),
+                session_seq,
+                timers,
+            );
 
             // 把窗口拉起来（配置里 visible=true 时也会自动显示，这里只确保焦点）。
             if let Some(w) = app.get_webview_window("main") {
@@ -1307,4 +1708,48 @@ fn main() {
         })
         .run(tauri::generate_context!())
         .expect("启动教师端失败");
+}
+
+#[cfg(test)]
+mod roll_confirm_tests {
+    use super::*;
+
+    /// 确认的核心逻辑：占名、清 pending、记 RollPicked；再确认同座位应报错。
+    #[test]
+    fn confirm_impl_claims_and_clears_pending() {
+        let dir = std::env::temp_dir().join(format!("cladm-rct-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Store::open(&dir).unwrap());
+        let registry = Arc::new(Registry::new());
+        let roll = Arc::new(Mutex::new(server::RollSession::default()));
+        store.start_roll_session(5).unwrap();
+        store
+            .set_roll_roster(5, &[("张三".to_string(), "".to_string())])
+            .unwrap();
+        store.set_roll_pending(5, "03", "张三").unwrap();
+
+        let (name, ok) = confirm_roll_impl(&store, &registry, &roll, "03").unwrap();
+        assert!(ok, "没被占的名字应占成功");
+        assert_eq!(name, "张三");
+        assert!(
+            store.roll_pending(5).unwrap().is_empty(),
+            "确认后要清掉待确认"
+        );
+        assert_eq!(store.claim_of(5, "03").unwrap().as_deref(), Some("张三"));
+
+        let err = confirm_roll_impl(&store, &registry, &roll, "03").unwrap_err();
+        assert!(err.contains("没有待确认"), "再确认应报没有待确认: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 重启后首场点名不能撞上库里旧场次（否则 latest_roll_session 指向旧场次）。
+    #[test]
+    fn next_seq_never_collides_with_existing_sessions() {
+        let seq = AtomicU64::new(0);
+        assert_eq!(next_seq(&seq, 5), 6);
+        assert_eq!(next_seq(&seq, 5), 7);
+        assert_eq!(next_seq(&seq, 10), 11);
+        assert_eq!(next_seq(&seq, 0), 12);
+    }
 }

@@ -433,3 +433,15 @@ legend { padding: 0 6px; font-size: 12px; color: var(--accent); }
 .cls-main fieldset { margin: 0; }
 .cls-main textarea { width: 100%; }
 .cls-main .row { flex-wrap: wrap; }
+
+/* 浏览页「域名排行」：点一下按该域名筛选 */
+.side li { cursor: pointer; }
+.side li:hover { color: var(--accent); text-decoration: underline; }
+.side li.active { color: var(--accent); font-weight: 700; }
+
+/* 定时页 */
+.timer-add { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 4px 0 8px; }
+.timer-add label { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--dim); }
+.timer-add input[type="time"] { width: 110px; }
+.timer-add input:not([type="time"]) { width: 150px; }
+#tm-now { margin-right: auto; font-size: 12px; color: var(--dim); }

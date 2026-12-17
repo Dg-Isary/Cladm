@@ -212,10 +212,25 @@ async function refreshRollPending() {
 async function refreshSeats() {
   try {
     seatsCache = await invoke("seats");
+    fillSeatSelects();
     renderSeats();
     updateSelInfo();
   } catch (e) {
     console.error(e);
+  }
+}
+
+/// 座位筛选下拉：把当前全部座位（在线 + 离线档案）填进 #ev-seat / #br-seat。
+function fillSeatSelects() {
+  const ids = seatsCache.map((s) => s.seatId).filter(Boolean);
+  for (const id of ["ev-seat", "br-seat"]) {
+    const sel = $(id);
+    if (!sel) continue;
+    const cur = sel.value;
+    sel.innerHTML =
+      `<option value="">全部座位</option>` +
+      ids.map((s) => `<option value="${esc(s)}">${esc(s)}</option>`).join("");
+    if (cur && ids.includes(cur)) sel.value = cur;
   }
 }
 
@@ -236,22 +251,12 @@ async function refreshStats() {
   }
 }
 
-/// 从最近的点名事件里还原"座位 -> 姓名"，让座位卡显示学生名字。
+/// 座位 → 姓名：直接问教师端数据库里当前场次的占用表（比从事件摘要里猜可靠，
+/// 手动清除姓名后也会立刻反映）。
 async function refreshNames() {
   try {
-    const rows = await invoke("events", {
-      category: "rollcall",
-      hours: 24,
-      limit: 500,
-    });
-    const map = new Map();
-    // rows 是时间倒序，第一条即最新
-    for (const r of rows) {
-      if (map.has(r.seat)) continue;
-      const m = /「(.+?)」/.exec(r.summary || "");
-      if (m) map.set(r.seat, m[1]);
-    }
-    namesBySeat = map;
+    const map = await invoke("seat_names");
+    namesBySeat = new Map(Object.entries(map || {}));
   } catch (e) {
     console.error(e);
   }
@@ -363,11 +368,12 @@ async function refreshBrowse() {
       `<tr><td colspan="5" class="empty">没有匹配的浏览记录</td></tr>`;
 
     const top = await invoke("top_hosts", { hours, limit: 20 });
+    const curHost = $("br-host").value.trim();
     $("top-hosts").innerHTML =
       top
         .map(
           (h) =>
-            `<li>${esc(h.host)} <span class="n">${h.visits} 次 / ${h.seats} 台</span></li>`,
+            `<li class="${h.host === curHost ? "active" : ""}" data-host="${esc(h.host)}" title="点击按这个域名筛选浏览记录">${esc(h.host)} <span class="n">${h.visits} 次 / ${h.seats} 台</span></li>`,
         )
         .join("") || `<li class="n">暂无数据</li>`;
   } catch (e) {
@@ -670,29 +676,44 @@ function openRollcall() {
 }
 
 // ---- 下课（冒泡） ----
-function openDismiss(presetMode) {
+// 对话框里填的参数会保存到教师端配置文件（teacher-settings.json）：
+// 下次打开按「下课关机 / 下课重启」各自记住的值填回去；定时任务也用这份参数。
+async function openDismiss(presetMode) {
   const total = selected.size || seatsCache.filter((s) => s.online).length;
-  const startAct = presetMode === "restart" ? "重启" : "关机";
+  const mode = presetMode === "restart" ? "restart" : "shutdown";
+  let saved = null;
+  try {
+    saved = await invoke("get_settings");
+  } catch (e) {
+    console.warn("读取下课默认参数失败", e);
+  }
+  const d = (saved && saved.dismiss && saved.dismiss[mode]) || {
+    windowSecs: 60,
+    batches: 6,
+    countdownSecs: 10,
+    reason: "下课",
+  };
+  const startAct = mode === "restart" ? "重启" : "关机";
   openDialog(`
     <h2>下课：冒泡式${startAct}</h2>
     <p class="note">把 ${total} 台机器<b>分成若干批</b>撒在设定的时间内：
     同一批同时弹全屏提示，批次之间随机错开。执行者是系统服务，
-    学生结束界面也拦不住关机/重启。</p>
+    学生结束界面也拦不住关机/重启。参数保存在配置文件里，下次自动带出。</p>
     <div class="row">动作
       <select id="dm-mode">
         <option value="shutdown">关机</option>
         <option value="restart">重启</option>
       </select>
     </div>
-    <div class="row">总时长（秒） <input id="dm-window" type="number" min="10" max="600" value="60" /></div>
-    <div class="row">分几批 <input id="dm-batches" type="number" min="1" max="${Math.max(1, total)}" value="6" /></div>
-    <div class="row">单台倒计时（秒） <input id="dm-countdown" type="number" min="3" max="120" value="10" /></div>
-    <div class="row">提示文字 <input id="dm-reason" placeholder="下课" /></div>
+    <div class="row">总时长（秒） <input id="dm-window" type="number" min="10" max="600" value="${Number(d.windowSecs) || 60}" /></div>
+    <div class="row">分几批 <input id="dm-batches" type="number" min="1" max="${Math.max(1, total)}" value="${Math.max(1, Number(d.batches) || 6)}" /></div>
+    <div class="row">单台倒计时（秒） <input id="dm-countdown" type="number" min="3" max="120" value="${Number(d.countdownSecs) || 10}" /></div>
+    <div class="row">提示文字 <input id="dm-reason" placeholder="下课" value="${esc(d.reason || "下课")}" /></div>
     <p class="note" id="dm-preview"></p>
     ${dialogFoot("dlg-ok", "开始下课", true)}
   `);
   bindCancel();
-  if (presetMode) $("dm-mode").value = presetMode;
+  $("dm-mode").value = mode;
 
   const preview = () => {
     const win = Number($("dm-window").value) || 60;
@@ -913,6 +934,7 @@ $("tabs").addEventListener("click", (e) => {
     refreshRollcallReport();
   }
   if (activeTab === "classes") refreshClasses();
+  if (activeTab === "timers") refreshTimers();
   if (activeTab === "settings") {
     loadConfig();
     loadSettings();
@@ -934,6 +956,17 @@ $("btn-clear-sel").addEventListener("click", () => {
 
 $("btn-msg").addEventListener("click", openMessage);
 $("btn-restart").addEventListener("click", openRestart);
+$("btn-clear-name").addEventListener("click", async () => {
+  const seats = selSeats();
+  try {
+    const n = await invoke("clear_names", { seats });
+    await refreshNames();
+    renderSeats();
+    toast(seats.length ? `已清除 ${n} 台姓名` : `已清除全部在线 ${n} 台姓名`);
+  } catch (e) {
+    toast(`清除姓名失败: ${e}`, true);
+  }
+});
 $("btn-rollcall").addEventListener("click", openRollcall);
 $("btn-dismiss").addEventListener("click", () => openDismiss("shutdown"));
 $("btn-dismiss-restart").addEventListener("click", () => openDismiss("restart"));
@@ -984,6 +1017,13 @@ async function doExport(kind, hoursId) {
 
 $("at-export").addEventListener("click", () => doExport("attendance", "at-hours"));
 $("br-refresh").addEventListener("click", refreshBrowse);
+// 域名排行：点一个域名 → 直接填进「域名」筛选框并按它筛浏览记录。
+$("top-hosts").addEventListener("click", (e) => {
+  const li = e.target.closest("[data-host]");
+  if (!li) return;
+  $("br-host").value = li.dataset.host;
+  refreshBrowse();
+});
 $("ev-seat").addEventListener("keydown", (e) => e.key === "Enter" && refreshEvents());
 $("br-kw").addEventListener("keydown", (e) => e.key === "Enter" && refreshBrowse());
 
@@ -1173,6 +1213,87 @@ async function exportRollcall(kind) {
 $("rc-export-signed")?.addEventListener("click", () => exportRollcall("signed"));
 $("rc-export-missing")?.addEventListener("click", () => exportRollcall("missing"));
 
+// ---------------------------------------------------------------------------
+// 定时（定时下课关机 / 下课重启）
+// ---------------------------------------------------------------------------
+
+let timersCache = [];
+
+function renderTimers() {
+  const tbody = $("tm-table")?.querySelector("tbody");
+  if (!tbody) return;
+  tbody.innerHTML =
+    timersCache
+      .map(
+        (t, i) => `<tr>
+          <td class="mono">${esc(t.time)}</td>
+          <td>${t.mode === "restart" ? "下课重启" : "下课关机"}</td>
+          <td>${t.repeat === "weekdays" ? "工作日（周一~周五）" : "每天"}</td>
+          <td>${esc(t.reason || "下课")}</td>
+          <td><input type="checkbox" data-tm-enable="${i}" ${t.enabled ? "checked" : ""} /></td>
+          <td><button class="ghost mini" data-tm-del="${i}">删除</button></td>
+        </tr>`,
+      )
+      .join("") || `<tr><td colspan="6" class="empty">还没有定时任务</td></tr>`;
+}
+
+async function refreshTimers() {
+  try {
+    const s = await invoke("get_settings");
+    timersCache = (s.timers || []).slice();
+    const nowEl = $("tm-now");
+    if (nowEl) {
+      nowEl.textContent = `本机时间 ${s.now || "—"} · 定时任务 ${timersCache.length} 条` +
+        (s.autoConfirmRoll ? " · 点名自动确认：开" : "");
+    }
+    renderTimers();
+  } catch (e) {
+    toast(`读取定时任务失败: ${e}`, true);
+  }
+}
+
+async function saveTimers() {
+  try {
+    const r = await invoke("save_timers", { timers: timersCache });
+    timersCache = (r.timers || timersCache).slice();
+    renderTimers();
+    toast(`已保存 ${timersCache.length} 条定时任务`);
+  } catch (e) {
+    toast(`保存定时任务失败: ${e}`, true);
+  }
+}
+
+$("tm-add")?.addEventListener("click", async () => {
+  const time = $("tm-time").value.trim();
+  if (!/^\d{1,2}:\d{2}$/.test(time)) return toast("先选一个时间（HH:MM）", true);
+  timersCache.push({
+    id: "",
+    time,
+    mode: $("tm-mode").value,
+    repeat: $("tm-repeat").value,
+    enabled: true,
+    reason: $("tm-reason").value.trim(),
+  });
+  await saveTimers();
+  $("tm-reason").value = "";
+});
+
+$("tm-table")?.addEventListener("click", async (e) => {
+  const del = e.target.closest("[data-tm-del]");
+  if (!del) return;
+  timersCache.splice(Number(del.dataset.tmDel), 1);
+  await saveTimers();
+});
+
+$("tm-table")?.addEventListener("change", async (e) => {
+  const cb = e.target.closest("[data-tm-enable]");
+  if (!cb) return;
+  const i = Number(cb.dataset.tmEnable);
+  if (timersCache[i]) timersCache[i].enabled = cb.checked;
+  await saveTimers();
+});
+
+$("tm-refresh")?.addEventListener("click", refreshTimers);
 // 定时刷新：座位与统计每 3 秒，当前页表格每 6 秒。
 setInterval(async () => {
   await refreshRollPending();

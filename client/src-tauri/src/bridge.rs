@@ -394,6 +394,15 @@ impl Bridge {
                 // 退回 → 保留待办，界面回到可重选的状态。
                 if ok {
                     self.clear_pending_rollcall();
+                    // 老师确认后，学生端点名窗口**自动退出**：
+                    // 先让「已确认」提示显示一会儿，再把窗口藏起来（不再占着屏幕）。
+                    let app = self.app.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(1500));
+                        if let Some(w) = app.get_webview_window("rollcall") {
+                            let _ = w.hide();
+                        }
+                    });
                 }
                 let _ = self.app.emit(
                     "roll-confirm",

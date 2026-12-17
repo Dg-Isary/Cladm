@@ -1,0 +1,284 @@
+/* 教师端「等待签到」窗口（点名时拉起） */
+
+[hidden] {
+  display: none !important;
+}
+
+:root {
+  --bg: #f1f5f9;
+  --panel: #ffffff;
+  --line: rgba(15, 23, 42, 0.12);
+  --fg: #0f172a;
+  --dim: #64748b;
+  --accent: #2563eb;
+  --ok: #059669;
+  --warn: #d97706;
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body {
+  height: 100%;
+}
+
+body {
+  font-family: "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  color: var(--fg);
+  background: var(--bg);
+  user-select: none;
+  overflow: hidden;
+}
+
+.rw {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.rw-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+}
+
+.rw-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-right: auto;
+  min-width: 0;
+}
+
+.rw-title h1 {
+  font-size: 18px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.rw-sub {
+  font-size: 12px;
+  color: var(--dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rw-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--dim);
+  flex: 0 0 auto;
+}
+
+.rw-dot.live {
+  background: var(--ok);
+  box-shadow: 0 0 0 3px rgba(5, 150, 105, 0.18);
+}
+
+.rw-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.rw-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--fg);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 5px 10px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.rw-switch input {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+button {
+  font: inherit;
+  cursor: pointer;
+  border-radius: 8px;
+  padding: 7px 12px;
+  font-size: 13px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--dim);
+}
+
+button:hover {
+  color: var(--fg);
+}
+
+button.primary {
+  background: var(--accent);
+  color: #ffffff;
+  border-color: transparent;
+  font-weight: 600;
+}
+
+button.primary:hover {
+  color: #ffffff;
+  filter: brightness(1.06);
+}
+
+button.primary:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.rw-stats {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 8px 16px;
+  font-size: 12px;
+  color: var(--dim);
+}
+
+.rw-stats b {
+  color: var(--fg);
+}
+
+.rw-msg {
+  margin-left: auto;
+  color: var(--accent);
+}
+
+.rw-grid {
+  flex: 1;
+  overflow: auto;
+  padding: 6px 16px 16px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 8px;
+  align-content: start;
+}
+
+.rw-item {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px 10px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-height: 64px;
+  transition: background 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.rw-item .rw-name {
+  font-size: 17px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rw-item .rw-subline {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12px;
+  color: var(--dim);
+  gap: 6px;
+}
+
+.rw-item .rw-class {
+  color: var(--dim);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rw-item .rw-badge {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg);
+  color: var(--dim);
+  white-space: nowrap;
+}
+
+.rw-item .rw-seat {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 学生已选中、等老师确认：亮起 + 显示座位号 */
+.rw-item.pending {
+  border-color: var(--warn);
+  background: #fffbeb;
+  box-shadow:
+    0 0 0 2px rgba(217, 119, 6, 0.18),
+    0 6px 16px rgba(217, 119, 6, 0.15);
+  cursor: pointer;
+}
+
+.rw-item.pending:hover {
+  background: #fef3c7;
+}
+
+.rw-item.pending .rw-name {
+  color: #92400e;
+}
+
+.rw-item.pending .rw-seat {
+  color: #b45309;
+}
+
+.rw-item.pending .rw-badge {
+  background: #fde68a;
+  color: #92400e;
+}
+
+/* 已确认 / 已签到 */
+.rw-item.signed {
+  border-color: rgba(5, 150, 105, 0.5);
+  background: #ecfdf5;
+}
+
+.rw-item.signed .rw-name {
+  color: #065f46;
+}
+
+.rw-item.signed .rw-seat {
+  color: #047857;
+}
+
+.rw-item.signed .rw-badge {
+  background: #a7f3d0;
+  color: #065f46;
+}
+
+.rw-item.idle {
+  opacity: 0.72;
+}
+
+.rw-empty {
+  grid-column: 1 / -1;
+  text-align: center;
+  color: var(--dim);
+  padding: 40px 0;
+  font-size: 13px;
+}

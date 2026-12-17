@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" href="data:," />
+    <title>点名 · 等待签到</title>
+    <link rel="stylesheet" href="rollwait.css" />
+  </head>
+  <body>
+    <script src="harden.js"></script>
+    <div class="rw">
+      <header class="rw-head">
+        <div class="rw-title">
+          <span class="rw-dot" id="rw-dot"></span>
+          <h1 id="rw-title">等待签到</h1>
+          <span class="rw-sub" id="rw-sub"></span>
+        </div>
+        <div class="rw-actions">
+          <label class="rw-switch" title="打开：学生一选中自己名字就自动确认（总开关）；关闭：老师逐个点确认">
+            <input type="checkbox" id="rw-auto" />
+            <span>自动确认（总开关）</span>
+          </label>
+          <button id="rw-all" class="primary">一键确认全部 (<span id="rw-pending-n">0</span>)</button>
+          <button id="rw-close" class="ghost">关闭窗口</button>
+        </div>
+      </header>
+      <div class="rw-stats">
+        <span>已签到 <b id="rw-signed-n">0</b></span>
+        <span>待确认 <b id="rw-pend-n">0</b></span>
+        <span>应到 <b id="rw-total-n">0</b></span>
+        <span>在线 <b id="rw-online-n">0</b></span>
+        <span class="rw-msg" id="rw-msg"></span>
+      </div>
+      <main class="rw-grid" id="rw-grid"></main>
+    </div>
+    <script src="rollwait.js"></script>
+  </body>
+</html>

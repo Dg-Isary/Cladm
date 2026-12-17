@@ -29,6 +29,7 @@
       <button data-tab="browse">浏览</button>
       <button data-tab="attendance">上机记录</button>
       <button data-tab="classes">班级</button>
+      <button data-tab="timers">定时</button>
       <button data-tab="settings">策略</button>
     </nav>
 
@@ -46,6 +47,7 @@
           <button id="btn-msg" class="ghost">发消息</button>
           <button id="btn-lock" class="ghost">锁屏</button>
           <button id="btn-restart" class="ghost">重启</button>
+          <button id="btn-clear-name" class="ghost" title="清空所选座位当前显示的姓名（未选=全部在线）">清除姓名</button>
           <span class="sep"></span>
           <button id="btn-rollcall" class="primary">点名</button>
           <button id="btn-dismiss" class="warn">下课关机</button>
@@ -90,7 +92,7 @@
             <option value="168">最近 7 天</option>
             <option value="720">最近 30 天</option>
           </select>
-          <input id="ev-seat" placeholder="座位号（可空）" />
+          <select id="ev-seat"><option value="">全部座位</option></select>
           <button id="ev-refresh" class="ghost">刷新</button>
           <button id="ev-export" class="ghost">导出 CSV</button>
         </div>
@@ -108,7 +110,7 @@
       <!-- 浏览 -->
       <section id="tab-browse" class="tab">
         <div class="toolbar">
-          <input id="br-seat" placeholder="座位号" />
+          <select id="br-seat"><option value="">全部座位</option></select>
           <input id="br-host" placeholder="域名（精确）" />
           <input id="br-kw" placeholder="链接/标题关键词" />
           <select id="br-hours">
@@ -222,6 +224,51 @@
               </div>
             </fieldset>
           </div>
+        </div>
+      </section>
+
+      <!-- 定时 -->
+      <section id="tab-timers" class="tab">
+        <div class="toolbar">
+          <span class="note" id="tm-now">本机时间 —</span>
+          <button id="tm-refresh" class="ghost">刷新</button>
+        </div>
+        <div class="timer-add">
+          <label>时间 <input id="tm-time" type="time" value="17:30" /></label>
+          <label>动作
+            <select id="tm-mode">
+              <option value="shutdown">下课关机</option>
+              <option value="restart">下课重启</option>
+            </select>
+          </label>
+          <label>重复
+            <select id="tm-repeat">
+              <option value="daily">每天</option>
+              <option value="weekdays">工作日（周一~周五）</option>
+            </select>
+          </label>
+          <label>提示 <input id="tm-reason" placeholder="留空 = 下课" /></label>
+          <button id="tm-add" class="primary">添加定时</button>
+        </div>
+        <p class="hint">
+          到点自动按「下课关机 / 下课重启」对话框里最近一次填写的参数（总时长 / 批数 / 倒计时）
+          对所有在线座位发起冒泡式下课；任务和参数都保存在教师端配置文件
+          <code>teacher-settings.json</code>。
+        </p>
+        <div class="tablewrap">
+          <table id="tm-table">
+            <thead>
+              <tr>
+                <th style="width:90px">时间</th>
+                <th style="width:120px">动作</th>
+                <th style="width:150px">重复</th>
+                <th>提示</th>
+                <th style="width:70px">启用</th>
+                <th style="width:80px"></th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
         </div>
       </section>
 

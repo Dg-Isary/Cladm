@@ -7,6 +7,7 @@
 
 use std::io::{BufRead, BufReader};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,6 +27,8 @@ pub struct Ctx {
     /// 教师端绑定对外公布的 IP（多网卡时用）。`None` = 不绑定，
     /// 应答里报 `0.0.0.0`，让学生端用**回包源地址**（一定是能连通的那块网卡）。
     pub advertise_ip: Arc<std::sync::RwLock<Option<String>>>,
+    /// 点名等待窗口的「自动确认」总开关：开 = 学生一选中就自动确认。
+    pub auto_confirm: Arc<AtomicBool>,
 }
 
 /// 当前点名场次的状态。
@@ -34,6 +37,8 @@ pub struct RollSession {
     pub session_id: u64,
     pub names: Vec<String>,
     pub mode: cladm_proto::RollMode,
+    /// 点名是否还在进行（点「结束点名」/ 停掉后为 false）。
+    pub active: bool,
 }
 
 /// 启动学生端监听器，返回实际端口（传 0 时由系统分配，便于测试）。
@@ -171,6 +176,25 @@ fn handle_agent(ctx: Arc<Ctx>, stream: TcpStream) {
                                 tracing::info!(
                                     "[{seat_id}] 选中「{name}」等老师确认（场次 {session_id}）"
                                 );
+                                // 「自动确认」总开关开着：不用老师点，直接确认（占名 + 通知学生端）。
+                                if ctx.auto_confirm.load(Ordering::Relaxed) {
+                                    match crate::confirm_roll_impl(
+                                        &ctx.store,
+                                        &ctx.registry,
+                                        &ctx.roll,
+                                        &seat_id,
+                                    ) {
+                                        Ok((n, true)) => {
+                                            tracing::info!("[{seat_id}] 自动确认「{n}」");
+                                        }
+                                        Ok((n, false)) => {
+                                            tracing::warn!("[{seat_id}] 自动确认「{n}」失败：名字已被占");
+                                        }
+                                        Err(e) => {
+                                            tracing::warn!("[{seat_id}] 自动确认失败: {e}");
+                                        }
+                                    }
+                                }
                             }
                             cladm_proto::Event::RollUnselected { session_id } => {
                                 let _ = ctx.store.clear_roll_pending(*session_id, &seat_id);
@@ -354,6 +378,7 @@ mod tests {
                 policy,
                 roll: Arc::new(std::sync::Mutex::new(RollSession::default())),
                 advertise_ip: Arc::new(std::sync::RwLock::new(None)),
+                auto_confirm: Arc::new(AtomicBool::new(false)),
             }),
             dir,
         )
