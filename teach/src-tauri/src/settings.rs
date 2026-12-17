@@ -105,6 +105,9 @@ pub struct TimerTask {
     /// `daily` = 每天；`weekdays` = 工作日（周一~周五）。
     #[serde(default = "default_repeat")]
     pub repeat: String,
+    /// 学生机白名单（座位号）：留空 = 全部在线座位；填了 = 只对这些座位生效。
+    #[serde(default)]
+    pub seats: Vec<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     /// 提示文字；留空 = 用该动作的默认提示（下课）。
@@ -119,6 +122,7 @@ impl Default for TimerTask {
             time: default_timer_time(),
             mode: default_timer_mode(),
             repeat: default_repeat(),
+            seats: Vec::new(),
             enabled: true,
             reason: String::new(),
         }
@@ -146,11 +150,19 @@ impl TimerTask {
         let time = norm_time(&self.time)?;
         let mode = if self.mode == "restart" { "restart" } else { "shutdown" }.to_string();
         let repeat = if self.repeat == "weekdays" { "weekdays" } else { "daily" }.to_string();
+        let mut seats: Vec<String> = Vec::new();
+        for s in self.seats {
+            let s = s.trim().to_string();
+            if !s.is_empty() && !seats.contains(&s) {
+                seats.push(s);
+            }
+        }
         Some(Self {
             id: self.id.trim().to_string(),
             time,
             mode,
             repeat,
+            seats,
             enabled: self.enabled,
             reason: self.reason.trim().to_string(),
         })
@@ -274,7 +286,7 @@ mod tests {
         s.auto_confirm_roll = true;
         s.timers = vec![
             TimerTask { time: "17:30".into(), mode: "shutdown".into(), repeat: "daily".into(), enabled: true, ..Default::default() },
-            TimerTask { time: "21:05".into(), mode: "restart".into(), repeat: "weekdays".into(), enabled: false, reason: "晚自习".into(), ..Default::default() },
+            TimerTask { time: "21:05".into(), mode: "restart".into(), repeat: "weekdays".into(), enabled: false, reason: "晚自习".into(), seats: vec!["01".into(), "07".into()], ..Default::default() },
         ];
         save(&d, &s).unwrap();
         let got = load(&d);
@@ -288,6 +300,8 @@ mod tests {
         assert_eq!(got.timers[1].mode, "restart");
         assert_eq!(got.timers[1].repeat, "weekdays");
         assert!(!got.timers[1].enabled);
+        assert_eq!(got.timers[1].seats, vec!["01".to_string(), "07".to_string()]);
+        assert!(got.timers[0].seats.is_empty(), "没填白名单 = 全部在线");
         assert!(!got.timers[0].id.is_empty(), "没有 id 的定时项要补一个稳定 id");
         let _ = std::fs::remove_dir_all(&d);
     }

@@ -445,3 +445,11 @@ legend { padding: 0 6px; font-size: 12px; color: var(--accent); }
 .timer-add input[type="time"] { width: 110px; }
 .timer-add input:not([type="time"]) { width: 150px; }
 #tm-now { margin-right: auto; font-size: 12px; color: var(--dim); }
+
+/* 定时页：学生机白名单多选下拉 */
+.timer-add #tm-seats {
+  min-width: 220px;
+  min-height: 92px;
+  width: 220px;
+  vertical-align: top;
+}

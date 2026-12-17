@@ -213,6 +213,7 @@ async function refreshSeats() {
   try {
     seatsCache = await invoke("seats");
     fillSeatSelects();
+    fillTimerSeatOptions();
     renderSeats();
     updateSelInfo();
   } catch (e) {
@@ -1229,18 +1230,35 @@ function renderTimers() {
           <td class="mono">${esc(t.time)}</td>
           <td>${t.mode === "restart" ? "下课重启" : "下课关机"}</td>
           <td>${t.repeat === "weekdays" ? "工作日（周一~周五）" : "每天"}</td>
+          <td>${t.seats && t.seats.length ? t.seats.map(esc).join("、") : "全部在线"}</td>
           <td>${esc(t.reason || "下课")}</td>
           <td><input type="checkbox" data-tm-enable="${i}" ${t.enabled ? "checked" : ""} /></td>
           <td><button class="ghost mini" data-tm-del="${i}">删除</button></td>
         </tr>`,
       )
-      .join("") || `<tr><td colspan="6" class="empty">还没有定时任务</td></tr>`;
+      .join("") || `<tr><td colspan="7" class="empty">还没有定时任务</td></tr>`;
+}
+
+/// 定时页的「学生机白名单」多选下拉：列出全部座位（最近一次 refreshSeats 的档案）。
+function fillTimerSeatOptions() {
+  const sel = $("tm-seats");
+  if (!sel) return;
+  const picked = new Set([...sel.selectedOptions].map((o) => o.value));
+  const ids = seatsCache.map((s) => s.seatId).filter(Boolean);
+  sel.innerHTML = ids
+    .map((id) => {
+      const nm = namesBySeat.get(id);
+      return `<option value="${esc(id)}">${esc(id)}${nm ? " · " + esc(nm) : ""}</option>`;
+    })
+    .join("");
+  for (const o of sel.options) if (picked.has(o.value)) o.selected = true;
 }
 
 async function refreshTimers() {
   try {
     const s = await invoke("get_settings");
     timersCache = (s.timers || []).slice();
+    fillTimerSeatOptions();
     const nowEl = $("tm-now");
     if (nowEl) {
       nowEl.textContent = `本机时间 ${s.now || "—"} · 定时任务 ${timersCache.length} 条` +
@@ -1266,16 +1284,20 @@ async function saveTimers() {
 $("tm-add")?.addEventListener("click", async () => {
   const time = $("tm-time").value.trim();
   if (!/^\d{1,2}:\d{2}$/.test(time)) return toast("先选一个时间（HH:MM）", true);
+  const seatsSel = $("tm-seats");
+  const seats = seatsSel ? [...seatsSel.selectedOptions].map((o) => o.value) : [];
   timersCache.push({
     id: "",
     time,
     mode: $("tm-mode").value,
     repeat: $("tm-repeat").value,
+    seats,
     enabled: true,
     reason: $("tm-reason").value.trim(),
   });
   await saveTimers();
   $("tm-reason").value = "";
+  if (seatsSel) for (const o of seatsSel.options) o.selected = false;
 });
 
 $("tm-table")?.addEventListener("click", async (e) => {

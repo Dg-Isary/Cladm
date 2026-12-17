@@ -248,12 +248,16 @@
             </select>
           </label>
           <label>提示 <input id="tm-reason" placeholder="留空 = 下课" /></label>
+          <label>学生机白名单
+            <select id="tm-seats" multiple size="5" title="不选 = 全部在线座位；按住 Ctrl/Shift 可多选"></select>
+          </label>
           <button id="tm-add" class="primary">添加定时</button>
         </div>
         <p class="hint">
           到点自动按「下课关机 / 下课重启」对话框里最近一次填写的参数（总时长 / 批数 / 倒计时）
-          对所有在线座位发起冒泡式下课；任务和参数都保存在教师端配置文件
-          <code>teacher-settings.json</code>。
+          发起冒泡式下课；<b>学生机白名单</b>留空 = 全部在线座位，选了就只对选中的座位生效
+          （按住 Ctrl/Shift 多选）。任务和参数都保存在教师端配置文件
+          <code>teacher-settings.json</code>，定时触发时只对当时在线的白名单座位下发。
         </p>
         <div class="tablewrap">
           <table id="tm-table">
@@ -262,6 +266,7 @@
                 <th style="width:90px">时间</th>
                 <th style="width:120px">动作</th>
                 <th style="width:150px">重复</th>
+                <th style="width:200px">学生机白名单</th>
                 <th>提示</th>
                 <th style="width:70px">启用</th>
                 <th style="width:80px"></th>

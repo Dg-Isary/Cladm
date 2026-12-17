@@ -406,7 +406,16 @@ fn start_rollcall(
         tracing::info!("点名场次 {session} 已下发到 {sent} 台");
     }
     // 老师点「点名」→ 拉起「等待签到」窗口（学生一选中就亮起，显示座位号）。
-    show_roll_wait_window(&app);
+    //
+    // 关键：sync 命令是跑在主线程上的，直接在这里 WebviewWindowBuilder::build
+    // 会卡死（窗口创建的嵌套消息循环等不到事件循环 → 窗口空白、界面无响应）。
+    // 必须用 run_on_main_thread 把「建窗/显示」投递回事件循环。
+    {
+        let app2 = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            show_roll_wait_window(&app2);
+        });
+    }
     Ok(serde_json::json!({ "session": session, "sent": sent }))
 }
 
@@ -495,8 +504,13 @@ fn stop_rollcall(
             roll.active = false;
         }
     }
-    if let Some(w) = app.get_webview_window("rollwait") {
-        let _ = w.hide();
+    {
+        let app2 = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(w) = app2.get_webview_window("rollwait") {
+                let _ = w.hide();
+            }
+        });
     }
     Ok(state.registry.broadcast(&TeacherMsg::Command {
         command: Command::StopRollCall { session_id },
@@ -604,9 +618,12 @@ fn set_roll_auto_confirm(
 /// 关掉「等待签到」窗口（稍后在座位页逐一确认）。
 #[tauri::command]
 fn hide_roll_wait(app: tauri::AppHandle) {
-    if let Some(w) = app.get_webview_window("rollwait") {
-        let _ = w.hide();
-    }
+    let app2 = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(w) = app2.get_webview_window("rollwait") {
+            let _ = w.hide();
+        }
+    });
 }
 
 /// 当前生效场次里每个座位占着的姓名（座位 → 姓名）。
@@ -1372,6 +1389,27 @@ fn spawn_timer_scheduler(
                         continue;
                     }
                     last_fired.insert(t.id.clone(), key);
+                    // 学生机白名单（座位号）：留空 = 所有在线座位；填了 = 只对这些座位生效。
+                    let whitelist: Option<Vec<String>> = if t.seats.is_empty() {
+                        None
+                    } else {
+                        let online = registry.online_ids();
+                        let picked: Vec<String> = t
+                            .seats
+                            .iter()
+                            .filter(|want| online.iter().any(|o| o == *want))
+                            .cloned()
+                            .collect();
+                        if picked.is_empty() {
+                            tracing::info!(
+                                "定时任务 {}（{}）：白名单座位都不在线，跳过",
+                                t.time,
+                                t.mode
+                            );
+                            continue;
+                        }
+                        Some(picked)
+                    };
                     let s = settings::load(&root);
                     let (mode, d) = match t.mode.as_str() {
                         "restart" => (DismissMode::Restart, &s.dismiss.restart),
@@ -1390,7 +1428,7 @@ fn spawn_timer_scheduler(
                         Some(d.batches),
                         Some(d.countdown_secs),
                         Some(reason),
-                        None,
+                        whitelist,
                     ) {
                         Ok(v) => tracing::info!(
                             "定时任务 {}（{}）已执行：{} 台已排队",
