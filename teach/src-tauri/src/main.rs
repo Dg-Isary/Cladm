@@ -355,7 +355,7 @@ fn send_command(
 }
 
 #[tauri::command]
-fn start_rollcall(
+async fn start_rollcall(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     names: Vec<String>,
@@ -405,17 +405,13 @@ fn start_rollcall(
     } else {
         tracing::info!("点名场次 {session} 已下发到 {sent} 台");
     }
-    // 老师点「点名」→ 拉起「等待签到」窗口（学生一选中就亮起，显示座位号）。
+    // 老师点「点名」→ 显示「等待签到」窗口（学生一选中就亮起，显示座位号）。
     //
-    // 关键：sync 命令是跑在主线程上的，直接在这里 WebviewWindowBuilder::build
-    // 会卡死（窗口创建的嵌套消息循环等不到事件循环 → 窗口空白、界面无响应）。
-    // 必须用 run_on_main_thread 把「建窗/显示」投递回事件循环。
-    {
-        let app2 = app.clone();
-        let _ = app.run_on_main_thread(move || {
-            show_roll_wait_window(&app2);
-        });
-    }
+    // 注意：本命令是 **async**（跑在异步线程，不在主线程）。Windows 上
+    // 在主线程的 sync 命令里建 WebView2 窗口会重入死锁（窗口空白、整个界面卡死）。
+    // 窗口平时在 setup 里已预建好（隐藏），这里只是 show；万一窗口被老师关掉过，
+    // 异步线程里重建是安全的（Tauri 文档要求 async 命令/独立线程里建窗）。
+    show_roll_wait_window(&app);
     Ok(serde_json::json!({ "session": session, "sent": sent }))
 }
 
@@ -524,13 +520,10 @@ fn show_roll_wait_window(app: &tauri::AppHandle) {
         let _ = w.set_focus();
         return;
     }
-    match WebviewWindowBuilder::new(app, "rollwait", WebviewUrl::App(PathBuf::from("rollwait.html")))
-        .title("点名 · 等待签到")
-        .inner_size(820.0, 640.0)
-        .min_inner_size(520.0, 360.0)
-        .build()
-    {
+    // 窗口被老师关掉过（destroy 了）：重建。调用方在 async 命令线程里 → 安全。
+    match build_roll_wait_window(app) {
         Ok(w) => {
+            let _ = w.show();
             let _ = w.set_focus();
         }
         Err(e) => {
@@ -539,9 +532,31 @@ fn show_roll_wait_window(app: &tauri::AppHandle) {
     }
 }
 
+/// 建「等待签到」窗口（默认隐藏；页面加载好，点名时直接 show）。
+///
+/// **只能在 setup 或 async 命令 / 独立线程里调用** —— 在 sync 命令（主线程）里
+/// 会触发 WebView2 重入死锁（空白窗口 + 界面卡死）。
+fn build_roll_wait_window(app: &tauri::AppHandle) -> tauri::Result<tauri::WebviewWindow> {
+    WebviewWindowBuilder::new(app, "rollwait", WebviewUrl::App(PathBuf::from("rollwait.html")))
+        .title("点名 · 等待签到")
+        .inner_size(820.0, 640.0)
+        .min_inner_size(520.0, 360.0)
+        .visible(false)
+        .on_page_load(|_w, p| {
+            tracing::info!("等待签到窗口页面事件：{:?} {}", p.event(), p.url());
+        })
+        .build()
+}
+
+/// 等待签到窗口的 JS 诊断（脚本异常/命令调不通时写进 teach 日志，排障用）。
+#[tauri::command]
+fn rollwait_diag(msg: String) {
+    tracing::warn!("等待签到窗口: {msg}");
+}
+
 /// 等待签到窗口轮询的状态：名单 + 待确认（已选中、还没确认）+ 已签到。
 #[tauri::command]
-fn roll_wait_state(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
+async fn roll_wait_state(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
     let (roll_sid, active, mode) = {
         let r = state.roll.lock().unwrap_or_else(|p| p.into_inner());
         (r.session_id, r.active, r.mode)
@@ -1561,6 +1576,13 @@ fn main() {
     let root = data_dir();
     let _ = std::fs::create_dir_all(&root);
     cladm_win::logging::init_logging(root.join("logs"), "teach", true, false, "info");
+    tracing::info!(
+        "cladm-teach 启动（build_ts={}，exe={}）",
+        env!("CLADM_TEACH_BUILD_TS"),
+        std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
+    );
 
     // 安装/卸载期的防火墙操作（由 Inno 以管理员身份调用），不启动任何服务。
     if has_flag("--install-firewall") {
@@ -1632,6 +1654,7 @@ fn main() {
             confirm_all_roll,
             set_roll_auto_confirm,
             hide_roll_wait,
+            rollwait_diag,
             seat_names,
             clear_names,
             save_timers,
@@ -1719,6 +1742,13 @@ fn main() {
             if let Some(w) = app.get_webview_window("main") {
                 harden_webview(&w);
                 let _ = w.set_focus();
+            }
+
+            // 等待签到窗口：setup 是主线程上建窗的安全时机 —— 先预建（隐藏），
+            // 点名时只需 show（避免在命令处理里建窗触发 WebView2 重入死锁）。
+            match build_roll_wait_window(app.handle()) {
+                Ok(w) => harden_webview(&w),
+                Err(e) => tracing::warn!("预创建等待签到窗口失败: {e}"),
             }
 
             // 托盘：静默运行时教师端缩在托盘里继续收数据。

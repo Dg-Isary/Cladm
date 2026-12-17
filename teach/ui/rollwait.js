@@ -15,6 +15,18 @@
 const { core } = window.__TAURI__ ?? {};
 const invoke = (cmd, args) => core.invoke(cmd, args ?? {});
 
+// JS 报错 / 未处理异常 → 写进教师端日志（窗口空白时能看出是不是脚本挂了）。
+window.addEventListener("error", (e) => {
+  try {
+    invoke("rollwait_diag", { msg: `JS错误: ${e.message} @ ${e.filename}:${e.lineno}` });
+  } catch (_) {}
+});
+window.addEventListener("unhandledrejection", (e) => {
+  try {
+    invoke("rollwait_diag", { msg: `未处理异常: ${e.reason}` });
+  } catch (_) {}
+});
+
 const el = {
   title: document.getElementById("rw-title"),
   sub: document.getElementById("rw-sub"),
@@ -127,6 +139,7 @@ function render(st) {
 }
 
 let polling = false;
+let pollErrs = 0;
 async function poll() {
   if (polling) return;
   polling = true;
@@ -136,6 +149,12 @@ async function poll() {
     render(st);
   } catch (e) {
     // 窗口刚创建、命令还没就绪时忽略
+    if (pollErrs < 3) {
+      pollErrs += 1;
+      try {
+        invoke("rollwait_diag", { msg: `poll 失败: ${e}` });
+      } catch (_) {}
+    }
   } finally {
     polling = false;
   }
