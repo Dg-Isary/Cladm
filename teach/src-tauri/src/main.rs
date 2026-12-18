@@ -10,6 +10,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod browse_rank;
 mod classes;
 mod policy;
 mod settings;
@@ -281,14 +282,29 @@ fn browse_log(
     state: tauri::State<'_, AppState>,
     seat: Option<String>,
     host: Option<String>,
+    hosts: Option<Vec<String>>,
     keyword: Option<String>,
     hours: Option<f64>,
     limit: Option<i64>,
 ) -> Result<Value, String> {
     let from = window_start(hours);
-    let rows = st(state.store.query_browse(
+    // 多选域名（排行页联动）优先；没传 hosts 时退回旧的单 host。
+    let mut host_list: Vec<String> = hosts
+        .unwrap_or_default()
+        .into_iter()
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
+        .collect();
+    if host_list.is_empty() {
+        if let Some(h) = host.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
+            host_list.push(h.to_string());
+        }
+    }
+    host_list.sort();
+    host_list.dedup();
+    let rows = st(state.store.query_browse_hosts(
         seat.as_deref(),
-        host.as_deref(),
+        &host_list,
         keyword.as_deref(),
         from,
         limit.unwrap_or(300),
@@ -306,6 +322,25 @@ fn top_hosts(
     Ok(Value::Array(st(
         state.store.top_hosts(from, limit.unwrap_or(30))
     )?))
+}
+
+/// 浏览记录 IDF 排行（多粒度：域名 + URL 形态；DF 按 seat 去重）。
+///
+/// * `since_ms`：毫秒下界；不传时用 `hours`（默认 24h）滑窗
+/// * `limit`：`None` / `<= 0` → 不截断，返回全部
+/// * `allowlist_hosts`：非空只统计这些域名（空 = 全部）
+#[tauri::command]
+fn top_browse_idf(
+    state: tauri::State<'_, AppState>,
+    since_ms: Option<i64>,
+    hours: Option<f64>,
+    limit: Option<i64>,
+    allowlist_hosts: Option<Vec<String>>,
+) -> Result<Value, String> {
+    let since = since_ms.unwrap_or_else(|| window_start(hours));
+    let allow = allowlist_hosts.unwrap_or_default();
+    let items = st(browse_rank::top_browse_idf(&state.store, since, limit, &allow))?;
+    serde_json::to_value(items).map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -1724,6 +1759,7 @@ fn main() {
             events,
             browse_log,
             top_hosts,
+            top_browse_idf,
             get_config,
             apply_config,
             send_command,

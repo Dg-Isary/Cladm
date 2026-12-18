@@ -33,6 +33,17 @@ pub fn retention_days() -> i64 {
     RETENTION_DAYS
 }
 
+/// `browse` 表里供 IDF 聚合用的原始一行（`title` / `referrer` 空值已归一为空串）。
+#[derive(Clone, Debug)]
+pub struct BrowseRow {
+    pub ts: i64,
+    pub seat: String,
+    pub host: String,
+    pub url: String,
+    pub title: String,
+    pub referrer: String,
+}
+
 pub struct Store {
     db: Mutex<Connection>,
     /// 数据目录（保留给"打开数据目录/导出到根下"的界面功能）。
@@ -311,7 +322,9 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// 查询浏览记录。
+    /// 查询浏览记录（单 host 兼容入口：内部转给 `query_browse_hosts`）。
+    /// 保留旧签名给既有调用/测试；新代码可直接用 `query_browse_hosts`。
+    #[allow(dead_code)]
     pub fn query_browse(
         &self,
         seat: Option<&str>,
@@ -320,35 +333,71 @@ impl Store {
         from_ms: i64,
         limit: i64,
     ) -> Result<Vec<serde_json::Value>> {
+        match host.map(str::trim).filter(|h| !h.is_empty()) {
+            Some(h) => self.query_browse_hosts(seat, &[h.to_string()], keyword, from_ms, limit),
+            None => self.query_browse_hosts(seat, &[], keyword, from_ms, limit),
+        }
+    }
+
+    /// 查询浏览记录，支持**多个域名 OR 匹配**（排行页多选域名联动筛选用）。
+    ///
+    /// `hosts` 为空 = 不按域名过滤（等价旧 `host = None`）；重复/空白项会被忽略。
+    pub fn query_browse_hosts(
+        &self,
+        seat: Option<&str>,
+        hosts: &[String],
+        keyword: Option<&str>,
+        from_ms: i64,
+        limit: i64,
+    ) -> Result<Vec<serde_json::Value>> {
+        let mut hosts: Vec<String> = hosts
+            .iter()
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty())
+            .collect();
+        hosts.sort();
+        hosts.dedup();
+
         let conn = self.lock();
-        let mut stmt = conn.prepare(
+        let mut sql = String::from(
             "SELECT ts, seat, host, url, title, browser FROM browse
              WHERE ts >= ?1
                AND (?2 = '' OR seat = ?2)
-               AND (?3 = '' OR host = ?3)
-               AND (?4 = '' OR url LIKE '%' || ?4 || '%'
-                            OR IFNULL(title,'') LIKE '%' || ?4 || '%')
-             ORDER BY ts DESC, id DESC LIMIT ?5",
-        )?;
-        let rows = stmt.query_map(
-            params![
-                from_ms,
-                seat.unwrap_or(""),
-                host.unwrap_or(""),
-                keyword.unwrap_or(""),
-                limit.clamp(1, 5_000)
-            ],
-            |r| {
-                Ok(serde_json::json!({
-                    "ts": r.get::<_, i64>(0)?,
-                    "seat": r.get::<_, String>(1)?,
-                    "host": r.get::<_, String>(2)?,
-                    "url": r.get::<_, String>(3)?,
-                    "title": r.get::<_, Option<String>>(4)?.unwrap_or_default(),
-                    "browser": r.get::<_, Option<String>>(5)?.unwrap_or_default(),
-                }))
-            },
-        )?;
+               AND (?3 = '' OR url LIKE '%' || ?3 || '%'
+                            OR IFNULL(title,'') LIKE '%' || ?3 || '%')",
+        );
+        let mut args: Vec<rusqlite::types::Value> = vec![
+            rusqlite::types::Value::Integer(from_ms),
+            rusqlite::types::Value::Text(seat.unwrap_or("").to_string()),
+            rusqlite::types::Value::Text(keyword.unwrap_or("").to_string()),
+        ];
+        if !hosts.is_empty() {
+            sql.push_str(" AND host IN (");
+            for i in 0..hosts.len() {
+                if i > 0 {
+                    sql.push(',');
+                }
+                sql.push('?');
+            }
+            sql.push(')');
+            for h in &hosts {
+                args.push(rusqlite::types::Value::Text(h.clone()));
+            }
+        }
+        sql.push_str(" ORDER BY ts DESC, id DESC LIMIT ?");
+        args.push(rusqlite::types::Value::Integer(limit.clamp(1, 5_000)));
+
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args.iter()), |r| {
+            Ok(serde_json::json!({
+                "ts": r.get::<_, i64>(0)?,
+                "seat": r.get::<_, String>(1)?,
+                "host": r.get::<_, String>(2)?,
+                "url": r.get::<_, String>(3)?,
+                "title": r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                "browser": r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+            }))
+        })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
@@ -367,6 +416,61 @@ impl Store {
             }))
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 分批（按 id 游标）流式读取 `ts >= from_ms` 的浏览记录，供 IDF 排行聚合。
+    ///
+    /// 不把全表一次读进内存：每批最多 `chunk` 条，交给回调累加；
+    /// 游标是 `id > after_id`（不是 OFFSET），深翻也不退化。
+    pub fn each_browse_since<F: FnMut(BrowseRow)>(
+        &self,
+        from_ms: i64,
+        chunk: usize,
+        mut f: F,
+    ) -> Result<usize> {
+        let chunk = chunk.clamp(1, 5_000) as i64;
+        let conn = self.lock();
+        let mut after_id: i64 = 0;
+        let mut total = 0usize;
+        loop {
+            let (batch, last_id) = {
+                let mut stmt = conn.prepare(
+                    "SELECT id, ts, seat, host, url, IFNULL(title,''), IFNULL(referrer,'')
+                     FROM browse WHERE ts >= ?1 AND id > ?2 ORDER BY id LIMIT ?3",
+                )?;
+                let rows = stmt.query_map(params![from_ms, after_id, chunk], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        BrowseRow {
+                            ts: r.get::<_, i64>(1)?,
+                            seat: r.get::<_, String>(2)?,
+                            host: r.get::<_, String>(3)?,
+                            url: r.get::<_, String>(4)?,
+                            title: r.get::<_, String>(5)?,
+                            referrer: r.get::<_, String>(6)?,
+                        },
+                    ))
+                })?;
+                let mut batch = Vec::new();
+                let mut last_id = after_id;
+                for row in rows {
+                    let (id, br) = row?;
+                    last_id = id;
+                    batch.push(br);
+                }
+                (batch, last_id)
+            };
+            let n = batch.len();
+            total += n;
+            for br in batch {
+                f(br);
+            }
+            if n < chunk as usize || last_id <= after_id {
+                break;
+            }
+            after_id = last_id;
+        }
+        Ok(total)
     }
 
     /// 概览统计。
@@ -809,6 +913,80 @@ mod tests {
         }
         assert_eq!(s.query_browse(None, Some("a.com"), None, 0, 50).unwrap().len(), 2);
         assert_eq!(s.query_browse(None, None, Some("英语"), 0, 50).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn browse_multi_host_or_filter_and_streaming() {
+        let (s, dir) = store("brh");
+        for (i, (seat, _host, url)) in [
+            ("st01", "a.com", "https://a.com/x"),
+            ("st02", "b.com", "https://b.com/y"),
+            ("st03", "c.com", "https://c.com/z"),
+            ("st01", "a.com", "https://a.com/w"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            s.insert_browse(
+                &BrowseRecord {
+                    ts_ms: now_ms() + i as i64,
+                    url: (*url).into(),
+                    title: format!("t{i}"),
+                    seat_id: (*seat).into(),
+                    record_id: format!("m{i}"),
+                    ..Default::default()
+                },
+                seat,
+            )
+            .unwrap();
+        }
+        // 多选 A+B（OR）：a.com 两条 + b.com 一条 = 3；c.com 不在内；重复/空白项忽略
+        let ab = s
+            .query_browse_hosts(
+                None,
+                &[
+                    "a.com".into(),
+                    " b.com ".into(),
+                    "a.com".into(),
+                    "".into(),
+                ],
+                None,
+                0,
+                50,
+            )
+            .unwrap();
+        assert_eq!(ab.len(), 3, "OR 匹配: {ab:?}");
+        assert!(ab.iter().all(|r| r["host"] == "a.com" || r["host"] == "b.com"));
+        // hosts 为空 → 等价旧 host=None：全量 4 条
+        assert_eq!(s.query_browse_hosts(None, &[], None, 0, 50).unwrap().len(), 4);
+        // 旧单 host 入口仍兼容
+        assert_eq!(s.query_browse(None, Some("b.com"), None, 0, 50).unwrap().len(), 1);
+        // 再叠加 seat / keyword 过滤仍然有效
+        assert_eq!(
+            s.query_browse_hosts(Some("st02"), &["a.com".into(), "b.com".into()], None, 0, 50)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            s.query_browse_hosts(None, &["a.com".into(), "c.com".into()], Some("t2"), 0, 50)
+                .unwrap()
+                .len(),
+            1
+        );
+        // 流式分批：chunk=1 / 2 / 500 结果一样，总条数 4，排行能聚合出三个域名
+        for chunk in [1usize, 2, 500] {
+            let mut rk = crate::browse_rank::Ranker::new(&[]);
+            let n = s.each_browse_since(0, chunk, |row| rk.push(row)).unwrap();
+            assert_eq!(n, 4, "chunk={chunk}");
+            assert_eq!(rk.total_rows(), 4);
+            let items = rk.finish(None);
+            assert!(items.iter().any(|i| i.host == "a.com"));
+            assert!(items.iter().any(|i| i.host == "b.com"));
+            assert!(items.iter().any(|i| i.host == "c.com"));
+            assert_eq!(rk.active_seats(), 3);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

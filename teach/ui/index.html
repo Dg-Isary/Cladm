@@ -113,7 +113,7 @@
       <section id="tab-browse" class="tab">
         <div class="toolbar">
           <select id="br-seat"><option value="">全部座位</option></select>
-          <input id="br-host" placeholder="域名（精确）" />
+          <input id="br-host" placeholder="域名（精确，回车；也可在右侧勾选多选）" />
           <input id="br-kw" placeholder="链接/标题关键词" />
           <select id="br-hours">
             <option value="1">最近 1 小时</option>
@@ -133,9 +133,26 @@
               <tbody></tbody>
             </table>
           </div>
-          <aside class="side">
-            <h3>域名排行</h3>
-            <ol id="top-hosts"></ol>
+          <aside class="side br-rank" id="br-rank">
+            <div class="rank-head">
+              <h3>域名 / 浏览 IDF 排行</h3>
+              <span id="rank-count" class="note"></span>
+            </div>
+            <div class="rank-sorts" id="rank-sorts" role="group" aria-label="排行排序（再点一次切换升/降序）">
+              <button type="button" class="ghost mini on" data-sort="score" title="按 IDF 综合分排序">IDF 综合分 <i>↓</i></button>
+              <button type="button" class="ghost mini" data-sort="visits" title="按访问次数排序">访问次数 <i></i></button>
+              <button type="button" class="ghost mini" data-sort="seats" title="按设备数（去重座位）排序">设备数 <i></i></button>
+              <button type="button" class="ghost mini" data-sort="host" title="按域名排序">域名 <i></i></button>
+            </div>
+            <div class="rank-filter" id="rank-filter">
+              <div class="rf-row"><span class="rf-label">已选域名筛选（OR 匹配，可多选）</span>
+                <button type="button" id="rank-clear" class="ghost mini" hidden>清空筛选</button>
+                <button type="button" id="rank-showall" class="ghost mini" hidden>显示全部域名</button>
+              </div>
+              <div id="rank-tags" class="rk-tags"><span class="rk-none">（未选，显示全部域名）</span></div>
+            </div>
+            <div class="rank-list" id="rank-list" tabindex="0" aria-label="IDF 排行列表（可滚动）"></div>
+            <div class="rk-more" id="rk-more"></div>
           </aside>
         </div>
       </section>

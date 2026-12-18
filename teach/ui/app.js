@@ -344,44 +344,219 @@ async function refreshEvents() {
   }
 }
 
-async function refreshBrowse() {
+// ---------------------------------------------------------------------------
+// 浏览记录「IDF 排行」（右侧栏）——排序 / 多选域名筛选 / 滚轮下拉查看全部
+// ---------------------------------------------------------------------------
+//
+// 后端 `top_browse_idf`：DF 按 seat 去重后的平滑 IDF，域名 + URL 形态两种粒度。
+//   * 不设 Top N：limit 传 null → 后端不截断；这里按 80 条一批渲染，滚到底再加载下一批。
+//   * 排序按钮：IDF 综合分 / 访问次数 / 设备数 / 域名；再点同一个按钮切升/降序。
+//   * 勾选域名（可多选，OR 匹配）：排行列表与下方浏览明细一起过滤；
+//     点已选域名 tag 的 ×、取消勾选、或「清空筛选」取消；清空后恢复全量列表。
+
+const RANK_CHUNK = 80;
+const RANK_DEFAULT_DIR = { score: -1, visits: -1, seats: -1, host: 1 };
+const rankState = {
+  items: [], // 后端返回的全部 BrowseIdfItem
+  sortKey: "score",
+  sortDir: -1, // -1 降序 / 1 升序
+  selected: new Set(), // 已勾选的域名（多选）
+  showAll: false, // 筛选生效时临时「显示全部域名」方便继续勾选
+  rows: [], // 当前排序/过滤后的行
+  rendered: 0,
+};
+
+function rankEffectiveHosts() {
+  // 已勾选域名优先；没勾选时兼容工具栏里的单域名输入
+  const arr = [...rankState.selected];
+  if (!arr.length) {
+    const typed = ($("br-host")?.value || "").trim();
+    if (typed) arr.push(typed);
+  }
+  return arr;
+}
+
+function rankVisibleRows() {
+  const hosts = rankEffectiveHosts();
+  const filterOn = hosts.length > 0 && !rankState.showAll;
+  const set = filterOn ? new Set(hosts) : null;
+  const rows = filterOn ? rankState.items.filter((it) => set.has(it.host)) : rankState.items.slice();
+  const key = rankState.sortKey;
+  const dir = rankState.sortDir;
+  rows.sort((a, b) => {
+    let d = 0;
+    if (key === "host") d = String(a.host || "").localeCompare(String(b.host || ""), "zh-CN");
+    else d = (Number(a[key]) || 0) - (Number(b[key]) || 0);
+    if (d === 0) d = (Number(b.score) || 0) - (Number(a.score) || 0);
+    if (d === 0) d = String(a.host || "").localeCompare(String(b.host || ""));
+    if (d === 0) d = String(a.url_shape || "").localeCompare(String(b.url_shape || ""));
+    return d * dir;
+  });
+  return rows;
+}
+
+function rankShapePath(it) {
+  const shape = String(it.url_shape || "");
+  const host = String(it.host || "");
+  return shape.startsWith(host) ? shape.slice(host.length) || "/" : shape;
+}
+
+function rankRowHtml(it) {
+  const host = String(it.host || "");
+  const checked = rankState.selected.has(host) ? " checked" : "";
+  const sel = rankState.selected.has(host) ? " sel" : "";
+  const reasons = (it.reasons || [])
+    .map((r) => `<span class="rk-tag" title="命中原因：${esc(r)}">${esc(r)}</span>`)
+    .join("");
+  const title = it.sample_title
+    ? `<span class="rk-title" title="${esc(it.sample_title)}">${esc(it.sample_title)}</span>`
+    : "";
+  return `<div class="rk-row${sel}" data-host="${esc(host)}">
+    <label class="rk-check" title="勾选这个域名筛选（可多选）"><input type="checkbox" class="rk-ck" data-host="${esc(host)}"${checked} /></label>
+    <div class="rk-main">
+      <div class="rk-line1"><span class="rk-host" title="${esc(host)}">${esc(host)}</span><span class="rk-score" title="IDF 综合分（越高越值得看）">${Number(it.score || 0).toFixed(2)}</span></div>
+      <div class="rk-shape" title="${esc(it.url_shape)}">${esc(rankShapePath(it))}</div>
+      <div class="rk-meta"><span>访 ${Number(it.visits) || 0}</span><span>${Number(it.seats) || 0} 台</span><span>域名IDF ${Number(it.host_idf || 0).toFixed(2)}</span><span>形态IDF ${Number(it.shape_idf || 0).toFixed(2)}</span>${reasons}${title}</div>
+    </div>
+  </div>`;
+}
+
+function renderRankSort() {
+  document.querySelectorAll("#rank-sorts button[data-sort]").forEach((b) => {
+    const on = b.dataset.sort === rankState.sortKey;
+    b.classList.toggle("on", on);
+    const arrow = b.querySelector("i");
+    if (arrow) arrow.textContent = on ? (rankState.sortDir === -1 ? "↓" : "↑") : "";
+    b.title = on
+      ? rankState.sortDir === -1
+        ? "当前降序，点击切升序"
+        : "当前升序，点击切降序"
+      : "点击按这一项排序";
+  });
+}
+
+function renderRankFilter() {
+  const sel = [...rankState.selected];
+  const tags = $("rank-tags");
+  if (tags) {
+    tags.innerHTML = sel.length
+      ? sel
+          .map(
+            (h) =>
+              `<span class="rk-chip" data-host="${esc(h)}">${esc(h)}<button type="button" class="rk-x" data-remove="${esc(h)}" aria-label="取消 ${esc(h)}" title="取消这个域名筛选">×</button></span>`,
+          )
+          .join("")
+      : `<span class="rk-none">（未选，显示全部域名）</span>`;
+  }
+  const clear = $("rank-clear");
+  if (clear) clear.hidden = sel.length === 0;
+  const showAll = $("rank-showall");
+  if (showAll) {
+    showAll.hidden = sel.length === 0;
+    showAll.textContent = rankState.showAll ? "只看已选域名" : "显示全部域名";
+  }
+}
+
+// 每次往列表追加一批（RANK_CHUNK 行）；滚到底再追加下一批，行再多也不卡。
+function pumpRankRows() {
+  const list = $("rank-list");
+  if (!list || rankState.rendered >= rankState.rows.length) return;
+  const end = Math.min(rankState.rows.length, rankState.rendered + RANK_CHUNK);
+  let html = "";
+  for (let i = rankState.rendered; i < end; i++) html += rankRowHtml(rankState.rows[i]);
+  list.insertAdjacentHTML("beforeend", html);
+  rankState.rendered = end;
+  const more = $("rk-more");
+  if (more) {
+    more.textContent =
+      rankState.rendered < rankState.rows.length
+        ? `已显示 ${rankState.rendered} / ${rankState.rows.length} 条 · 向下滚动加载更多`
+        : rankState.rows.length > RANK_CHUNK
+          ? `已全部显示（${rankState.rows.length} 条）`
+          : "";
+  }
+}
+
+function renderRank() {
+  const list = $("rank-list");
+  if (!list) return;
+  rankState.rows = rankVisibleRows();
+  rankState.rendered = 0;
+  list.scrollTop = 0;
+  list.innerHTML = "";
+  renderRankSort();
+  renderRankFilter();
+  const hosts = rankEffectiveHosts();
+  const filterOn = hosts.length > 0 && !rankState.showAll;
+  const count = $("rank-count");
+  if (count) {
+    count.textContent = rankState.rows.length
+      ? filterOn
+        ? `筛选 ${rankState.rows.length} / 全部 ${rankState.items.length} 条`
+        : `共 ${rankState.rows.length} 条`
+      : "";
+  }
+  if (!rankState.rows.length) {
+    list.innerHTML = `<div class="empty">${rankState.items.length ? "没有匹配已选域名的排行" : "暂无数据"}</div>`;
+    const more = $("rk-more");
+    if (more) more.textContent = "";
+    return;
+  }
+  pumpRankRows();
+}
+
+async function refreshBrowseDetail() {
   try {
     const hours = Number($("br-hours").value);
-    const rows = await invoke("browse_log", {
+    const hosts = rankEffectiveHosts();
+    const args = {
       seat: $("br-seat").value.trim() || null,
-      host: $("br-host").value.trim() || null,
       keyword: $("br-kw").value.trim() || null,
       hours,
       limit: 500,
-    });
+    };
+    if (hosts.length) {
+      // 联动筛选：多选域名走 hosts 数组（OR 匹配；后端仍兼容旧的单 host 参数）
+      args.hosts = hosts;
+    } else {
+      args.host = null;
+    }
+    const rows = await invoke("browse_log", args);
     const tbody = $("br-table").querySelector("tbody");
-    tbody.innerHTML = rows
-      .map(
-        (r) => `<tr>
+    tbody.innerHTML =
+      rows
+        .map(
+          (r) => `<tr>
           <td class="mono">${fmtTime(r.ts)}</td>
           <td>${esc(r.seat)}</td>
           <td class="mono">${esc(r.host)}</td>
           <td class="url" title="${esc(r.url)}">${esc(r.title || r.url)}</td>
           <td><button class="ghost mini" data-open="${esc(r.url)}">打开</button></td>
         </tr>`,
-      )
-      .join("") ||
-      `<tr><td colspan="5" class="empty">没有匹配的浏览记录</td></tr>`;
-
-    const top = await invoke("top_hosts", { hours, limit: 20 });
-    const curHost = $("br-host").value.trim();
-    $("top-hosts").innerHTML =
-      top
-        .map(
-          (h) =>
-            `<li class="${h.host === curHost ? "active" : ""}" data-host="${esc(h.host)}" title="点击按这个域名筛选浏览记录">${esc(h.host)} <span class="n">${h.visits} 次 / ${h.seats} 台</span></li>`,
         )
-        .join("") || `<li class="n">暂无数据</li>`;
+        .join("") || `<tr><td colspan="5" class="empty">没有匹配的浏览记录</td></tr>`;
   } catch (e) {
     toast(`读取浏览记录失败: ${e}`, true);
   }
 }
 
+async function refreshBrowse() {
+  try {
+    const hours = Number($("br-hours").value);
+    // limit: null → 后端不截断（去掉旧 top_hosts 的 Top-N 截断）
+    const items = await invoke("top_browse_idf", { hours, limit: null });
+    rankState.items = Array.isArray(items) ? items : [];
+    // 窗口切换后已选域名可能已不在数据里，顺手清掉
+    const hostsNow = new Set(rankState.items.map((it) => it.host));
+    for (const h of [...rankState.selected]) if (!hostsNow.has(h)) rankState.selected.delete(h);
+    renderRank();
+  } catch (e) {
+    rankState.items = [];
+    renderRank();
+    toast(`读取 IDF 排行失败: ${e}`, true);
+  }
+  await refreshBrowseDetail();
+}
 // ---------------------------------------------------------------------------
 // 弹窗
 // ---------------------------------------------------------------------------
@@ -946,7 +1121,8 @@ $("tabs").addEventListener("click", (e) => {
     .querySelectorAll(".tab")
     .forEach((s) => s.classList.toggle("active", s.id === `tab-${activeTab}`));
   if (activeTab === "events") refreshEvents();
-  if (activeTab === "browse") refreshBrowse();
+  // 自动刷新只刷明细表：排行列表不动（保持滚动位置和已选域名）；点「刷新」才重拉排行
+  if (activeTab === "browse") refreshBrowseDetail();
   if (activeTab === "attendance") {
     refreshAttendance();
     refreshRollcallReport();
@@ -1054,15 +1230,76 @@ async function doExport(kind, hoursId) {
 
 $("at-export").addEventListener("click", () => doExport("attendance", "at-hours"));
 $("br-refresh").addEventListener("click", refreshBrowse);
-// 域名排行：点一个域名 → 直接填进「域名」筛选框并按它筛浏览记录。
-$("top-hosts").addEventListener("click", (e) => {
-  const li = e.target.closest("[data-host]");
-  if (!li) return;
-  $("br-host").value = li.dataset.host;
-  refreshBrowse();
+
+// ---- 排行：排序按钮（点同一项切升/降序，默认 IDF 综合分降序） ----
+$("rank-sorts")?.addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-sort]");
+  if (!b) return;
+  const key = b.dataset.sort;
+  if (rankState.sortKey === key) {
+    rankState.sortDir = -rankState.sortDir;
+  } else {
+    rankState.sortKey = key;
+    rankState.sortDir = RANK_DEFAULT_DIR[key] || -1;
+  }
+  renderRank();
 });
+
+// ---- 排行：勾选 / 取消勾选域名（多选，OR）→ 联动过滤排行 + 明细 ----
+$("rank-list")?.addEventListener("change", (e) => {
+  const ck = e.target.closest("input.rk-ck");
+  if (!ck) return;
+  const host = ck.dataset.host || "";
+  if (!host) return;
+  if (ck.checked) rankState.selected.add(host);
+  else rankState.selected.delete(host);
+  rankState.showAll = false;
+  renderRank();
+  refreshBrowseDetail();
+});
+
+// ---- 排行：滚到底加载下一批（每次 80 行，直到全部显示） ----
+$("rank-list")?.addEventListener(
+  "scroll",
+  () => {
+    const el = $("rank-list");
+    if (rankState.rendered < rankState.rows.length && el.scrollTop + el.clientHeight >= el.scrollHeight - 160) {
+      pumpRankRows();
+    }
+  },
+  { passive: true },
+);
+
+// ---- 排行：已选域名 tag 的 × 单条取消 ----
+$("rank-tags")?.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-remove]");
+  if (!btn) return;
+  rankState.selected.delete(btn.dataset.remove || "");
+  rankState.showAll = false;
+  renderRank();
+  refreshBrowseDetail();
+});
+
+// ---- 排行：一键清空全部筛选（恢复全量排行与明细） ----
+$("rank-clear")?.addEventListener("click", () => {
+  rankState.selected.clear();
+  rankState.showAll = false;
+  $("br-host").value = "";
+  renderRank();
+  refreshBrowseDetail();
+});
+
+// ---- 排行：筛选生效时临时显示全部域名（方便继续勾选其他域名） ----
+$("rank-showall")?.addEventListener("click", () => {
+  rankState.showAll = !rankState.showAll;
+  renderRank();
+});
+
 $("ev-seat").addEventListener("keydown", (e) => e.key === "Enter" && refreshEvents());
 $("br-kw").addEventListener("keydown", (e) => e.key === "Enter" && refreshBrowse());
+$("br-host").addEventListener("keydown", (e) => e.key === "Enter" && refreshBrowse());
+$("br-seat").addEventListener("change", () => refreshBrowseDetail());
+$("br-hours").addEventListener("change", () => refreshBrowse());
 
 $("ev-export").addEventListener("click", () => doExport("events", "ev-hours"));
 
@@ -1371,7 +1608,8 @@ setInterval(async () => {
 
 setInterval(() => {
   if (activeTab === "events") refreshEvents();
-  if (activeTab === "browse") refreshBrowse();
+  // 自动刷新只刷明细表：排行列表不动（保持滚动位置和已选域名）；点「刷新」才重拉排行
+  if (activeTab === "browse") refreshBrowseDetail();
   if (activeTab === "attendance") {
     refreshAttendance();
     refreshRollcallReport();
