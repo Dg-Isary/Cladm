@@ -26,13 +26,15 @@ use cladm_proto::RollMode;
 use tauri::Manager;
 
 /// 桌面层信息板尺寸（右上角）。
-const DESKTOP_W: i32 = 286;
-const DESKTOP_H: i32 = 158;
+/// 加高/加宽一点：常驻提示栏要占满下部空白区域（20px 字体、多行向上滚动）。
+const DESKTOP_W: i32 = 320;
+const DESKTOP_H: i32 = 230;
 /// 距屏幕右/上边缘的留白。
 const DESKTOP_MARGIN: i32 = 18;
 
 /// 任务栏停靠条尺寸。
-const TASKBAR_W: i32 = 232;
+/// 机号 + 姓名 + 常驻提示横幅（固定 400px）+ 状态点：留足宽度给横幅。
+const TASKBAR_W: i32 = 640;
 const TASKBAR_MARGIN_RIGHT: i32 = 12;
 
 fn arg_value(name: &str) -> Option<String> {

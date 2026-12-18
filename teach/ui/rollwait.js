@@ -126,13 +126,17 @@ function render(st) {
         e.state === "pending" ? "待确认 · 点我确认" : e.state === "signed" ? "已签到" : "未签到";
       const title =
         e.state === "pending" ? `点击确认「${e.name}」（座位 ${e.seat}）` : e.name;
+      // 姓名/班级里如果带换行、空行（导入的名单常见），统一折成单个空格 ——
+      // 否则多出来的空白行会把班级名顶到卡片外面去。空班级就不渲染那一行。
+      const nameText = String(e.name ?? "").replace(/\s+/g, " ").trim();
+      const clsText = String(e.cls ?? "").replace(/\s+/g, " ").trim();
       return `<div class="rw-item ${cls}" data-seat="${esc(e.state === "pending" ? e.seat : "")}" title="${esc(title)}">
-        <div class="rw-name">${esc(e.name)}</div>
+        <div class="rw-name">${esc(nameText)}</div>
         <div class="rw-subline">
           <span class="rw-seat">${seat}</span>
           <span class="rw-badge">${badge}</span>
         </div>
-        <div class="rw-class">${esc(e.cls || "")}</div>
+        ${clsText ? `<div class="rw-class">${esc(clsText)}</div>` : ""}
       </div>`;
     })
     .join("");

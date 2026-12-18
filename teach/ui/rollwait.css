@@ -170,6 +170,8 @@ button.primary:disabled {
   grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
   gap: 8px;
   align-content: start;
+  /* 行高随内容自适应：姓名/班级换行、多一行都不会把内容挤出卡片 */
+  grid-auto-rows: auto;
 }
 
 .rw-item {
@@ -181,6 +183,8 @@ button.primary:disabled {
   flex-direction: column;
   gap: 4px;
   min-height: 64px;
+  height: auto;
+  overflow: visible;
   transition: background 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
 }
 
@@ -210,6 +214,10 @@ button.primary:disabled {
   /* 班级名同样不截断，长了就换行 */
   white-space: normal;
   overflow-wrap: anywhere;
+}
+
+.rw-item .rw-class:empty {
+  display: none;
 }
 
 .rw-item .rw-badge {

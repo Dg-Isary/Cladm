@@ -970,6 +970,33 @@ impl Default for BarAppearance {
 pub struct AppearancePolicy {
     pub taskbar: BarAppearance,
     pub desktop: BarAppearance,
+    /// 常驻提示横幅（任务栏横向 / 桌面纵向）的字体设置：两条信息条共用。
+    pub hint: HintAppearance,
+}
+
+/// 常驻提示（滚动横幅）的字体设置。
+///
+/// 任务栏横幅（向左平移）与桌面提示栏（向上滚动）共用这一份 —— 老师说的
+/// 「字体配置跟任务栏的一致」。默认 20px 金色（#ffd700）。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct HintAppearance {
+    /// 字号（px），10..=72，默认 20。
+    pub size: u32,
+    /// 颜色 `#RRGGBB`，默认金色。
+    pub color: String,
+    /// 字体族（CSS font-family），空 = 默认字体。
+    pub family: String,
+}
+
+impl Default for HintAppearance {
+    fn default() -> Self {
+        Self {
+            size: 20,
+            color: "#ffd700".into(),
+            family: String::new(),
+        }
+    }
 }
 
 impl Default for AppearancePolicy {
@@ -982,6 +1009,7 @@ impl Default for AppearancePolicy {
             },
             // 桌面信息条是浅色卡片：默认深色字
             desktop: BarAppearance::default(),
+            hint: HintAppearance::default(),
         }
     }
 }
@@ -1098,6 +1126,20 @@ impl AgentConfig {
         if !valid_hex_color(&self.appearance.desktop.color) {
             self.appearance.desktop.color = "#0f172a".into();
         }
+        // 提示横幅字体：字号夹到 10..=72，非法颜色退回金色，字体族限长并过滤控制字符。
+        if !(10..=72).contains(&self.appearance.hint.size) {
+            self.appearance.hint.size = 20;
+        }
+        if !valid_hex_color(&self.appearance.hint.color) {
+            self.appearance.hint.color = "#ffd700".into();
+        }
+        let fam = self.appearance.hint.family.trim().to_string();
+        self.appearance.hint.family =
+            if fam.chars().count() <= 80 && !fam.chars().any(|c| c.is_control()) {
+                fam
+            } else {
+                String::new()
+            };
         self
     }
 }
@@ -1634,6 +1676,8 @@ mod ipc_tests {
         assert_eq!(c.appearance.taskbar.color, "#ffffff");
         assert_eq!(c.appearance.desktop.mode, super::TextColorMode::Dark);
         assert_eq!(c.appearance.desktop.color, "#0f172a");
+        assert_eq!(c.appearance.hint.size, 20, "提示横幅默认 20px");
+        assert_eq!(c.appearance.hint.color, "#ffd700", "提示横幅默认金色");
 
         let mut bad = c.clone();
         bad.appearance.taskbar.color = "red".into();
@@ -1647,6 +1691,14 @@ mod ipc_tests {
         assert_eq!(j["taskbar"]["mode"], "light");
         assert_eq!(j["desktop"]["mode"], "dark");
         assert_eq!(j["taskbar"]["color"], "#ffffff");
+        assert_eq!(j["hint"]["size"], 20);
+
+        let mut bh = c.clone();
+        bh.appearance.hint.size = 999;
+        bh.appearance.hint.color = "gold".into();
+        let fh = bh.normalized();
+        assert_eq!(fh.appearance.hint.size, 20, "字号越界退回 20");
+        assert_eq!(fh.appearance.hint.color, "#ffd700", "非法颜色退回金色");
     }
 
     #[test]

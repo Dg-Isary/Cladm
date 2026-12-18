@@ -18,6 +18,8 @@ const CLADM_APPEARANCE = (() => {
     return {
       taskbar: { mode: "light", color: "#ffffff" },
       desktop: { mode: "dark", color: "#0f172a" },
+      // 常驻提示横幅的字体（任务栏横向 / 桌面纵向共用）：默认 20px 金色
+      hint: { size: 20, color: "#ffd700", family: "" },
     };
   }
 
@@ -29,6 +31,13 @@ const CLADM_APPEARANCE = (() => {
       if (!s || typeof s !== "object") continue;
       if (MODES.includes(s.mode)) out[which].mode = s.mode;
       if (typeof s.color === "string" && COLOR_RE.test(s.color)) out[which].color = s.color;
+    }
+    const h = raw && raw.hint;
+    if (h && typeof h === "object") {
+      const sz = Number(h.size);
+      if (Number.isFinite(sz)) out.hint.size = Math.min(72, Math.max(10, Math.round(sz)));
+      if (typeof h.color === "string" && COLOR_RE.test(h.color)) out.hint.color = h.color;
+      if (typeof h.family === "string") out.hint.family = h.family.trim().slice(0, 80);
     }
     return out;
   }
@@ -53,6 +62,17 @@ const CLADM_APPEARANCE = (() => {
       root.style.setProperty("--accent", "#f8fafc");
       root.style.setProperty("--dim", "#f8fafc");
     }
+    // 常驻提示横幅的字体设置（任务栏 / 桌面共用同一份）
+    const hint = normalize(raw).hint;
+    root.style.setProperty("--hint-size", `${hint.size}px`);
+    root.style.setProperty("--hint-color", hint.color);
+    const fam = hint.family.replace(/["\\<>;{}]/g, "").trim();
+    root.style.setProperty(
+      "--hint-family",
+      fam
+        ? `"${fam}", "Microsoft YaHei UI", "Segoe UI", sans-serif`
+        : '"Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif',
+    );
   }
 
   return { MODES, defaults, normalize, apply };

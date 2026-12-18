@@ -75,6 +75,7 @@ function makeChip(text, onClick, picked) {
 
 // 姓氏页的配色：多彩，但**故意不含大红/正红/玫红**（「不能用红字写名字」的习俗）。
 const SURNAME_COLORS = [
+  { fg: "#c2410c", bg: "#ffedd5", bd: "#fdba74" }, // 橙（要橙色）
   { fg: "#1d4ed8", bg: "#dbeafe", bd: "#93c5fd" }, // 蓝
   { fg: "#0369a1", bg: "#e0f2fe", bd: "#7dd3fc" }, // 天蓝
   { fg: "#0e7490", bg: "#cffafe", bd: "#67e8f9" }, // 青

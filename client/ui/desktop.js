@@ -13,6 +13,9 @@ const el = {
   dot: document.getElementById("dot"),
   notice: document.getElementById("notice"),
   hint: document.getElementById("hint"),
+  hintTrack: document.getElementById("hint-track"),
+  hintText: document.getElementById("hint-text"),
+  hintCopy: document.getElementById("hint-text-copy"),
 };
 
 let noticeTimer = null;
@@ -38,12 +41,24 @@ function renderSeat(seat, shortId, connected = true) {
   el.dot.title = ok ? "已连上服务" : "尚未连上服务（显示的是本机信息）";
 }
 
-/** 常驻提示：教师端策略里带，一直显示；清空就隐藏。 */
+/** 常驻提示：教师端策略里带，一直显示；清空就隐藏。
+ *  占满下部区域、向上连续滚动，支持多行文本（换行保留）。 */
 function renderHint(hint) {
   if (!el.hint) return;
-  const h = (hint || "").trim();
-  el.hint.textContent = h;
+  const h = String(hint ?? "").replace(/\r\n?/g, "\n").trim();
+  if (el.hint.dataset.text === h) return;
+  el.hint.dataset.text = h;
   el.hint.hidden = h === "";
+  if (!h) return;
+  // 多行：保留换行；上下各放一份相同文本 → 平移到 -50% 正好接上，无缝循环
+  el.hintText.textContent = h;
+  el.hintCopy.textContent = h;
+  requestAnimationFrame(() => {
+    const one = el.hintText.scrollHeight || 1;
+    // 匀速：每秒约 30px（行高随字号变，长文本时长相应变长）
+    const dur = Math.max(4, Math.round(one / 30));
+    el.hintTrack.style.animationDuration = `${dur}s`;
+  });
 }
 
 function renderName(name) {

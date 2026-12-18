@@ -347,6 +347,22 @@
               </select>
               <input id="cfg-app-ds-color" type="color" value="#0f172a" title="固定颜色" />
             </label>
+            <label class="row">提示横幅字体
+              <input id="cfg-app-hint-family" list="cfg-app-hint-fonts" placeholder="留空 = 系统默认字体" />
+              <datalist id="cfg-app-hint-fonts">
+                <option value="Microsoft YaHei UI"></option>
+                <option value="Microsoft YaHei"></option>
+                <option value="SimHei"></option>
+                <option value="KaiTi"></option>
+                <option value="FangSong"></option>
+                <option value="Segoe UI"></option>
+              </datalist>
+            </label>
+            <label class="row">提示字号（px） <input id="cfg-app-hint-size" type="number" min="10" max="72" value="20" /></label>
+            <p class="hint">
+              常驻提示的滚动横幅：任务栏条在姓名与状态点之间向左连续平移（固定 400px 宽），
+              桌面信息条在下部区域向上连续滚动（支持多行）。默认 20px 金色字，两条信息条字体设置共用。
+            </p>
           </fieldset>
 
       <fieldset>

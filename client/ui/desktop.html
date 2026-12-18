@@ -25,8 +25,14 @@
         <span id="hostname">—</span>
       </div>
 
-      <!-- 教师端设的常驻提示（一直显示，直到教师清空） -->
-      <div class="hint" id="hint" hidden></div>
+      <!-- 教师端设的常驻提示（一直显示，直到教师清空）：
+           占满下部区域，向上连续滚动，支持多行文本（换行保留） -->
+      <div class="hint" id="hint" hidden>
+        <div class="hint-track" id="hint-track">
+          <div class="hint-text" id="hint-text"></div>
+          <div class="hint-text" id="hint-text-copy" aria-hidden="true"></div>
+        </div>
+      </div>
 
       <!-- 教师端发的一次性消息（到时自动消失） -->
       <div class="notice" id="notice" hidden></div>

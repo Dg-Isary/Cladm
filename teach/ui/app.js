@@ -809,6 +809,8 @@ async function loadConfig() {
     $("cfg-app-tb-color").value = c.appearance?.taskbar?.color ?? "#ffffff";
     $("cfg-app-ds-mode").value = c.appearance?.desktop?.mode ?? "dark";
     $("cfg-app-ds-color").value = c.appearance?.desktop?.color ?? "#0f172a";
+    $("cfg-app-hint-family").value = c.appearance?.hint?.family ?? "";
+    $("cfg-app-hint-size").value = c.appearance?.hint?.size ?? 20;
 
     $("cfg-teacher").value = c.teacher_addr ?? "";
     $("cfg-rev").textContent = `当前策略 r${c.rev ?? 0}`;
@@ -849,6 +851,11 @@ async function saveConfig() {
   c.appearance = {
     taskbar: { mode: $("cfg-app-tb-mode").value, color: $("cfg-app-tb-color").value },
     desktop: { mode: $("cfg-app-ds-mode").value, color: $("cfg-app-ds-color").value },
+    hint: {
+      size: Math.min(72, Math.max(10, Number($("cfg-app-hint-size").value) || 20)),
+      color: loadedConfig.appearance?.hint?.color || "#ffd700",
+      family: $("cfg-app-hint-family").value.trim(),
+    },
   };
 
   c.teacher_addr = $("cfg-teacher").value.trim() || null;
