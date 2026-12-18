@@ -115,6 +115,39 @@ fn handle_agent(ctx: Arc<Ctx>, stream: TcpStream) {
     }));
     tracing::info!("座位 {seat_id} 已接入（策略 r{}）", cfg.rev);
 
+    // 点名进行中：新上线（或重连）的学生机也要立刻弹点名窗口。
+    // 之前只在 start_rollcall 那一刻广播一次，等待期间才开机的学生机收不到，
+    // 于是「人在名单里、机器在线，就是不弹窗」。
+    // 已经在本场确认过（已占住名字）的座位不再补发 —— 他们的窗口在确认后已自动退出。
+    {
+        let roll = ctx.roll.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if roll.active && roll.session_id != 0 {
+            let already = ctx
+                .store
+                .claim_of(roll.session_id, &seat_id)
+                .ok()
+                .flatten()
+                .is_some();
+            if already {
+                tracing::info!("[{seat_id}] 点名进行中上线：本场已确认过，不再弹点名窗口");
+            } else {
+                let sent = tx
+                    .try_send(encode_line(&TeacherMsg::Command {
+                        command: cladm_proto::Command::StartRollCall {
+                            session_id: roll.session_id,
+                            names: roll.names.clone(),
+                            mode: roll.mode,
+                        },
+                    }))
+                    .is_ok();
+                tracing::info!(
+                    "[{seat_id}] 点名进行中上线：已补发点名弹窗（场次 {}，送达={sent}）",
+                    roll.session_id
+                );
+            }
+        }
+    }
+
     loop {
         line.clear();
         match reader.read_line(&mut line) {

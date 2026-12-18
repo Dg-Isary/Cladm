@@ -168,6 +168,7 @@ pub fn push_rollcall_start(
     mode: RollMode,
 ) {
     hub.begin_rollcall(session_id, mode);
+    hub.set_rollcall_names(names.clone());
     // 和下课提示一样：界面不在就等于"老师点了但学生机毫无反应"，
     // 这一条必须在日志里说出来，否则完全静默、无从排查。
     let n = connected_clients();
@@ -314,6 +315,34 @@ pub(crate) fn handle_conn(hub: &Arc<Hub>, mut conn: pipe::Connection) {
         "新连接 #{id} 的配置已入队（Config + DisplayName），当前在线 {} 个",
         connected_clients()
     );
+    // 点名进行中：如果界面进程是晚于老师发起点名才连上的（刚开机/界面重启），
+    // 也要把点名窗口补弹出来。只发给这个新连接 —— 不能 broadcast，
+    // 否则已经弹着窗、正在选名字的其他界面会被重置。
+    if let Some((session_id, mode, names)) = hub.active_rollcall_info() {
+        let name_count = names.len();
+        if let Ok(line) = serde_json::to_string(&ServerMsg::RollCallStart {
+            session_id,
+            names,
+            mode,
+        }) {
+            fn send_one(id: u64, line: &str) -> bool {
+                let sent = |v: &Vec<WriterSlot>| {
+                    v.iter()
+                        .find(|s| s.id == id)
+                        .map(|s| s.tx.try_send(line.to_string()).is_ok())
+                        .unwrap_or(false)
+                };
+                match slots().lock() {
+                    Ok(v) => sent(&v),
+                    Err(p) => sent(&p.into_inner()),
+                }
+            }
+            let sent = send_one(id, &line);
+            tracing::info!(
+                "新连接 #{id} 接入时点名进行中：补发点名弹窗（场次 {session_id}，{name_count} 个名字，送达={sent}）"
+            );
+        }
+    }
 
     loop {
         match conn.read_line() {

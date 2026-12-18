@@ -195,6 +195,15 @@ fn dismiss_rollcall(app: tauri::AppHandle, session_id: u64) -> Result<(), String
     Ok(())
 }
 
+/// 老师已确认：学生端点名窗口自动退出（界面侧兜底；bridge 里 1.5s 后也会隐藏）。
+#[tauri::command]
+fn hide_rollcall_window(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window("rollcall") {
+        w.hide().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// 下课窗口晚于事件就绪时问一次当前状态。
 #[tauri::command]
 fn dismissal_state(app: tauri::AppHandle) -> Option<bridge::DismissalInfo> {
@@ -554,6 +563,7 @@ fn main() {
             unpick_name,
             ink_recognize,
             dismiss_rollcall,
+            hide_rollcall_window,
             dismissal_state,
             cfg_state,
             cfg_discover,

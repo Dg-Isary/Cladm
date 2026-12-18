@@ -100,6 +100,8 @@ pub struct Hub {
     pub display_name_ts: RwLock<i64>,
     /// 正在进行的点名场次与其弹窗形态；`None` 表示没有点名在跑。
     pub active_rollcall: Mutex<Option<(u64, RollMode)>>,
+    /// 当前场次的名单（界面进程晚连上时补弹点名窗口要用）。
+    pub rollcall_names: Mutex<Vec<String>>,
     /// 正在排队的下课场次与它的取消令牌。
     pub active_dismissal: Mutex<Option<(u64, Arc<std::sync::atomic::AtomicBool>)>>,
 
@@ -148,6 +150,7 @@ impl Hub {
             display_name: RwLock::new(persisted_name),
             display_name_ts: RwLock::new(persisted_ts),
             active_rollcall: Mutex::new(None),
+            rollcall_names: Mutex::new(Vec::new()),
             active_dismissal: Mutex::new(None),
             browse_seen: Mutex::new(std::collections::HashMap::new()),
         }
@@ -388,6 +391,32 @@ impl Hub {
 
     pub fn end_rollcall(&self) {
         *self.active_rollcall.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    /// 记下当前场次的名单（界面进程晚连上时补弹窗用）。
+    pub fn set_rollcall_names(&self, names: Vec<String>) {
+        *self
+            .rollcall_names
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = names;
+    }
+
+    /// 正在进行的点名：场次、形态、名单。没在点名 = None。
+    /// 界面进程（重新）连上来时用它补弹点名窗口 —— 点名进行中才开机的学生机
+    /// 也能马上看到名单。
+    pub fn active_rollcall_info(&self) -> Option<(u64, RollMode, Vec<String>)> {
+        let cur = *self
+            .active_rollcall
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        cur.map(|(id, mode)| {
+            let names = self
+                .rollcall_names
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            (id, mode, names)
+        })
     }
 
     /// 校验场次很重要：学生可能拖到下一场点名才点，迟到的选择不该算数。

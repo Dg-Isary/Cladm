@@ -364,6 +364,15 @@ document.getElementById("rc-ink-recognize")?.addEventListener("click", async () 
         setTitleAndHint("老师已确认，谢谢", p.name ? `已记录：${p.name}` : "");
         if (el.typedHint) el.typedHint.textContent = "老师已确认";
         renderPick();
+        // 老师确认了 → 窗口自动退出：先让人看完"已确认"，再隐藏窗口。
+        // （界面侧兜底；bridge 收到 RollConfirm{ok:true} 也会在 1.5s 后隐藏。）
+        setTimeout(() => {
+          try {
+            core?.invoke?.("hide_rollcall_window");
+          } catch (err) {
+            console.error(err);
+          }
+        }, 1500);
       } else {
         selected = null;
         rejected = p.reason || "";
