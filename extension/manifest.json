@@ -1,15 +1,27 @@
 {
   "manifest_version": 3,
   "name": "cladm 浏览记录上报",
-  "version": "4.0",
+  "version": "4.1",
   "description": "上报课堂用机的浏览链接、标题与来源，供教师端倒查。",
   "minimum_chrome_version": "110",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
   "permissions": ["webNavigation", "tabs", "storage", "alarms"],
   "host_permissions": ["http://127.0.0.1/*"],
   "background": {
     "service_worker": "background.js"
   },
   "action": {
-    "default_title": "cladm 上报状态"
+    "default_title": "cladm 上报状态",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
   }
 }

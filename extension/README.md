@@ -63,21 +63,27 @@
   看守策略键：被删 / 被改会自动写回，同时给教师端记一条 Tamper 篡改事件。
 - **注意**：油猴版（方式二）没有这层保护，依赖 Tampermonkey 本身；彻底兜底（服务端直读浏览器 History 库）尚未接入。
 
+## 图标
+
+`extension/icons/icon{16,32,48,128}.png`：蓝底白字 C + 右下绿点（上报中）。
+manifest 的 `icons` 与 `action.default_icon` 都指向它们。
+**不配图标时 Edge 的扩展管理页会显示一个黄色问号**（加载项列表里认不出这个扩展）——
+4.1 起补上了图标。
+
 ## 重新打包扩展
 
 ```powershell
-# 1) 干净目录里只放扩展本体
-New-Item -ItemType Directory -Force target\ext-stage | Out-Null
-Copy-Item extension\manifest.json,extension\background.js target\ext-stage\
+# 一条命令：读 manifest.json / background.js / icons/*，用 cladm-ext.pem 签 CRX3，
+# 写 extension/dist/cladm-ext.crx 和 extension/dist/cladm-ext.id（ID + 版本）
+node extension\tools\pack-crx.js
 
-# 2) Chrome 打包（密钥固定 → ID 不变）
-& "C:\Program Files\Google\Chrome\Application\chrome.exe" `
-  --pack-extension=target\ext-stage --pack-extension-key=extension\cladm-ext.pem
-Copy-Item target\ext-stage.crx extension\dist\cladm-ext.crx
-
-# 3) 确认 ID 没变（变了就要同步改注册表登记）
+# 确认 ID 没变（变了就要同步改注册表登记）；改扩展内容/图标后记得把 manifest.version +0.1
 node extension\tools\compute-id.js
 ```
+
+说明：`pack-crx.js` 不依赖 Chrome/Edge（自带 zip + CRX3 protobuf + RSA 签名）。
+改版本号是必要的：浏览器按 `cladm-ext.id` 的第二行版本对比已装的旧版（4.0 → 4.1）才会自动更新；
+`cladm-ext.pem` 保持不变，ID 才不变，注册表登记/企业策略才继续生效。
 
 ## 记录格式
 
