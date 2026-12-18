@@ -837,9 +837,25 @@ pub struct BlockPolicy {
     /// 名单完全由教师端配置，学生端不内置。
     #[serde(default)]
     pub protect: Vec<String>,
+    /// 禁止安装新软件：写 Windows Installer 企业策略（DisableMSI=2、DisableUserInstalls=1），
+    /// 并把常见安装器文件名并入 DisallowRun / 查杀名单（见 [`BlockPolicy::INSTALLER_EXES`]）。
+    #[serde(default)]
+    pub block_install: bool,
 }
 
 impl BlockPolicy {
+    /// 「禁止安装新软件」开启时，额外要拦的常见安装器文件名。
+    ///
+    /// 只挡 Windows Installer 这条通道不够 —— 绿色版 / 自解压 EXE 安装器
+    /// （setup.exe、install.exe…）不走 MSI，这里按文件名一并拦。
+    pub const INSTALLER_EXES: [&'static str; 5] = [
+        "msiexec.exe",
+        "setup.exe",
+        "install.exe",
+        "installer.exe",
+        "setup64.exe",
+    ];
+
     /// 该可执行文件是否受保护（按文件名、忽略大小写与路径）。
     pub fn is_protected(&self, exe: &str) -> bool {
         let leaf = exe
@@ -874,6 +890,7 @@ impl Default for BlockPolicy {
             kill_running: true,
             scan_ms: 5000,
             protect: Vec::new(),
+            block_install: false,
         }
     }
 }

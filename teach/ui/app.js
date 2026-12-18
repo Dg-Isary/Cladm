@@ -788,8 +788,9 @@ async function loadConfig() {
     const c = loadedConfig;
     $("cfg-block-enabled").checked = !!c.block?.enabled;
     $("cfg-block-registry").checked = !!c.block?.use_registry;
-    $("cfg-block-kill").checked = !!c.block?.kill_running;
-    $("cfg-block-exes").value = (c.block?.exes ?? []).join("\n");
+$("cfg-block-kill").checked = !!c.block?.kill_running;
+$("cfg-block-install").checked = !!c.block?.block_install;
+$("cfg-block-exes").value = (c.block?.exes ?? []).join("\n");
 
     $("cfg-ec-enabled").checked = !!c.eclass?.enabled;
     $("cfg-ec-restart").checked = !!c.eclass?.auto_restart;
@@ -832,8 +833,9 @@ async function saveConfig() {
 
   c.block.enabled = $("cfg-block-enabled").checked;
   c.block.use_registry = $("cfg-block-registry").checked;
-  c.block.kill_running = $("cfg-block-kill").checked;
-  c.block.exes = lines("cfg-block-exes");
+c.block.kill_running = $("cfg-block-kill").checked;
+c.block.block_install = $("cfg-block-install").checked;
+c.block.exes = lines("cfg-block-exes");
 
   c.eclass.enabled = $("cfg-ec-enabled").checked;
   c.eclass.auto_restart = $("cfg-ec-restart").checked;

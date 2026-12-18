@@ -299,6 +299,13 @@
             <label class="row"><input type="checkbox" id="cfg-block-enabled" /> 启用拦截</label>
             <label class="row"><input type="checkbox" id="cfg-block-registry" /> 写机器级注册表（HKLM DisallowRun）</label>
             <label class="row"><input type="checkbox" id="cfg-block-kill" /> 扫描并结束已运行进程</label>
+            <label class="row"><input type="checkbox" id="cfg-block-install" /> 禁止安装新软件</label>
+            <p class="hint">
+              「禁止安装新软件」（需先勾上面的<b>启用拦截</b>）：写 Windows Installer 企业策略
+              （<code>DisableMSI=2</code>、<code>DisableUserInstalls=1</code>），并把
+              <code>msiexec.exe / setup.exe / install.exe / installer.exe / setup64.exe</code>
+              并入拦截名单（受「写机器级注册表」「扫描并结束进程」控制）。取消勾选即清除。
+            </p>
             <p class="hint">每行一个可执行文件名，例如 <code>javaw.exe</code>。留空表示不拦任何程序。</p>
             <textarea id="cfg-block-exes" rows="7" spellcheck="false"></textarea>
           </fieldset>

@@ -288,8 +288,9 @@ td.url { max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-spac
   grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
   gap: 14px;
   align-content: start;
-  /* 每张卡片按自己的内容高度，不再被同行最高的卡片拉长（留下大块空白） */
-  align-items: start;
+  /* 卡片高低不齐：统一最小高度（230px），同行再拉伸到最高那张 → 看起来齐整 */
+  align-items: stretch;
+  grid-auto-rows: minmax(230px, auto);
 }
 
 /* ===== 策略页顶部快捷导航（功能多了，点一下直接滚到对应卡片） ===== */
@@ -305,7 +306,7 @@ td.url { max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-spac
 }
 .settings-nav .grow { flex: 1 1 auto; }
 .settings-nav button.ghost.mini { padding: 3px 9px; font-size: 11.5px; }
-.settings fieldset { min-width: 0; }
+.settings fieldset { min-width: 0; min-height: 230px; }
 
 /* 常驻提示编辑框：多行文本，给足高度好编辑 */
 #cfg-ov-hint {

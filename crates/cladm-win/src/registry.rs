@@ -260,6 +260,88 @@ pub fn read_hklm_string(path: &str, name: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
+// 禁止安装新软件（Windows Installer 企业策略）
+// ---------------------------------------------------------------------------
+//
+// * DisableMSI = 2          所有用户的 Windows Installer（MSI）都被禁用
+// * DisableUserInstalls = 1 连「每用户安装」也禁掉（Chrome/微信这类默认按用户装的也走不了）
+//
+// 只写 HKLM\SOFTWARE\Policies\Microsoft\Windows\Installer 下的这两个值，不删整个键。
+// 这条只管 Windows Installer 通道；绿色版 / 自解压 EXE 安装器还要靠
+// DisallowRun 里并入的常见安装器文件名（BlockPolicy::INSTALLER_EXES）与进程查杀兜底。
+
+const INSTALLER_POLICY_PATH: &str = r"SOFTWARE\Policies\Microsoft\Windows\Installer";
+
+/// 写入「禁止安装新软件」的两个策略值（幂等）。
+pub fn apply_install_block() -> Result<Vec<String>> {
+    let key = create_key_at(INSTALLER_POLICY_PATH)?;
+    let a = set_dword(key, "DisableMSI", 2);
+    let b = set_dword(key, "DisableUserInstalls", 1);
+    let _ = unsafe { RegCloseKey(key) };
+    a?;
+    b?;
+    Ok(vec![
+        "DisableMSI".to_string(),
+        "DisableUserInstalls".to_string(),
+    ])
+}
+
+/// 清掉「禁止安装新软件」的两个值（不禁用时调用；键不存在 = 本来就没禁）。
+pub fn clear_install_block() -> Result<()> {
+    let path_w = crate::to_wide(INSTALLER_POLICY_PATH);
+    let mut key = HKEY::default();
+    let err = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(path_w.as_ptr()),
+            None,
+            KEY_WRITE,
+            &mut key,
+        )
+    };
+    if !err.is_ok() {
+        return Ok(());
+    }
+    let a = delete_value(key, "DisableMSI");
+    let b = delete_value(key, "DisableUserInstalls");
+    let _ = unsafe { RegCloseKey(key) };
+    a?;
+    b
+}
+
+/// 读一个 HKLM 下的 DWORD 值（不存在 / 类型不对 → None）。
+pub fn read_hklm_dword(path: &str, name: &str) -> Option<u32> {
+    let path_w = crate::to_wide(path);
+    let mut key = HKEY::default();
+    let err = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(path_w.as_ptr()),
+            None,
+            KEY_READ,
+            &mut key,
+        )
+    };
+    if !err.is_ok() {
+        return None;
+    }
+    let v = get_value(key, name).and_then(|(_, b)| {
+        if b.len() >= 4 {
+            Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        } else {
+            None
+        }
+    });
+    let _ = unsafe { RegCloseKey(key) };
+    v
+}
+
+/// 「禁止安装新软件」策略是否完整生效（两个值都对）。
+pub fn install_block_ok() -> bool {
+    read_hklm_dword(INSTALLER_POLICY_PATH, "DisableMSI") == Some(2)
+        && read_hklm_dword(INSTALLER_POLICY_PATH, "DisableUserInstalls") == Some(1)
+}
+// ---------------------------------------------------------------------------
 // 浏览器扩展的"外部安装"注册表键
 // ---------------------------------------------------------------------------
 //
