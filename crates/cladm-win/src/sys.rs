@@ -616,3 +616,51 @@ pub fn local_time() -> LocalTime {
         second: st.wSecond,
     }
 }
+
+/// UTC 毫秒时间戳 → **本机本地时间**（跟随系统时区，含夏令时与历史偏移）。
+///
+/// 用 `SystemTimeToTzSpecificLocalTime(NULL, …)` 让 Windows 按「当前系统时区」换算 ——
+/// 不是写死 +8，也不是 UTC。记录（事件/浏览/上机/点名导出）的时间显示全部经它，
+/// 系统换时区后立即跟着变。极端/非法时间转换失败时退化为 UTC 视图，不 panic。
+pub fn local_time_from_ms(ms: i64) -> LocalTime {
+    use windows::Win32::Foundation::SYSTEMTIME;
+    use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
+
+    let secs = ms.div_euclid(1000);
+    let (y, m, d) = crate::logging::civil_from_days(secs.div_euclid(86_400));
+    let rem = secs.rem_euclid(86_400);
+    let utc = SYSTEMTIME {
+        wYear: y as u16,
+        wMonth: m as u16,
+        wDay: d as u16,
+        wDayOfWeek: 0,
+        wHour: (rem / 3600) as u16,
+        wMinute: ((rem % 3600) / 60) as u16,
+        wSecond: (rem % 60) as u16,
+        wMilliseconds: ms.rem_euclid(1000) as u16,
+    };
+    let mut local = SYSTEMTIME::default();
+    let ok = unsafe { SystemTimeToTzSpecificLocalTime(None, &utc, &mut local) }.is_ok();
+    if ok && local.wYear != 0 {
+        LocalTime {
+            year: local.wYear,
+            month: local.wMonth,
+            day: local.wDay,
+            weekday: local.wDayOfWeek,
+            hour: local.wHour,
+            minute: local.wMinute,
+            second: local.wSecond,
+        }
+    } else {
+        // 退化：按 UTC 显示（总比 panic/空白好）
+        LocalTime {
+            year: y as u16,
+            month: m as u16,
+            day: d as u16,
+            weekday: 0,
+            hour: (rem / 3600) as u16,
+            minute: ((rem % 3600) / 60) as u16,
+            second: (rem % 60) as u16,
+        }
+    }
+}

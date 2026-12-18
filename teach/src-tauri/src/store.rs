@@ -794,16 +794,25 @@ impl Store {
     }
 }
 
-/// 把时间戳渲染成 `YYYY-MM-DD HH:MM:SS`（UTC，排序稳定）。
+/// 把毫秒时间戳渲染成 `YYYY-MM-DD HH:MM:SS`（**本机本地时间**，跟随系统时区/夏令时）。
+///
+/// 走 `cladm_win::sys::local_time_from_ms`（Windows `SystemTimeToTzSpecificLocalTime`）：
+/// 系统时区改了、或处于夏令时，导出 CSV / 上机记录 / 点名签到时间都会跟着变。
+/// （旧版这里按 UTC 渲染，记录时间比系统钟慢几个小时。）
 pub fn fmt_ts(ms: i64) -> String {
-    let secs = ms / 1000;
-    let (y, m, d) = cladm_win::logging::civil_from_days(secs / 86_400);
-    let rem = secs % 86_400;
+    let lt = cladm_win::sys::local_time_from_ms(ms);
     format!(
-        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}",
-        rem / 3600,
-        (rem % 3600) / 60,
-        rem % 60
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        lt.year, lt.month, lt.day, lt.hour, lt.minute, lt.second
+    )
+}
+
+/// 导出文件名用的本机时间戳 `YYYYMMDD-HHMMSS`（本地时间；不含 `:` 等文件名非法字符）。
+pub fn fmt_stamp(ms: i64) -> String {
+    let lt = cladm_win::sys::local_time_from_ms(ms);
+    format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}",
+        lt.year, lt.month, lt.day, lt.hour, lt.minute, lt.second
     )
 }
 
@@ -1050,8 +1059,30 @@ mod tests {
 
     #[test]
     fn timestamp_formatting_is_stable() {
-        assert_eq!(fmt_ts(0), "1970-01-01 00:00:00");
-        assert_eq!(fmt_ts(86_400_000), "1970-01-02 00:00:00");
+        // fmt_ts 现在渲染**本机本地时间**（跟随系统时区），不再固定 UTC。
+        // 与本机 GetLocalTime 对照：fmt_ts(now) 应与当前本地钟同分同秒（允许跨秒/跨分 1 分钟误差）。
+        let now = now_ms();
+        let got = fmt_ts(now);
+        assert_eq!(got.len(), 19, "YYYY-MM-DD HH:MM:SS 固定 19 位: {got}");
+        assert_eq!(fmt_ts(86_400_000).len(), 19);
+        assert_eq!(fmt_stamp(now).len(), 15, "YYYYMMDD-HHMMSS: {}", fmt_stamp(now));
+        // 与同机 Windows 本地时间比：小时/分钟应一致（跨分钟边界最多差 1 分钟）
+        let lt = cladm_win::sys::local_time();
+        let want_min = lt.hour as i64 * 60 + lt.minute as i64;
+        let got_min = got[11..13].parse::<i64>().unwrap() * 60 + got[14..16].parse::<i64>().unwrap();
+        let diff = (want_min - got_min).abs();
+        assert!(
+            diff <= 1 || diff >= 1439,
+            "fmt_ts(now)={got} 应为本机本地时间（GetLocalTime {:02}:{:02}）",
+            lt.hour, lt.minute
+        );
+        // 固定时刻：与 local_time_from_ms 的结果逐字段一致（确定性）
+        let ms = 1_797_600_000_000i64;
+        let l2 = cladm_win::sys::local_time_from_ms(ms);
+        assert_eq!(
+            fmt_ts(ms),
+            format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", l2.year, l2.month, l2.day, l2.hour, l2.minute, l2.second)
+        );
     }
 
     // ---- 点名占用：不允许代点、一机一名、不可重复 ----

@@ -144,18 +144,49 @@ pub fn init_logging(
     let _ = tracing_subscriber::fmt()
         .with_writer(writer)
         .with_env_filter(filter)
+        .with_timer(LocalTimer)
         .with_ansi(false)
         .with_target(false)
         .try_init();
 }
 
-fn today_key() -> String {
-    let secs = std::time::SystemTime::now()
+fn now_ms_epoch() -> i64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let (y, m, d) = civil_from_days((secs / 86_400) as i64);
-    format!("{y:04}-{m:02}-{d:02}")
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 日志时间戳：**本机本地时间**（跟随系统时区）。
+///
+/// 之前用 tracing-subscriber 的默认计时器（UTC `…Z`），日志比系统时间差 8 小时；
+/// 日志文件名 `prefix-YYYY-MM-DD.log` 也按 UTC 日期切，到了凌晨 8 点才换天。
+struct LocalTimer;
+
+impl tracing_subscriber::fmt::time::FormatTime for LocalTimer {
+    fn format_time(
+        &self,
+        w: &mut tracing_subscriber::fmt::format::Writer<'_>,
+    ) -> std::fmt::Result {
+        let ms = now_ms_epoch();
+        let lt = crate::sys::local_time_from_ms(ms);
+        write!(
+            w,
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
+            lt.year,
+            lt.month,
+            lt.day,
+            lt.hour,
+            lt.minute,
+            lt.second,
+            ms.rem_euclid(1000)
+        )
+    }
+}
+
+fn today_key() -> String {
+    let lt = crate::sys::local_time_from_ms(now_ms_epoch());
+    format!("{:04}-{:02}-{:02}", lt.year, lt.month, lt.day)
 }
 
 /// 由 Unix 天数换算公历年月日（Howard Hinnant 算法）。

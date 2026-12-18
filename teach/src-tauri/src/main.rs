@@ -1405,9 +1405,8 @@ fn export_csv(
         other => return Err(format!("未知导出类型: {other}")),
     };
 
-    // 建议文件名带日期，老师一眼能看出是哪天的。
-    let stamp = store::now_ms();
-    let suggested = format!("{name}-{stamp}.csv");
+    // 建议文件名带本机日期时间（本地时区）：事件日志-20261219-011530.csv，一眼能看出是哪天的。
+    let suggested = format!("{name}-{}.csv", store::fmt_stamp(store::now_ms()));
     let owner = window.hwnd().ok().map(|h| h.0 as isize);
     let Some(path) = cladm_win::shell::save_file_dialog(
         &format!("导出{name}"),
