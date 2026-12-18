@@ -618,11 +618,16 @@ function bindClassPicker() {
 }
 
 function openRollcall() {
+  const pickedSeats = selSeats();
+  const targetNote = pickedSeats.length
+    ? `已选 <b>${pickedSeats.length}</b> 个座位 —— 本次只对选中的座位点名（${esc(pickedSeats.join("、"))}）。`
+    : `未选择座位 —— 本次对<b>全部在线座位</b>点名。要只对特定的人点名，先在座位页选中座位，再点「点名」。`;
   openDialog(`
     <h2>点名</h2>
     <p class="note">两种形态：<b>从名单选择</b>——弹窗列出名单让学生点自己的名字；
     <b>手写姓名</b>——弹窗给输入框，学生自己写。手写时不在名单里也可以提交，
     教师端会标记为「不在名单」。</p>
+    <p class="note" id="rc-target">${targetNote}</p>
     <div class="row">形态
       <select id="rc-mode">
         <option value="pick">从名单选择</option>
@@ -660,6 +665,7 @@ function openRollcall() {
         names,
         mode,
         className: $("rc-class").value || null,
+        seats: pickedSeats.length ? pickedSeats : null,
       });
       window.__rcSession = r.session;
       if (r.sent === 0) {
@@ -969,6 +975,25 @@ $("btn-clear-name").addEventListener("click", async () => {
   }
 });
 $("btn-rollcall").addEventListener("click", openRollcall);
+// 等待签到窗口被关掉后，不用重新发起点名：从主界面重新打开它。
+$("btn-roll-wait").addEventListener("click", async () => {
+  try {
+    const active = await invoke("open_roll_wait");
+    if (!active) toast("当前没有进行中的点名", true);
+  } catch (e) {
+    toast(`打开等待签到窗口失败: ${e}`, true);
+  }
+});
+// 结束本轮点名（等待签到窗口里不再放结束按钮）：所有学生端点名窗口都会关闭。
+$("btn-roll-end").addEventListener("click", async () => {
+  try {
+    const r = await invoke("end_rollcall");
+    if (!r.ended) return toast("当前没有进行中的点名");
+    toast(`已结束本轮点名，${r.sent} 台学生端的点名窗口已关闭`);
+  } catch (e) {
+    toast(`结束点名失败: ${e}`, true);
+  }
+});
 $("btn-dismiss").addEventListener("click", () => openDismiss("shutdown"));
 $("btn-dismiss-restart").addEventListener("click", () => openDismiss("restart"));
 

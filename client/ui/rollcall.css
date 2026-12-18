@@ -132,6 +132,8 @@ main {
   flex: 1;
   overflow-y: auto;
   padding: 8px 20px 14px;
+  display: flex;
+  flex-direction: column;
 }
 
 /* 形态容器：撑满中间区域，让 main 自己滚动 */
@@ -204,6 +206,33 @@ button.primary:active {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
   gap: 10px;
+}
+
+/* 全名列表（第二层）：按 60 人 / 1080p 铺满屏幕设计 ——
+   格子随行高拉伸，字号由 JS 按格子高度算（--name-font，约 44px @1080p）。 */
+#rc-list.names {
+  flex: 1;
+  align-content: stretch;
+  grid-auto-rows: minmax(0, 1fr);
+}
+
+#rc-list.names .chip {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: var(--name-font, 32px);
+  line-height: 1.15;
+  padding: 4px 8px;
+  min-height: 0;
+}
+
+/* 姓氏页多彩（颜色由 JS 按调色板给，不含红色系） */
+.chip.surname-chip {
+  font-weight: 700;
+}
+
+.chip.surname-chip:hover {
+  filter: brightness(0.96);
 }
 
 .chip {

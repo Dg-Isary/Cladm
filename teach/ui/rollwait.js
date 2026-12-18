@@ -34,7 +34,6 @@ const el = {
   grid: document.getElementById("rw-grid"),
   auto: document.getElementById("rw-auto"),
   all: document.getElementById("rw-all"),
-  end: document.getElementById("rw-end"),
   close: document.getElementById("rw-close"),
   msg: document.getElementById("rw-msg"),
   signedN: document.getElementById("rw-signed-n"),
@@ -104,7 +103,6 @@ function render(st) {
   el.onlineN.textContent = String(st.online ?? 0);
   el.pendBtnN.textContent = String(pendingN);
   el.all.disabled = !active || pendingN === 0;
-  el.end.disabled = !active;
 
   if (!autoTouched) el.auto.checked = !!st.autoConfirm;
 
@@ -213,17 +211,7 @@ el.close.addEventListener("click", async () => {
   }
 });
 
-// 结束本轮点名：学生端（已确认的早已退出）还开着的点名窗口全部关闭。
-el.end.addEventListener("click", async () => {
-  if (!lastState) return;
-  try {
-    await invoke("stop_rollcall", { sessionId: lastState.sessionId });
-    el.msg.textContent = "已结束本轮点名，学生端点名窗口已关闭";
-    poll();
-  } catch (e) {
-    el.msg.textContent = `结束点名失败: ${e}`;
-  }
-});
+
 
 window.addEventListener("focus", poll);
 setInterval(poll, 600);

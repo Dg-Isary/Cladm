@@ -361,6 +361,7 @@ async fn start_rollcall(
     names: Vec<String>,
     mode: RollMode,
     class_name: Option<String>,
+    seats: Option<Vec<String>>,
 ) -> Result<serde_json::Value, String> {
     // 场次号必须大于库里已有的最大场次（见 next_seq 的说明）。
     let latest = st(state.store.latest_roll_session())?.unwrap_or(0);
@@ -386,24 +387,61 @@ async fn start_rollcall(
     if let Err(e) = state.store.set_roll_roster(session, &roster) {
         tracing::warn!("记录点名应到名单失败: {e}");
     }
-    let cleared = state.registry.broadcast(&TeacherMsg::Command {
-        command: Command::ClearName,
-    });
-    tracing::info!("新的一次上机：已通知 {cleared} 台清空旧姓名");
+    // 座位页里勾选的座位 = 「只对这些人点名」（例如给还没点名/还没确认的座位单独发一次）。
+    // 不传或空 = 全部在线座位。
+    let targets: Option<Vec<String>> = seats
+        .map(|v| {
+            v.into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty());
 
-    let sent = state.registry.broadcast(&TeacherMsg::Command {
+    let cleared = match &targets {
+        Some(list) => list
+            .iter()
+            .filter(|seat| {
+                state.registry.send_to(
+                    seat,
+                    &TeacherMsg::Command {
+                        command: Command::ClearName,
+                    },
+                )
+            })
+            .count(),
+        None => state.registry.broadcast(&TeacherMsg::Command {
+            command: Command::ClearName,
+        }),
+    };
+    tracing::info!(
+        "新的一次上机：已通知 {cleared} 台清空旧姓名{}",
+        if targets.is_some() { "（仅选中座位）" } else { "" }
+    );
+
+    let start_cmd = TeacherMsg::Command {
         command: Command::StartRollCall {
             session_id: session,
             names,
             mode,
         },
-    });
+    };
+    let sent = match &targets {
+        Some(list) => list
+            .iter()
+            .filter(|seat| state.registry.send_to(seat, &start_cmd))
+            .count(),
+        None => state.registry.broadcast(&start_cmd),
+    };
     if sent == 0 {
         // 老师点了"发起点名"却毫无反应，绝大多数情况就是这里：
         // 一台在线的学生机都没有。必须说清楚，否则会以为功能没做。
         tracing::warn!("点名场次 {session} 已发起，但没有在线学生机收到（0 台）");
     } else {
-        tracing::info!("点名场次 {session} 已下发到 {sent} 台");
+        tracing::info!(
+            "点名场次 {session} 已下发到 {sent} 台{}",
+            if targets.is_some() { "（仅选中座位）" } else { "" }
+        );
     }
     // 老师点「点名」→ 显示「等待签到」窗口（学生一选中就亮起，显示座位号）。
     //
@@ -639,6 +677,52 @@ fn hide_roll_wait(app: tauri::AppHandle) {
             let _ = w.hide();
         }
     });
+}
+
+/// 主界面「等待签到」按钮：等待窗口被关掉后，从这里重新打开。
+/// 返回是否真的有点名在跑（没有就不开窗，界面提示"当前没有进行中的点名"）。
+#[tauri::command]
+async fn open_roll_wait(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<bool, String> {
+    let active = {
+        let r = state.roll.lock().unwrap_or_else(|p| p.into_inner());
+        r.active && r.session_id != 0
+    };
+    if active {
+        show_roll_wait_window(&app);
+    }
+    Ok(active)
+}
+
+/// 主界面「结束点名」：结束当前场次，所有学生端点名窗口关闭。
+/// （等待签到窗口里不再放结束按钮 —— 那里只负责确认。）
+#[tauri::command]
+fn end_rollcall(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let (sid, active) = {
+        let mut r = state.roll.lock().unwrap_or_else(|p| p.into_inner());
+        let sid = r.session_id;
+        let active = r.active;
+        r.active = false;
+        (sid, active)
+    };
+    if !active || sid == 0 {
+        return Ok(serde_json::json!({ "ended": false, "sent": 0 }));
+    }
+    {
+        let app2 = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(w) = app2.get_webview_window("rollwait") {
+                let _ = w.hide();
+            }
+        });
+    }
+    let sent = state.registry.broadcast(&TeacherMsg::Command {
+        command: Command::StopRollCall { session_id: sid },
+    });
+    tracing::info!("老师结束点名（场次 {sid}）：已通知 {sent} 台关闭点名窗口");
+    Ok(serde_json::json!({ "ended": true, "sent": sent, "sessionId": sid }))
 }
 
 /// 当前生效场次里每个座位占着的姓名（座位 → 姓名）。
@@ -1654,6 +1738,8 @@ fn main() {
             confirm_all_roll,
             set_roll_auto_confirm,
             hide_roll_wait,
+            open_roll_wait,
+            end_rollcall,
             rollwait_diag,
             seat_names,
             clear_names,
