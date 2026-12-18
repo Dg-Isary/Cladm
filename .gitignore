@@ -1,6 +1,8 @@
 # 构建产物
 /target/
 
+/*.zip/
+
 node_modules/
 
 # 打包/调试时重定向的缓存目录（沙箱里 %LOCALAPPDATA% 不可写时用）
