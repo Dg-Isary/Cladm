@@ -105,7 +105,8 @@ pub struct TimerTask {
     /// `daily` = 每天；`weekdays` = 工作日（周一~周五）。
     #[serde(default = "default_repeat")]
     pub repeat: String,
-    /// 学生机白名单（座位号）：留空 = 全部在线座位；填了 = 只对这些座位生效。
+    /// 学生机白名单（座位号）：**不执行**定时关机/重启的机器（免关机名单）；
+    /// 其余在线机器全部执行；留空 = 不排除任何机器，全部在线机器都执行。
     #[serde(default)]
     pub seats: Vec<String>,
     #[serde(default = "default_true")]

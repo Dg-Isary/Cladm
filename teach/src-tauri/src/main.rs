@@ -169,6 +169,41 @@ mod window_tests {
         let span = now - window_start(None);
         assert!((span - 86_400_000).abs() < 5_000, "默认应为 24 小时，实际 {span}");
     }
+
+    #[test]
+    fn timer_whitelist_means_excluded_from_shutdown_not_only_targets() {
+        let online: Vec<String> = ["st01", "st02", "st03"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        // 未设白名单 → 全部在线机器都执行（不排除任何一台）
+        assert_eq!(timer_targets(&online, &[]), online);
+        // 白名单 = 不关机的机器：st02 不动，其余 st01/st03 执行
+        assert_eq!(
+            timer_targets(&online, &["st02".to_string()]),
+            vec!["st01".to_string(), "st03".to_string()]
+        );
+        // 可多选；不在线的白名单项与空白项无害
+        assert_eq!(
+            timer_targets(
+                &online,
+                &[
+                    "st01".into(),
+                    " st03 ".into(),
+                    "st99".into(),
+                    "".into()
+                ]
+            ),
+            vec!["st02".to_string()]
+        );
+        // 在线机器全在白名单里 → 没有可执行目标（调用方跳过，不误关机）
+        assert!(
+            timer_targets(&online, &["st01".into(), "st02".into(), "st03".into()]).is_empty()
+        );
+        assert_eq!(timer_targets(&online, &["".into(), "  ".into()]), online);
+        assert!(timer_targets(&[], &[]).is_empty());
+        assert!(timer_targets(&[], &["st01".into()]).is_empty());
+    }
 }
 
 #[tauri::command]
@@ -1518,6 +1553,24 @@ fn run_headless(root: PathBuf) {
     }
 }
 
+/// 定时任务的执行目标：**白名单里的机器不执行**（免关机/免重启），其余在线机器全部执行。
+///
+/// * 白名单为空（未设置）→ 全部在线机器都执行（不排除任何一台）
+/// * 白名单里有不在线的座位 → 忽略（只排除在线且在白名单里的）
+/// * 结果为空（在线机器全在白名单里 / 根本没有在线机器）→ 调用方跳过本次，不会误关机
+fn timer_targets(online: &[String], whitelist: &[String]) -> Vec<String> {
+    let white: std::collections::HashSet<&str> = whitelist
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    online
+        .iter()
+        .filter(|seat| !white.contains(seat.trim()))
+        .cloned()
+        .collect()
+}
+
 /// 定时任务线程：每 5 秒看一次本机时间，命中「已启用 + 时间一致 + 星期匹配」的任务，
 /// 就按配置文件里该动作（下课关机/下课重启）的下课参数发起一次冒泡式下课。
 /// 同一分钟内只触发一次（按 id + 当天日期时间记）。
@@ -1551,27 +1604,20 @@ fn spawn_timer_scheduler(
                         continue;
                     }
                     last_fired.insert(t.id.clone(), key);
-                    // 学生机白名单（座位号）：留空 = 所有在线座位；填了 = 只对这些座位生效。
-                    let whitelist: Option<Vec<String>> = if t.seats.is_empty() {
-                        None
-                    } else {
-                        let online = registry.online_ids();
-                        let picked: Vec<String> = t
-                            .seats
-                            .iter()
-                            .filter(|want| online.iter().any(|o| o == *want))
-                            .cloned()
-                            .collect();
-                        if picked.is_empty() {
-                            tracing::info!(
-                                "定时任务 {}（{}）：白名单座位都不在线，跳过",
-                                t.time,
-                                t.mode
-                            );
-                            continue;
-                        }
-                        Some(picked)
-                    };
+                    // 学生机白名单（座位号）= **不执行**的机器（免关机/免重启）；
+                    // 其余在线机器全部执行；白名单留空 = 不排除，全部在线机器都执行。
+                    let online = registry.online_ids();
+                    let targets = timer_targets(&online, &t.seats);
+                    if targets.is_empty() {
+                        tracing::info!(
+                            "定时任务 {}（{}）：没有可执行的在线座位（在线 {} 台，白名单排除 {} 台），跳过",
+                            t.time,
+                            t.mode,
+                            online.len(),
+                            online.len().saturating_sub(targets.len())
+                        );
+                        continue;
+                    }
                     let s = settings::load(&root);
                     let (mode, d) = match t.mode.as_str() {
                         "restart" => (DismissMode::Restart, &s.dismiss.restart),
@@ -1590,7 +1636,8 @@ fn spawn_timer_scheduler(
                         Some(d.batches),
                         Some(d.countdown_secs),
                         Some(reason),
-                        whitelist,
+                        // 白名单外的在线座位（白名单为空时 = 全部在线座位）
+                        Some(targets),
                     ) {
                         Ok(v) => tracing::info!(
                             "定时任务 {}（{}）已执行：{} 台已排队",

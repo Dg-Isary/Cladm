@@ -1555,7 +1555,7 @@ function renderTimers() {
           <td class="mono">${esc(t.time)}</td>
           <td>${t.mode === "restart" ? "下课重启" : "下课关机"}</td>
           <td>${t.repeat === "weekdays" ? "工作日（周一~周五）" : "每天"}</td>
-          <td>${t.seats && t.seats.length ? t.seats.map(esc).join("、") : "全部在线"}</td>
+          <td>${t.seats && t.seats.length ? "不执行：" + t.seats.map(esc).join("、") : "全部执行"}</td>
           <td>${esc(t.reason || "下课")}</td>
           <td><input type="checkbox" data-tm-enable="${i}" ${t.enabled ? "checked" : ""} /></td>
           <td><button class="ghost mini" data-tm-del="${i}">删除</button></td>
@@ -1570,12 +1570,8 @@ function fillTimerSeatOptions() {
   if (!sel) return;
   const picked = new Set([...sel.selectedOptions].map((o) => o.value));
   const ids = seatsCache.map((s) => s.seatId).filter(Boolean);
-  sel.innerHTML = ids
-    .map((id) => {
-      const nm = namesBySeat.get(id);
-      return `<option value="${esc(id)}">${esc(id)}${nm ? " · " + esc(nm) : ""}</option>`;
-    })
-    .join("");
+  // 只显示机器（座位号）：机器和学生无关，不跟学生姓名
+  sel.innerHTML = ids.map((id) => `<option value="${esc(id)}">${esc(id)}</option>`).join("");
   for (const o of sel.options) if (picked.has(o.value)) o.selected = true;
 }
 
