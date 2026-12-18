@@ -424,6 +424,34 @@ fn doctor(paths: &Paths) {
             }
             None => println!("  企业策略：未写入 —— Chrome/Edge 会把它当非商店扩展禁用"),
         }
+        // 逐浏览器核对「强制安装」策略是否齐全：Chrome / Edge 各自 2 个根
+        // （ExtensionSettings + ExtensionInstallForcelist；64 位 + WOW6432Node）。
+        let gaps = cladm_win::registry::extension_policy_gaps(&id);
+        let chrome_gaps = gaps.iter().filter(|p| p.contains("Google\\Chrome")).count();
+        let edge_gaps = gaps.iter().filter(|p| p.contains("Microsoft\\Edge")).count();
+        println!(
+            "  企业策略 Chrome：{}",
+            if chrome_gaps == 0 {
+                "齐全（ExtensionSettings + Forcelist，64/32 位都在）".to_string()
+            } else {
+                format!("缺 {chrome_gaps} 个键 —— 多半是没装新版学生包，或服务未以 SYSTEM 写策略")
+            }
+        );
+        println!(
+            "  企业策略 Edge  ：{}",
+            if edge_gaps == 0 {
+                "齐全（ExtensionSettings + Forcelist，64/32 位都在）".to_string()
+            } else {
+                format!("缺 {edge_gaps} 个键 —— 多半是没装新版学生包，或服务未以 SYSTEM 写策略")
+            }
+        );
+        if edge_gaps == 0 {
+            println!("    Edge 提示：未加入 AD 域的 Windows 上，Edge 的强制安装只认 Edge 加载项商店里的扩展；");
+            println!("    本扩展是自托管 crx（非商店）→ Edge 可能仍显示「未列在 Microsoft Edge 加载项中」。");
+            println!("    这是 Edge 自身限制（Chrome 的同一套策略已验证可用）。");
+        } else {
+            println!("    Edge 提示：先装新版学生包并重启服务（或重跑 cladm-studentd.exe --install）再试。");
+        }
         println!(
             "  外部安装键：{}",
             cladm_win::registry::read_external_extension_path(&id).unwrap_or_else(|| "未登记".into())
