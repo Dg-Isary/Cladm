@@ -19,7 +19,7 @@ const CLADM_APPEARANCE = (() => {
       taskbar: { mode: "light", color: "#ffffff" },
       desktop: { mode: "dark", color: "#0f172a" },
       // 常驻提示横幅的字体（任务栏横向 / 桌面纵向共用）：默认 20px 金色
-      hint: { size: 20, color: "#ffd700", family: "" },
+      hint: { size: 20, taskbar_size: 14, color: "#ffd700", family: "" },
     };
   }
 
@@ -36,6 +36,8 @@ const CLADM_APPEARANCE = (() => {
     if (h && typeof h === "object") {
       const sz = Number(h.size);
       if (Number.isFinite(sz)) out.hint.size = Math.min(72, Math.max(10, Math.round(sz)));
+      const tsz = Number(h.taskbar_size);
+      if (Number.isFinite(tsz)) out.hint.taskbar_size = Math.min(72, Math.max(10, Math.round(tsz)));
       if (typeof h.color === "string" && COLOR_RE.test(h.color)) out.hint.color = h.color;
       if (typeof h.family === "string") out.hint.family = h.family.trim().slice(0, 80);
     }
@@ -64,7 +66,11 @@ const CLADM_APPEARANCE = (() => {
     }
     // 常驻提示横幅的字体设置（任务栏 / 桌面共用同一份）
     const hint = normalize(raw).hint;
-    root.style.setProperty("--hint-size", `${hint.size}px`);
+    // 任务栏横幅 14px 默认、桌面提示栏 20px 默认；两边都用同一个字体族/颜色。
+    root.style.setProperty(
+      "--hint-size",
+      `${which === "taskbar" ? hint.taskbar_size : hint.size}px`,
+    );
     root.style.setProperty("--hint-color", hint.color);
     const fam = hint.family.replace(/["\\<>;{}]/g, "").trim();
     root.style.setProperty(

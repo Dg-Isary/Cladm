@@ -72,7 +72,9 @@ body {
   -webkit-text-stroke: 0;
   paint-order: stroke fill;
   text-shadow: none;
-  flex: 1 1 auto;
+  /* 不再拉伸占满剩余宽度（之前 flex:1 导致名字后面多出一大段空白）；
+     按名字实际宽度显示，太长才省略 */
+  flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -84,16 +86,16 @@ body {
   color: var(--name-color);
 }
 
-/* ===== 常驻提示横幅：姓名与状态点之间，固定 400px 宽，金色 20px，向左连续平移 ===== */
+/* ===== 常驻提示横幅：姓名与状态点之间，固定 200px 宽，金色 14px，向左连续平移 ===== */
 .ticker {
-  flex: 0 0 400px;
-  width: 400px;
+  flex: 0 0 200px;
+  width: 200px;
   height: 100%;
   display: flex;
   align-items: center;
   overflow: hidden;
   white-space: nowrap;
-  font-size: var(--hint-size, 20px);
+  font-size: var(--hint-size, 14px);
   color: var(--hint-color, #ffd700);
   font-family: var(--hint-family, "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif);
   font-weight: 700;

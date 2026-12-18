@@ -981,8 +981,10 @@ pub struct AppearancePolicy {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct HintAppearance {
-    /// 字号（px），10..=72，默认 20。
+    /// 桌面信息条提示栏字号（px），10..=72，默认 20。
     pub size: u32,
+    /// 任务栏横幅字号（px），10..=72，默认 14（任务栏高度有限，字小一档）。
+    pub taskbar_size: u32,
     /// 颜色 `#RRGGBB`，默认金色。
     pub color: String,
     /// 字体族（CSS font-family），空 = 默认字体。
@@ -993,6 +995,7 @@ impl Default for HintAppearance {
     fn default() -> Self {
         Self {
             size: 20,
+            taskbar_size: 14,
             color: "#ffd700".into(),
             family: String::new(),
         }
@@ -1129,6 +1132,9 @@ impl AgentConfig {
         // 提示横幅字体：字号夹到 10..=72，非法颜色退回金色，字体族限长并过滤控制字符。
         if !(10..=72).contains(&self.appearance.hint.size) {
             self.appearance.hint.size = 20;
+        }
+        if !(10..=72).contains(&self.appearance.hint.taskbar_size) {
+            self.appearance.hint.taskbar_size = 14;
         }
         if !valid_hex_color(&self.appearance.hint.color) {
             self.appearance.hint.color = "#ffd700".into();
@@ -1677,6 +1683,7 @@ mod ipc_tests {
         assert_eq!(c.appearance.desktop.mode, super::TextColorMode::Dark);
         assert_eq!(c.appearance.desktop.color, "#0f172a");
         assert_eq!(c.appearance.hint.size, 20, "提示横幅默认 20px");
+        assert_eq!(c.appearance.hint.taskbar_size, 14, "任务栏横幅默认 14px");
         assert_eq!(c.appearance.hint.color, "#ffd700", "提示横幅默认金色");
 
         let mut bad = c.clone();

@@ -281,8 +281,20 @@
 
       <!-- 策略 -->
       <section id="tab-settings" class="tab">
+        <div class="settings-nav" id="settings-nav">
+          <button type="button" class="ghost mini" data-sec="set-block">游戏拦截</button>
+          <button type="button" class="ghost mini" data-sec="set-eclass">极域守护</button>
+          <button type="button" class="ghost mini" data-sec="set-net">断网与键盘</button>
+          <button type="button" class="ghost mini" data-sec="set-overlay">悬浮条</button>
+          <button type="button" class="ghost mini" data-sec="set-appearance">信息条外观</button>
+          <button type="button" class="ghost mini" data-sec="set-rollcall">点名</button>
+          <button type="button" class="ghost mini" data-sec="set-netbind">本机网络</button>
+          <button type="button" class="ghost mini" data-sec="set-teacher">学生端连接</button>
+          <span class="grow"></span>
+          <button type="button" id="cfg-save-top" class="primary">应用并下发</button>
+        </div>
         <div class="settings">
-          <fieldset>
+          <fieldset id="set-block">
             <legend>游戏拦截</legend>
             <label class="row"><input type="checkbox" id="cfg-block-enabled" /> 启用拦截</label>
             <label class="row"><input type="checkbox" id="cfg-block-registry" /> 写机器级注册表（HKLM DisallowRun）</label>
@@ -291,7 +303,7 @@
             <textarea id="cfg-block-exes" rows="7" spellcheck="false"></textarea>
           </fieldset>
 
-          <fieldset>
+          <fieldset id="set-eclass">
             <legend>极域守护</legend>
             <label class="row"><input type="checkbox" id="cfg-ec-enabled" /> 启用守护</label>
             <label class="row"><input type="checkbox" id="cfg-ec-restart" /> 被杀后自动拉起</label>
@@ -302,7 +314,7 @@
             <textarea id="cfg-ec-killers" rows="3" spellcheck="false" placeholder="killer.exe"></textarea>
           </fieldset>
 
-          <fieldset>
+          <fieldset id="set-net">
             <legend>断网与键盘</legend>
             <label class="row">断网处置
               <select id="cfg-net-action">
@@ -315,15 +327,17 @@
             <label class="row">卡键阈值（毫秒） <input id="cfg-key-stuck" type="number" min="500" value="3000" /></label>
           </fieldset>
 
-          <fieldset>
+          <fieldset id="set-overlay">
             <legend>悬浮条</legend>
             <p class="hint">右上信息板与任务栏条常驻，不可关闭。</p>
-<label class="row">常驻提示 <input id="cfg-ov-hint" placeholder="例如：本节课自习（留空=不显示）" /></label>
+            <div class="row"><span class="rowtitle">常驻提示（可多行；任务栏横幅折成一行，留空 = 不显示）</span></div>
+            <textarea id="cfg-ov-hint" class="hint-input" rows="4" spellcheck="false"
+                      placeholder="例如：本节课自习&#10;请保持安静"></textarea>
             <label class="row">水平偏移 <input id="cfg-ov-x" type="number" value="12" /></label>
             <label class="row">垂直偏移 <input id="cfg-ov-y" type="number" value="8" /></label>
           </fieldset>
 
-          <fieldset>
+          <fieldset id="set-appearance">
             <legend>信息条外观</legend>
             <p class="hint">
               文字颜色模式：深色（浅底）/ 浅色（深底或透明条）/ 固定颜色 / 炫彩（流动渐变）。
@@ -358,20 +372,21 @@
                 <option value="Segoe UI"></option>
               </datalist>
             </label>
-            <label class="row">提示字号（px） <input id="cfg-app-hint-size" type="number" min="10" max="72" value="20" /></label>
+            <label class="row">任务栏横幅字号（px） <input id="cfg-app-tb-hint-size" type="number" min="10" max="72" value="14" /></label>
+            <label class="row">桌面提示字号（px） <input id="cfg-app-hint-size" type="number" min="10" max="72" value="20" /></label>
             <p class="hint">
-              常驻提示的滚动横幅：任务栏条在姓名与状态点之间向左连续平移（固定 400px 宽），
-              桌面信息条在下部区域向上连续滚动（支持多行）。默认 20px 金色字，两条信息条字体设置共用。
+              常驻提示的滚动横幅：任务栏条在姓名与状态点之间向左连续平移（固定 200px 宽，默认 14px），
+              桌面信息条在下部区域向上连续滚动（支持多行，默认 20px）。颜色同为金色 #ffd700，字体族共用。
             </p>
           </fieldset>
 
-      <fieldset>
+      <fieldset id="set-rollcall">
         <legend>点名</legend>
         <label class="row">姓名保留（小时） <input id="cfg-name-ttl" type="number" min="0" value="12" /></label>
         <p class="hint">姓名以教师端为准；学生机本地只做缓存，超过这个时长才断。0 = 一直保留。</p>
       </fieldset>
 
-      <fieldset>
+      <fieldset id="set-netbind">
         <legend>本机网络（多网卡）</legend>
         <!-- 标题单独占第一行，下拉框另起一行铺满 —— 原来挤在左边一列看不清。 -->
         <div class="row"><span class="rowtitle">对外公布的 IP</span></div>
@@ -382,7 +397,7 @@
         <div class="row"><button id="set-save" class="ghost">保存网络设置</button><span class="note" id="set-note"></span></div>
       </fieldset>
 
-          <fieldset>
+          <fieldset id="set-teacher">
             <legend>学生端连接</legend>
             <label class="row">教师端地址 <input id="cfg-teacher" placeholder="留空 = 自动发现" /></label>
             <p class="hint">学生端出厂不带规则，也不写死地址。留空时学生端靠 UDP 广播找这台机器；只有广播不通时才需要填，格式为「IP:端口」，端口以本控制台顶部显示的学生端端口为准。</p>

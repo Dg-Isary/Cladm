@@ -33,8 +33,8 @@ const DESKTOP_H: i32 = 230;
 const DESKTOP_MARGIN: i32 = 18;
 
 /// 任务栏停靠条尺寸。
-/// 机号 + 姓名 + 常驻提示横幅（固定 400px）+ 状态点：留足宽度给横幅。
-const TASKBAR_W: i32 = 640;
+/// 机号 + 姓名（按实际宽度，不拉伸）+ 常驻提示横幅（固定 200px）+ 状态点。
+const TASKBAR_W: i32 = 340;
 const TASKBAR_MARGIN_RIGHT: i32 = 12;
 
 fn arg_value(name: &str) -> Option<String> {

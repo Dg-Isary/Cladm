@@ -811,6 +811,7 @@ async function loadConfig() {
     $("cfg-app-ds-color").value = c.appearance?.desktop?.color ?? "#0f172a";
     $("cfg-app-hint-family").value = c.appearance?.hint?.family ?? "";
     $("cfg-app-hint-size").value = c.appearance?.hint?.size ?? 20;
+    $("cfg-app-tb-hint-size").value = c.appearance?.hint?.taskbar_size ?? 14;
 
     $("cfg-teacher").value = c.teacher_addr ?? "";
     $("cfg-rev").textContent = `当前策略 r${c.rev ?? 0}`;
@@ -853,6 +854,7 @@ async function saveConfig() {
     desktop: { mode: $("cfg-app-ds-mode").value, color: $("cfg-app-ds-color").value },
     hint: {
       size: Math.min(72, Math.max(10, Number($("cfg-app-hint-size").value) || 20)),
+      taskbar_size: Math.min(72, Math.max(10, Number($("cfg-app-tb-hint-size").value) || 14)),
       color: loadedConfig.appearance?.hint?.color || "#ffd700",
       family: $("cfg-app-hint-family").value.trim(),
     },
@@ -1076,6 +1078,14 @@ $("br-table").addEventListener("click", async (e) => {
 });
 
 $("cfg-save").addEventListener("click", saveConfig);
+// 策略页顶部快捷导航：点一项滚到对应设置卡片。
+$("settings-nav")?.addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-sec]");
+  if (!b) return;
+  const target = document.getElementById(b.dataset.sec);
+  if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+});
+$("cfg-save-top")?.addEventListener("click", saveConfig);
 $("rc-mode")?.addEventListener("change", () => {});
 
 // ---------------------------------------------------------------------------

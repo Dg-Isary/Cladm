@@ -285,9 +285,35 @@ td.url { max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-spac
   overflow-y: auto;
   padding: 16px;
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
   gap: 14px;
   align-content: start;
+  /* 每张卡片按自己的内容高度，不再被同行最高的卡片拉长（留下大块空白） */
+  align-items: start;
+}
+
+/* ===== 策略页顶部快捷导航（功能多了，点一下直接滚到对应卡片） ===== */
+.settings-nav {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+}
+.settings-nav .grow { flex: 1 1 auto; }
+.settings-nav button.ghost.mini { padding: 3px 9px; font-size: 11.5px; }
+.settings fieldset { min-width: 0; }
+
+/* 常驻提示编辑框：多行文本，给足高度好编辑 */
+#cfg-ov-hint {
+  min-height: 92px;
+  font-family: inherit;
+  font-size: 12.5px;
+  line-height: 1.5;
+  margin-bottom: 8px;
 }
 
 fieldset {

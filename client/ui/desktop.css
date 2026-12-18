@@ -149,13 +149,14 @@ body {
 /* 常驻提示：教师端设的，一直显示。占满下部空白区域、向上连续滚动，支持多行文本；
    字体配置与任务栏横幅一致（字号/颜色/字体族由教师端策略下发，默认 20px 金色）。 */
 .hint {
-  flex: 1 1 auto;
+  /* flex-basis:0：只吃「剩下的空间」，内容再长也不会反过来挤压上面的行 */
+  flex: 1 1 0;
   min-height: 0;
   overflow: hidden;
   position: relative;
-  border-radius: 8px;
-  background: rgba(15, 23, 42, 0.72);
-  padding: 4px 8px;
+  /* 不要底色：直接透明叠在浅色卡片上 */
+  background: transparent;
+  padding: 0;
   font-size: var(--hint-size, 20px);
   color: var(--hint-color, #ffd700);
   font-family: var(--hint-family, "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif);
@@ -163,6 +164,15 @@ body {
   line-height: 1.25;
   -webkit-text-stroke: 0.4px rgba(0, 0, 0, 0.45);
   text-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+}
+
+/* 机号/姓名/IP·主机名 这几行不许被 flex 压缩 ——
+   之前 .name/.meta 带 overflow:hidden（自动最小高度=0），提示文本很长时
+   它们会被 shrink 压扁，看起来就像被滚动提示遮住了。 */
+.head,
+.name,
+.meta {
+  flex: 0 0 auto;
 }
 
 .hint-track {
