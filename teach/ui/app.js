@@ -1573,6 +1573,18 @@ function fillTimerSeatOptions() {
   // 只显示机器（座位号）：机器和学生无关，不跟学生姓名
   sel.innerHTML = ids.map((id) => `<option value="${esc(id)}">${esc(id)}</option>`).join("");
   for (const o of sel.options) if (picked.has(o.value)) o.selected = true;
+  updateTimerSeatNote();
+}
+
+/// 白名单多选旁的实时提示：选中 = 这些机器不执行（其余执行）；未选 = 全部执行。
+function updateTimerSeatNote() {
+  const sel = $("tm-seats");
+  const note = $("tm-seats-note");
+  if (!sel || !note) return;
+  const picked = [...sel.selectedOptions].map((o) => o.value);
+  note.textContent = picked.length
+    ? `不执行：${picked.join("、")}（共 ${picked.length} 台；其余在线机器全部执行）`
+    : "全部执行（未设白名单）";
 }
 
 async function refreshTimers() {
@@ -1619,6 +1631,14 @@ $("tm-add")?.addEventListener("click", async () => {
   await saveTimers();
   $("tm-reason").value = "";
   if (seatsSel) for (const o of seatsSel.options) o.selected = false;
+  updateTimerSeatNote();
+});
+
+$("tm-seats")?.addEventListener("change", updateTimerSeatNote);
+$("tm-seats-clear")?.addEventListener("click", () => {
+  const sel = $("tm-seats");
+  if (sel) for (const o of sel.options) o.selected = false;
+  updateTimerSeatNote();
 });
 
 $("tm-table")?.addEventListener("click", async (e) => {
