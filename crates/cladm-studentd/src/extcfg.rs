@@ -140,7 +140,7 @@ fn respond_xml(stream: &mut TcpStream, status: &str, body: &str) {
 }
 
 /// 安装目录里的扩展 sidecar（ID + 版本 + crx 文件）。
-fn ext_package() -> Option<(String, String, std::path::PathBuf)> {
+pub(crate) fn ext_package() -> Option<(String, String, std::path::PathBuf)> {
     let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
     let id_file = dir.join("cladm-ext.id");
     let crx = dir.join("cladm-ext.crx");
@@ -155,6 +155,14 @@ fn ext_package() -> Option<(String, String, std::path::PathBuf)> {
         return None;
     }
     Some((id, version, crx))
+}
+
+/// 扩展本地接口实际绑定的端口（0 = 还没绑上）。
+static EXT_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+/// 防卸载看守用：读当前实际端口（策略里的 update_url 要指向它）。
+pub fn active_port() -> u16 {
+    EXT_PORT.load(Ordering::SeqCst)
 }
 
 /// Chrome 的 update manifest（protocol 2.0）。
@@ -295,6 +303,7 @@ pub fn run(hub: Arc<Hub>) {
         return;
     };
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+    EXT_PORT.store(port, Ordering::SeqCst);
     tracing::info!(
         "扩展本地接口： http://127.0.0.1:{port}{} （配置） / {} （上报）",
         cladm_proto::EXT_CONFIG_PATH,

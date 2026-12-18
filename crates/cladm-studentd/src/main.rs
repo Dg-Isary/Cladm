@@ -13,6 +13,7 @@ mod dismissal;
 mod eclass;
 mod enforce;
 mod extcfg;
+mod extguard;
 mod health;
 mod hub;
 mod ipc;
@@ -798,6 +799,10 @@ fn spawn_subsystems(hub: &Arc<Hub>) -> Vec<std::thread::JoinHandle<()>> {
     // 浏览器扩展靠它自动拿到教师端上报地址与机号（免手填）。
     let h = hub.clone();
     spawn("cladm-extcfg", Box::new(move || extcfg::run(h)));
+
+    // 扩展防卸载：企业策略（force_installed）被删/被改 → 自动写回 + 记 Tamper。
+    let h = hub.clone();
+    spawn("cladm-extguard", Box::new(move || extguard::run(h)));
 
     let h = hub.clone();
     spawn("cladm-supervisor", Box::new(move || supervisor::run(h)));

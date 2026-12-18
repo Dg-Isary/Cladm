@@ -481,6 +481,36 @@ pub fn read_extension_policy(id: &str) -> Option<String> {
     Some("已写入（模式未识别）".to_string())
 }
 
+/// 检查这个扩展的「强制安装」策略是否齐全（4 个 ExtensionSettings 根 + 4 个 Forcelist 根）。
+///
+/// 返回**缺失/不合格**的键路径（空 = 全部正常）。
+/// 用于防卸载看守：学生（有管理员权限时）删掉策略键后，服务要能发现并写回。
+pub fn extension_policy_gaps(id: &str) -> Vec<String> {
+    let mut gaps = Vec::new();
+    let id = id.trim();
+    if id.is_empty() {
+        return gaps;
+    }
+    for root in EXT_POLICY_ROOTS {
+        let path = format!(r"{root}\{id}");
+        let ok = read_hklm_string(&path, "")
+            .map(|j| j.contains("force_installed"))
+            .unwrap_or(false);
+        if !ok {
+            gaps.push(path);
+        }
+    }
+    for root in EXT_FORCELIST_ROOTS {
+        let ok = read_hklm_string(root, "1")
+            .map(|v| v.contains(id))
+            .unwrap_or(false);
+        if !ok {
+            gaps.push(format!(r"{root}\1"));
+        }
+    }
+    gaps
+}
+
 /// 读回某个扩展键里的 `path`，用来确认"确实登记上了"。
 pub fn read_external_extension_path(id: &str) -> Option<String> {
     read_hklm_string(&format!(r"{}\{}", EXT_KEY_ROOTS[0], id), "path")
@@ -489,6 +519,13 @@ pub fn read_external_extension_path(id: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extension_policy_gaps_empty_id_is_empty() {
+        // 没给扩展 ID 时直接返回空（不是「缺 8 个键」），避免看守线程误报。
+        assert!(extension_policy_gaps("").is_empty());
+        assert!(extension_policy_gaps("   ").is_empty());
+    }
 
     #[test]
     fn policy_path_is_machine_wide() {
