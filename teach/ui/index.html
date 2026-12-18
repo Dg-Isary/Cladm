@@ -279,7 +279,7 @@
           发起冒泡式下课；<b>学生机白名单</b>是<b>不执行</b>定时关机/重启的机器，其余在线机器全部执行；
           白名单留空 = 不排除任何机器，全部在线机器都执行（按住 Ctrl/Shift 可多选）。
           任务和参数都保存在教师端配置文件
-          <code>teacher-settings.json</code>，定时触发时只对当时在线的白名单座位下发。
+          <code>teacher-settings.json</code>，定时触发时对当时在线的机器下发，白名单里的机器跳过（不执行）。
         </p>
         <div class="tablewrap">
           <table id="tm-table">

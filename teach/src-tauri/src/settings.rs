@@ -302,7 +302,10 @@ mod tests {
         assert_eq!(got.timers[1].repeat, "weekdays");
         assert!(!got.timers[1].enabled);
         assert_eq!(got.timers[1].seats, vec!["01".to_string(), "07".to_string()]);
-        assert!(got.timers[0].seats.is_empty(), "没填白名单 = 全部在线");
+        assert!(
+            got.timers[0].seats.is_empty(),
+            "没填白名单 = 不排除，全部在线机器都执行"
+        );
         assert!(!got.timers[0].id.is_empty(), "没有 id 的定时项要补一个稳定 id");
         let _ = std::fs::remove_dir_all(&d);
     }
