@@ -412,14 +412,12 @@ fn doctor(paths: &Paths) {
                 println!("  企业策略：已写入（{mode}）—— 不会被禁用");
                 // 把 update_url 打出来：Chrome 拉不到它就会退回"未在商店"的禁用状态，
                 // 所以这条 URL 必须能从本机访问。
-                if let Some(raw) = cladm_win::registry::read_extension_policy_raw(&id) {
-                    let url = raw
-                        .split("\"update_url\":\"")
-                        .nth(1)
-                        .and_then(|s| s.split('"').next())
-                        .unwrap_or("（策略里没有 update_url）");
+                // read_extension_policy_raw 现在直接返回 update_url 字段的值（纯 URL 字符串）。
+                if let Some(url) = cladm_win::registry::read_extension_policy_raw(&id) {
                     println!("  更新地址：{url}");
                     println!("    用浏览器打开它应能下载到 XML；打不开就说明服务没在跑或端口变了。");
+                } else {
+                    println!("  更新地址：（策略里没有 update_url —— 旧版 JSON 写法浏览器不认，装新版后会自动改写）");
                 }
             }
             None => println!("  企业策略：未写入 —— Chrome/Edge 会把它当非商店扩展禁用"),

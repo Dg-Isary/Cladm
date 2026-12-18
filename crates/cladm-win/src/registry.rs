@@ -461,28 +461,40 @@ const EXT_FORCELIST_ROOTS: [&str; 4] = [
     r"SOFTWARE\WOW6432Node\Policies\Microsoft\Edge\ExtensionInstallForcelist",
 ];
 
-/// 写企业策略，让 Chrome/Edge 强制安装并保持启用本机扩展。
+/// 写企业策略，让 Chrome/Edge 强制安装并保持启用本机扩展（学生卸不掉也关不掉）。
 ///
 /// `update_url` 指向本机服务的 update manifest（形如
-/// `http://127.0.0.1:5120/cladm/update.xml`）。
+/// `http://localhost:5120/cladm/update.xml`）。
+///
+/// **注册表格式（关键）**：`ExtensionSettings` 是字典策略，Chromium / Edge 在 Windows 上
+/// 按「子键 = 字典键、子键下的命名值 = 字段」读取：
+///
+/// ```text
+/// HKLM\SOFTWARE\Policies\Google\Chrome\ExtensionSettings\<扩展ID>
+///     installation_mode (REG_SZ) = force_installed
+///     update_url        (REG_SZ) = http://localhost:<端口>/cladm/update.xml
+/// ```
+///
+/// （Edge 在 `...\Policies\Microsoft\Edge\ExtensionSettings\<扩展ID>`，32 位浏览器在
+/// `WOW6432Node` 下各一份。）
+///
+/// 以前把整段 `{"installation_mode":"force_installed","update_url":"..."}` 写进
+/// `<ID>` 子键的**默认值**（名字为空）—— 浏览器根本不认这种编码，策略等于没写：
+/// 扩展能被卸载、能被关掉。现在改成逐字段命名值，并删掉旧版误写的默认值。
 pub fn install_extension_policy(id: &str, update_url: &str) -> Result<Vec<String>> {
-    if id.trim().is_empty() || update_url.trim().is_empty() {
+    let id = id.trim();
+    let update_url = update_url.trim();
+    if id.is_empty() || update_url.is_empty() {
         return Err(anyhow::anyhow!("扩展 ID 或 update_url 为空"));
     }
-    // installation_mode=force_installed：Chrome 会装、会保持启用，学生卸不掉。
-    let settings = format!(
-        r#"{{"installation_mode":"force_installed","update_url":"{update_url}"}}"#
-    );
     let forcelist_value = format!("{id};{update_url}");
 
     let mut written = Vec::new();
     let mut errors: Vec<String> = Vec::new();
 
-    // ① ExtensionSettings<ID> = {JSON}
+    // ① ExtensionSettings\<ID>\ installation_mode = force_installed
+    //                        \ update_url        = http://localhost:端口/cladm/update.xml
     for root in EXT_POLICY_ROOTS {
-        // 注意：root 末尾没有反斜杠，这里必须自己加 —— 少了它会把
-        // 键名拼成 "ExtensionSettingsdndlidhnh..."，策略写进一个没人读的键，
-        // Chrome 永远看不到（表现就是"扩展被禁用且不能启用"）。
         let full = format!(r"{root}\{id}");
         let key = match create_key_at(&full) {
             Ok(k) => k,
@@ -491,12 +503,26 @@ pub fn install_extension_policy(id: &str, update_url: &str) -> Result<Vec<String
                 continue;
             }
         };
-        // 空名字 = 该键的默认值。
-        let r = set_string(key, "", &settings);
+        let a = set_string(key, "installation_mode", "force_installed");
+        let b = set_string(key, "update_url", update_url);
+        // 旧版本把整段 JSON 写进默认值（名字为空）—— 浏览器不解析它，删掉免留垃圾/干扰诊断。
+        let c = delete_value(key, "");
         let _ = unsafe { RegCloseKey(key) };
-        match r {
-            Ok(()) => written.push(full),
-            Err(e) => errors.push(format!("写值 {full}: {e}")),
+        match (a, b, c) {
+            (Ok(()), Ok(()), Ok(())) => written.push(full),
+            (ra, rb, rc) => {
+                let mut why = Vec::new();
+                if let Err(e) = ra {
+                    why.push(format!("installation_mode: {e}"));
+                }
+                if let Err(e) = rb {
+                    why.push(format!("update_url: {e}"));
+                }
+                if let Err(e) = rc {
+                    why.push(format!("清旧默认值: {e}"));
+                }
+                errors.push(format!("写值 {full}: {}", why.join("; ")));
+            }
         }
     }
 
@@ -542,25 +568,30 @@ pub fn remove_extension_policy(id: &str) -> Result<()> {
     Ok(())
 }
 
-/// 读回企业策略的原始 JSON（诊断用：要看到里面的 `update_url`）。
+/// 读回企业策略里的 `update_url`（诊断用：看它是否指向本机当前端口）。
 pub fn read_extension_policy_raw(id: &str) -> Option<String> {
     let path = format!(r"{}\{}", EXT_POLICY_ROOTS[0], id);
-    read_hklm_string(&path, "")
+    read_hklm_string(&path, "update_url")
 }
 
 /// 读回企业策略里这个扩展的 `installation_mode`（诊断用）。
 ///
-/// `None` = 没写策略 —— 新版 Chrome/Edge 会把非商店来源的外部安装扩展禁用。
+/// `None` = 没写（或还是旧版的默认值 JSON 格式，浏览器不认）—— 新版 Chrome/Edge
+/// 会把非商店来源的外部安装扩展禁用，且用户能卸载/停用。
 pub fn read_extension_policy(id: &str) -> Option<String> {
     let path = format!(r"{}\{}", EXT_POLICY_ROOTS[0], id);
-    let json = read_hklm_string(&path, "")?;
-    // 只报模式，不把整段 JSON 丢出去。
-    for mode in ["force_installed", "normal_installed", "allowed"] {
-        if json.contains(mode) {
-            return Some(mode.to_string());
-        }
-    }
-    Some("已写入（模式未识别）".to_string())
+    read_hklm_string(&path, "installation_mode")
+}
+
+/// 判定一组 `ExtensionSettings\<ID>` 字段值是否构成有效的「强制安装」策略。
+///
+/// 必须是逐字段命名值（`installation_mode` = `force_installed`，`update_url` 非空）。
+/// 旧版本把整段 JSON 写进子键默认值 → 这两个值都读不到 → 判为无效（缺口）。
+fn policy_fields_ok(installation_mode: Option<String>, update_url: Option<String>) -> bool {
+    installation_mode
+        .map(|m| m.trim().eq_ignore_ascii_case("force_installed"))
+        .unwrap_or(false)
+        && update_url.map(|u| !u.trim().is_empty()).unwrap_or(false)
 }
 
 /// 检查这个扩展的「强制安装」策略是否齐全（4 个 ExtensionSettings 根 + 4 个 Forcelist 根）。
@@ -575,9 +606,12 @@ pub fn extension_policy_gaps(id: &str) -> Vec<String> {
     }
     for root in EXT_POLICY_ROOTS {
         let path = format!(r"{root}\{id}");
-        let ok = read_hklm_string(&path, "")
-            .map(|j| j.contains("force_installed"))
-            .unwrap_or(false);
+        // 必须是新格式的逐字段命名值：installation_mode == force_installed 且 update_url 非空。
+        // 旧版「默认值 = 整段 JSON」的写法浏览器不认 → 判为缺口，由看守线程改写。
+        let ok = policy_fields_ok(
+            read_hklm_string(&path, "installation_mode"),
+            read_hklm_string(&path, "update_url"),
+        );
         if !ok {
             gaps.push(path);
         }
@@ -601,6 +635,29 @@ pub fn read_external_extension_path(id: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extension_policy_fields_require_force_installed_and_update_url() {
+        // 新格式（逐字段命名值）才是有效策略
+        assert!(policy_fields_ok(
+            Some("force_installed".into()),
+            Some("http://localhost:5120/cladm/update.xml".into())
+        ));
+        assert!(policy_fields_ok(
+            Some("  Force_Installed ".into()),
+            Some(" http://localhost:5120/cladm/update.xml ".into())
+        ));
+        // 模式不对 / 缺 update_url / 空 update_url → 无效
+        assert!(!policy_fields_ok(
+            Some("normal_installed".into()),
+            Some("http://localhost:5120/cladm/update.xml".into())
+        ));
+        assert!(!policy_fields_ok(Some("force_installed".into()), None));
+        assert!(!policy_fields_ok(Some("force_installed".into()), Some("  ".into())));
+        assert!(!policy_fields_ok(None, Some("http://x".into())));
+        // 旧版把整段 JSON 塞进默认值：按字段名读不到 → None/None → 判缺口并改写
+        assert!(!policy_fields_ok(None, None));
+    }
 
     #[test]
     fn extension_policy_gaps_empty_id_is_empty() {
