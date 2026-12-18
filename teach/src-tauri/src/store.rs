@@ -538,47 +538,140 @@ impl Store {
     pub const ATTENDANCE_BUCKET_MS: i64 = 30 * 60 * 1000;
 
     /// 上机记录：点名占用的「座位 ↔ 姓名」，按 30 分钟分桶（新的在前）。
+    ///
+    /// 兼容入口（不带筛选）= `attendance_filtered(from, limit, None, None)`。
+    #[allow(dead_code)] // 保留旧签名给既有调用/测试；界面改走 attendance_filtered
     pub fn attendance(&self, from_ms: i64, limit: i64) -> Result<Vec<serde_json::Value>> {
+        self.attendance_filtered(from_ms, limit, None, None)
+    }
+
+    /// 上机记录（带**机器 / 班级**筛选）。
+    ///
+    /// * `seat` 非空 → 只看这台机器（`seat` 精确匹配）
+    /// * `class_name` 非空 → 只看这个班：班级取自该场次 `roll_roster` 里同名条目的
+    ///   `class_name`（没有名单记录的手动点名 → 班级为空，不会被班级筛选命中）
+    /// * 返回行多了 `className` 字段（无班级时为空串）
+    pub fn attendance_filtered(
+        &self,
+        from_ms: i64,
+        limit: i64,
+        seat: Option<&str>,
+        class_name: Option<&str>,
+    ) -> Result<Vec<serde_json::Value>> {
+        let seat = seat.unwrap_or("").trim();
+        let class_name = class_name.unwrap_or("").trim();
         let conn = self.lock();
         let mut stmt = conn.prepare(
-            "SELECT (ts / ?2) * ?2 AS bucket, seat, name, ts, session_id
-             FROM roll_claims WHERE ts >= ?1 ORDER BY ts DESC LIMIT ?3",
+            "SELECT (c.ts / ?2) * ?2 AS bucket, c.seat, c.name, c.ts, c.session_id,
+                    IFNULL(r.class_name, '') AS class_name
+             FROM roll_claims c
+             LEFT JOIN roll_roster r
+                    ON r.session_id = c.session_id AND r.name = c.name
+             WHERE c.ts >= ?1
+               AND (?4 = '' OR c.seat = ?4)
+               AND (?5 = '' OR IFNULL(r.class_name, '') = ?5)
+             ORDER BY c.ts DESC LIMIT ?3",
         )?;
-        let rows = stmt.query_map(params![from_ms, Self::ATTENDANCE_BUCKET_MS, limit], |r| {
-            let bucket: i64 = r.get(0)?;
-            Ok(serde_json::json!({
-                "bucketMs": bucket,
-                "bucketEndMs": bucket + Self::ATTENDANCE_BUCKET_MS,
-                "seat": r.get::<_, String>(1)?,
-                "name": r.get::<_, String>(2)?,
-                "ts": r.get::<_, i64>(3)?,
-                "sessionId": r.get::<_, i64>(4)?,
-            }))
-        })?;
+        let rows = stmt.query_map(
+            params![
+                from_ms,
+                Self::ATTENDANCE_BUCKET_MS,
+                limit,
+                seat,
+                class_name
+            ],
+            |r| {
+                let bucket: i64 = r.get(0)?;
+                Ok(serde_json::json!({
+                    "bucketMs": bucket,
+                    "bucketEndMs": bucket + Self::ATTENDANCE_BUCKET_MS,
+                    "seat": r.get::<_, String>(1)?,
+                    "name": r.get::<_, String>(2)?,
+                    "ts": r.get::<_, i64>(3)?,
+                    "sessionId": r.get::<_, i64>(4)?,
+                    "className": r.get::<_, String>(5)?,
+                }))
+            },
+        )?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// 导出上机记录为 CSV（带时段起止，方便老师按节课核对）。
+    /// 上机记录筛选下拉的候选值：(窗口内出现过的机器/座位, 出现过的班级)，均去重排序。
+    pub fn attendance_filter_values(&self, from_ms: i64) -> Result<(Vec<String>, Vec<String>)> {
+        let conn = self.lock();
+        let seats: Vec<String> = {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT seat FROM roll_claims WHERE ts >= ?1 ORDER BY seat",
+            )?;
+            let rows = stmt.query_map(params![from_ms], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let classes: Vec<String> = {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT r.class_name FROM roll_claims c
+                 JOIN roll_roster r ON r.session_id = c.session_id AND r.name = c.name
+                 WHERE c.ts >= ?1 AND TRIM(r.class_name) <> ''
+                 ORDER BY r.class_name",
+            )?;
+            let rows = stmt.query_map(params![from_ms], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        Ok((seats, classes))
+    }
+
+    /// 导出上机记录为 CSV（兼容入口：不带机器/班级筛选）。
+    #[allow(dead_code)] // 保留旧签名给既有调用/测试；界面改走 export_attendance_csv_filtered
     pub fn export_attendance_csv(&self, from_ms: i64) -> Result<String> {
+        self.export_attendance_csv_filtered(from_ms, None, None)
+    }
+
+    /// 导出上机记录为 CSV（带时段起止 + 机器/班级筛选；末尾附「班级」列）。
+    pub fn export_attendance_csv_filtered(
+        &self,
+        from_ms: i64,
+        seat: Option<&str>,
+        class_name: Option<&str>,
+    ) -> Result<String> {
+        let seat = seat.unwrap_or("").trim();
+        let class_name = class_name.unwrap_or("").trim();
         let conn = self.lock();
         let mut stmt = conn.prepare(
-            "SELECT (ts / ?2) * ?2 AS bucket, seat, name, ts, session_id
-             FROM roll_claims WHERE ts >= ?1 ORDER BY ts",
+            "SELECT (c.ts / ?2) * ?2 AS bucket, c.seat, c.name, c.ts, c.session_id,
+                    IFNULL(r.class_name, '') AS class_name
+             FROM roll_claims c
+             LEFT JOIN roll_roster r
+                    ON r.session_id = c.session_id AND r.name = c.name
+             WHERE c.ts >= ?1
+               AND (?3 = '' OR c.seat = ?3)
+               AND (?4 = '' OR IFNULL(r.class_name, '') = ?4)
+             ORDER BY c.ts",
         )?;
-        let rows = stmt.query_map(params![from_ms, Self::ATTENDANCE_BUCKET_MS], |r| {
-            let bucket: i64 = r.get(0)?;
-            Ok(vec![
-                fmt_ts(bucket),
-                fmt_ts(bucket + Self::ATTENDANCE_BUCKET_MS),
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                fmt_ts(r.get::<_, i64>(3)?),
-                r.get::<_, i64>(4)?.to_string(),
-            ])
-        })?;
+        let rows = stmt.query_map(
+            params![from_ms, Self::ATTENDANCE_BUCKET_MS, seat, class_name],
+            |r| {
+                let bucket: i64 = r.get(0)?;
+                Ok(vec![
+                    fmt_ts(bucket),
+                    fmt_ts(bucket + Self::ATTENDANCE_BUCKET_MS),
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    fmt_ts(r.get::<_, i64>(3)?),
+                    r.get::<_, i64>(4)?.to_string(),
+                    r.get::<_, String>(5)?,
+                ])
+            },
+        )?;
         let rows: Vec<Vec<String>> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(to_csv(
-            &["时段起", "时段止", "座位", "姓名", "提交时间", "点名场次"],
+            &[
+                "时段起",
+                "时段止",
+                "座位",
+                "姓名",
+                "提交时间",
+                "点名场次",
+                "班级",
+            ],
             &rows,
         ))
     }
@@ -1157,6 +1250,113 @@ mod tests {
         let csv = s.export_attendance_csv(0).unwrap();
         assert!(csv.starts_with("时段起,时段止,座位,姓名,提交时间,点名场次"));
         assert!(csv.contains("张三") && csv.contains("王五"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attendance_filters_by_seat_and_class() {
+        let (s, dir) = store("attf");
+        let base = 1_800_000 * 1000i64;
+        // 场次 1：软件2401 张三(st01)、网络2402 李四(st02)；场次 2：软件2401 王五(st03)
+        s.set_roll_roster(
+            1,
+            &[
+                ("张三".into(), "软件2401".into()),
+                ("李四".into(), "网络2402".into()),
+            ],
+        )
+        .unwrap();
+        s.set_roll_roster(2, &[("王五".into(), "软件2401".into())])
+            .unwrap();
+        {
+            let conn = s.lock();
+            conn.execute(
+                "INSERT INTO roll_claims (session_id, name, seat, ts) VALUES (1,'张三','st01',?1)",
+                params![base + 60_000],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO roll_claims (session_id, name, seat, ts) VALUES (1,'李四','st02',?1)",
+                params![base + 120_000],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO roll_claims (session_id, name, seat, ts) VALUES (2,'王五','st03',?1)",
+                params![base + 240_000],
+            )
+            .unwrap();
+            // 手动点名（没有名单）：班级为空，不应被班级筛选命中
+            conn.execute(
+                "INSERT INTO roll_claims (session_id, name, seat, ts) VALUES (3,'赵六','st01',?1)",
+                params![base + 300_000],
+            )
+            .unwrap();
+        }
+        let all = s.attendance(0, 100).unwrap();
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[0]["name"], "赵六");
+        assert_eq!(all[0]["className"], "");
+        assert_eq!(all[1]["className"], "软件2401");
+
+        // 机器筛选
+        let st01 = s.attendance_filtered(0, 100, Some("st01"), None).unwrap();
+        assert_eq!(st01.len(), 2);
+        assert!(st01.iter().all(|r| r["seat"] == "st01"));
+
+        // 班级筛选
+        let cs = s
+            .attendance_filtered(0, 100, None, Some("软件2401"))
+            .unwrap();
+        assert_eq!(cs.len(), 2);
+        assert!(cs.iter().all(|r| r["className"] == "软件2401"));
+
+        // 机器 + 班级 同时（AND）
+        assert_eq!(
+            s.attendance_filtered(0, 100, Some("st01"), Some("软件2401"))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            s.attendance_filtered(0, 100, Some("st01"), Some("网络2402"))
+                .unwrap()
+                .len(),
+            0
+        );
+        // 不存在的班级 → 空；空白筛选值等同不过滤
+        assert_eq!(
+            s.attendance_filtered(0, 100, None, Some("不存在的班"))
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(
+            s.attendance_filtered(0, 100, Some("  "), Some(" "))
+                .unwrap()
+                .len(),
+            4
+        );
+
+        // 下拉候选值
+        let (seats, classes) = s.attendance_filter_values(0).unwrap();
+        assert_eq!(seats, vec!["st01", "st02", "st03"]);
+        assert_eq!(classes.len(), 2);
+        assert!(classes.contains(&"软件2401".to_string()));
+        assert!(classes.contains(&"网络2402".to_string()));
+
+        // 导出：列尾有「班级」；筛选生效
+        let csv = s
+            .export_attendance_csv_filtered(0, None, Some("软件2401"))
+            .unwrap();
+        assert!(csv.starts_with("时段起,时段止,座位,姓名,提交时间,点名场次,班级"));
+        assert!(csv.contains("张三") && csv.contains("王五"));
+        assert!(!csv.contains("李四") && !csv.contains("赵六"));
+        let csv_m = s
+            .export_attendance_csv_filtered(0, Some("st02"), None)
+            .unwrap();
+        assert!(csv_m.contains("李四") && !csv_m.contains("张三"));
+        // 兼容入口仍是全量（表头 + 4 行）
+        assert_eq!(s.export_attendance_csv(0).unwrap().lines().count(), 5);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

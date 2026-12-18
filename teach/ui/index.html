@@ -160,6 +160,8 @@
       <!-- 上机记录 -->
       <section id="tab-attendance" class="tab">
         <div class="toolbar">
+          <select id="at-seat" title="按机器（座位）筛选"><option value="">全部机器</option></select>
+          <select id="at-class" title="按班级筛选"><option value="">全部班级</option></select>
           <select id="at-hours">
             <option value="1">最近 1 小时</option>
             <option value="24" selected>最近 24 小时</option>
@@ -168,12 +170,12 @@
           </select>
           <button id="at-refresh" class="ghost">刷新</button>
           <button id="at-export" class="ghost">导出 CSV</button>
-          <span class="note">按 30 分钟一档分组；实际上课约 40 分钟，一档能区隔相邻两节课。</span>
+          <span class="note">按 30 分钟一档分组；可按机器（座位）和班级筛选（同时选 = 取交集）；导出跟随当前筛选。</span>
         </div>
         <div class="tablewrap">
           <table id="at-table">
             <thead>
-              <tr><th style="width:150px">时段</th><th style="width:80px">座位</th><th style="width:120px">姓名</th><th style="width:150px">提交时间</th><th>场次</th></tr>
+              <tr><th style="width:150px">时段</th><th style="width:80px">座位</th><th style="width:120px">姓名</th><th style="width:110px">班级</th><th style="width:150px">提交时间</th><th>场次</th></tr>
             </thead>
             <tbody></tbody>
           </table>

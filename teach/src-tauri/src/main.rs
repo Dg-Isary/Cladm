@@ -1289,10 +1289,29 @@ fn attendance(
     state: tauri::State<'_, AppState>,
     hours: Option<f64>,
     limit: Option<i64>,
+    seat: Option<String>,
+    class_name: Option<String>,
 ) -> Result<Value, String> {
     let from = window_start(hours);
-    let rows = st(state.store.attendance(from, limit.unwrap_or(500)))?;
+    // 机器（seat）与班级（class_name）都可选；两者同时给出取交集（AND），空 = 不过滤。
+    let rows = st(state.store.attendance_filtered(
+        from,
+        limit.unwrap_or(500),
+        seat.as_deref(),
+        class_name.as_deref(),
+    ))?;
     Ok(Value::Array(rows))
+}
+
+/// 上机记录筛选下拉的候选值：窗口内出现过的机器（座位）与班级。
+#[tauri::command]
+fn attendance_filters(
+    state: tauri::State<'_, AppState>,
+    hours: Option<f64>,
+) -> Result<Value, String> {
+    let from = window_start(hours);
+    let (seats, classes) = st(state.store.attendance_filter_values(from))?;
+    Ok(serde_json::json!({ "seats": seats, "classes": classes }))
 }
 
 /// 教师端本机设置（目前只有"绑定对外公布的 IP"）。
@@ -1396,12 +1415,22 @@ fn export_csv(
     window: tauri::Window,
     kind: String,
     hours: Option<f64>,
+    seat: Option<String>,
+    class_name: Option<String>,
 ) -> Result<String, String> {
     let from = window_start(hours);
     let (name, body) = match kind.as_str() {
         "browse" => ("浏览记录", st(state.store.export_browse_csv(from))?),
         "events" => ("事件日志", st(state.store.export_events_csv(from))?),
-        "attendance" => ("上机记录", st(state.store.export_attendance_csv(from))?),
+        // 上机记录导出跟随界面上的机器/班级筛选（班级列在 CSV 末尾）
+        "attendance" => (
+            "上机记录",
+            st(state.store.export_attendance_csv_filtered(
+                from,
+                seat.as_deref(),
+                class_name.as_deref(),
+            ))?,
+        ),
         other => return Err(format!("未知导出类型: {other}")),
     };
 
@@ -1790,6 +1819,7 @@ fn main() {
             export_csv,
             open_url,
             attendance,
+            attendance_filters,
             get_settings,
             apply_settings,
             forget_seat,

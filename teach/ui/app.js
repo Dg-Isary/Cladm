@@ -1083,11 +1083,48 @@ async function loadSettings() {
   }
 }
 
+/// 上机记录筛选下拉：机器（座位）= 座位档案里的全部机器 ∪ 窗口内出现过的座位；
+/// 班级 = 窗口内上机记录对应场次名单里出现过的班级（roll_roster.class_name）。
+async function refreshAttendanceFilters() {
+  try {
+    const f = await invoke("attendance_filters", { hours: Number($("at-hours").value) });
+    const seatSel = $("at-seat");
+    if (seatSel) {
+      const cur = seatSel.value;
+      const vals = [
+        ...new Set([
+          ...seatsCache.map((s) => s.seatId).filter(Boolean),
+          ...((f && f.seats) || []),
+        ]),
+      ].sort((a, b) => a.localeCompare(b, "zh-CN", { numeric: true }));
+      seatSel.innerHTML =
+        `<option value="">全部机器</option>` +
+        vals.map((v) => `<option value="${esc(v)}">${esc(v)}</option>`).join("");
+      seatSel.value = vals.includes(cur) ? cur : "";
+    }
+    const classSel = $("at-class");
+    if (classSel) {
+      const cur = classSel.value;
+      const vals = ((f && f.classes) || []).filter(Boolean);
+      classSel.innerHTML =
+        `<option value="">全部班级</option>` +
+        vals.map((v) => `<option value="${esc(v)}">${esc(v)}</option>`).join("");
+      classSel.value = vals.includes(cur) ? cur : "";
+    }
+  } catch (e) {
+    console.error("读取上机记录筛选项失败", e);
+  }
+}
+
 async function refreshAttendance() {
   try {
+    // 下拉选项随窗口更新（不阻塞列表刷新）
+    refreshAttendanceFilters();
     const rows = await invoke("attendance", {
       hours: Number($("at-hours").value),
       limit: 500,
+      seat: $("at-seat").value || null,
+      className: $("at-class").value || null,
     });
     const tbody = $("at-table").querySelector("tbody");
     tbody.innerHTML =
@@ -1097,11 +1134,12 @@ async function refreshAttendance() {
           <td class="mono">${fmtTime(r.bucketMs)} ~ ${fmtTime(r.bucketEndMs).slice(11)}</td>
           <td>${esc(r.seat)}</td>
           <td>${esc(r.name)}</td>
+          <td>${esc(r.className || "")}</td>
           <td class="mono">${fmtTime(r.ts)}</td>
           <td class="mono">${esc(r.sessionId)}</td>
         </tr>`,
         )
-        .join("") || `<tr><td colspan="5" class="empty">这段时间没有点名记录</td></tr>`;
+        .join("") || `<tr><td colspan="6" class="empty">没有匹配的上机记录（可换时间范围或清空机器/班级筛选）</td></tr>`;
   } catch (e) {
     toast(`读取上机记录失败: ${e}`, true);
   }
@@ -1209,15 +1247,21 @@ $("set-save")?.addEventListener("click", async () => {
 });
 $("ev-refresh").addEventListener("click", refreshEvents);
 $("at-refresh").addEventListener("click", refreshAttendance);
+$("at-seat").addEventListener("change", refreshAttendance);
+$("at-class").addEventListener("change", refreshAttendance);
+$("at-hours").addEventListener("change", refreshAttendance);
 /// 导出 CSV：**弹窗让老师选保存位置**。
 ///
 /// 取消时后端返回空串 —— 那不是错误，别弹红字。
 async function doExport(kind, hoursId) {
   try {
-    const path = await invoke("export_csv", {
-      kind,
-      hours: Number($(hoursId).value),
-    });
+    const args = { kind, hours: Number($(hoursId).value) };
+    // 上机记录导出跟随当前的机器/班级筛选
+    if (kind === "attendance") {
+      args.seat = $("at-seat")?.value || null;
+      args.className = $("at-class")?.value || null;
+    }
+    const path = await invoke("export_csv", args);
     if (!path) {
       toast("已取消导出");
       return;
