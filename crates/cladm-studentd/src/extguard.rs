@@ -31,6 +31,10 @@ pub fn run(hub: Arc<Hub>) {
     // 同一次被删只记一条事件；恢复正常后重置。
     let mut reported = false;
     let mut missing_pkg_logged = false;
+    // 补装扫描每 ~30 秒一次（2 轮 × 15 秒）；浏览器在跑时函数只做一次进程名检查就返回。
+    let mut tick: u64 = 0;
+    // 上一次补装见过的错误，避免每 30 秒重复刷日志。
+    let mut last_rearm_err = String::new();
 
     loop {
         if hub.stop.load(Ordering::SeqCst) {
@@ -84,6 +88,27 @@ pub fn run(hub: Arc<Hub>) {
                 );
             }
         }
+
+        // ---- 扩展补装：清「用户曾卸载过外部扩展」标记（extensions.external_uninstalls） ----
+        // 学生点过「移除」后浏览器就记着不装回；浏览器关闭时清掉，下次启动按注册表补装。
+        if tick % 2 == 0 {
+            if let Some((id, _version, _)) = crate::extcfg::ext_package() {
+                let rep = cladm_win::extrearm::clear_external_uninstall_marks(&id);
+                if !rep.cleared.is_empty() {
+                    tracing::info!(
+                        "扩展补装：已清除 {} 个浏览器配置的「曾卸载」标记，下次启动浏览器会重新装上扩展：{}",
+                        rep.cleared.len(),
+                        rep.cleared.join("; ")
+                    );
+                }
+                let err = rep.errors.join("; ");
+                if !err.is_empty() && err != last_rearm_err {
+                    tracing::debug!("扩展补装：部分配置跳过（{err}）");
+                }
+                last_rearm_err = err;
+            }
+        }
+        tick = tick.wrapping_add(1);
 
         // 1 秒切片睡眠：停机时 1 秒内能退出
         for _ in 0..CHECK_SECS {

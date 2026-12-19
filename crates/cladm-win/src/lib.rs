@@ -6,6 +6,7 @@
 pub mod acl;
 pub mod desktop;
 pub mod discover;
+pub mod extrearm;
 pub mod firewall;
 pub mod fs;
 pub mod ink;

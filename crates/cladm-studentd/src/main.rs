@@ -450,6 +450,18 @@ fn doctor(paths: &Paths) {
         } else {
             println!("    Edge 提示：先装新版学生包并重启服务（或重跑 cladm-studentd.exe --install）再试。");
         }
+        // 浏览器「用户曾卸载过外部扩展」的记忆：存在的话，重装包/重写注册表都不会自动补装，
+        // 要等 extguard 清掉它（浏览器没在运行时）。
+        let marks = cladm_win::extrearm::pending_uninstall_marks(&id);
+        if marks.is_empty() {
+            println!("  曾卸载标记：无（重装新版时会按注册表正常补装）");
+        } else {
+            println!("  曾卸载标记：{} 个配置里仍有（浏览器记着“用户移除过”→ 不会补装）", marks.len());
+            for m in &marks {
+                println!("    {m}");
+            }
+            println!("    extguard 会在浏览器关闭后清除标记（约 30 秒内），下次开浏览器自动重装；也可手动重跑 --install。");
+        }
         println!(
             "  外部安装键：{}",
             cladm_win::registry::read_external_extension_path(&id).unwrap_or_else(|| "未登记".into())
@@ -649,6 +661,26 @@ fn install_extension(program_dir: &std::path::Path) {
             println!("  注意：服务启动时会用实际端口再写一次（端口可能顺延）。");
         }
         Err(e) => println!("警告：写企业策略失败（{e}）。扩展可能仍显示为已停用。"),
+    }
+
+    // 补装：浏览器会记住「用户移除过这个外部扩展」(extensions.external_uninstalls)，之后
+    // 重装包/重写注册表都不会自动装回。浏览器没在运行时清掉这个标记，下次启动就会补装；
+    // 正在运行时跳过（服务 extguard 会在它关闭后约 30 秒内清掉）。
+    let rep = cladm_win::extrearm::clear_external_uninstall_marks(&id);
+    if !rep.cleared.is_empty() {
+        println!("扩展补装：已清除 {} 个浏览器配置的「曾卸载」标记，下次启动浏览器自动重装：", rep.cleared.len());
+        for p in &rep.cleared {
+            println!("  {p}");
+        }
+    }
+    if !rep.skipped_running.is_empty() {
+        println!(
+            "扩展补装：{} 正在运行，暂不改其配置；服务会在浏览器关闭后自动清除标记并补装。",
+            rep.skipped_running.join(" / ")
+        );
+    }
+    for e in &rep.errors {
+        println!("  补装跳过（读取失败）：{e}");
     }
 }
 
