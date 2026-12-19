@@ -568,8 +568,8 @@ impl Store {
              LEFT JOIN roll_roster r
                     ON r.session_id = c.session_id AND r.name = c.name
              WHERE c.ts >= ?1
-               AND (?4 = '' OR c.seat = ?4)
-               AND (?5 = '' OR IFNULL(r.class_name, '') = ?5)
+               AND (?4 = '' OR TRIM(c.seat) = ?4)
+               AND (?5 = '' OR TRIM(IFNULL(r.class_name, '')) = ?5)
              ORDER BY c.ts DESC LIMIT ?3",
         )?;
         let rows = stmt.query_map(
@@ -601,17 +601,18 @@ impl Store {
         let conn = self.lock();
         let seats: Vec<String> = {
             let mut stmt = conn.prepare(
-                "SELECT DISTINCT seat FROM roll_claims WHERE ts >= ?1 ORDER BY seat",
+                "SELECT DISTINCT TRIM(seat) AS s FROM roll_claims
+                 WHERE ts >= ?1 AND TRIM(seat) <> '' ORDER BY s",
             )?;
             let rows = stmt.query_map(params![from_ms], |r| r.get::<_, String>(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         let classes: Vec<String> = {
             let mut stmt = conn.prepare(
-                "SELECT DISTINCT r.class_name FROM roll_claims c
+                "SELECT DISTINCT TRIM(r.class_name) AS cn FROM roll_claims c
                  JOIN roll_roster r ON r.session_id = c.session_id AND r.name = c.name
                  WHERE c.ts >= ?1 AND TRIM(r.class_name) <> ''
-                 ORDER BY r.class_name",
+                 ORDER BY cn",
             )?;
             let rows = stmt.query_map(params![from_ms], |r| r.get::<_, String>(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
@@ -642,8 +643,8 @@ impl Store {
              LEFT JOIN roll_roster r
                     ON r.session_id = c.session_id AND r.name = c.name
              WHERE c.ts >= ?1
-               AND (?3 = '' OR c.seat = ?3)
-               AND (?4 = '' OR IFNULL(r.class_name, '') = ?4)
+               AND (?3 = '' OR TRIM(c.seat) = ?3)
+               AND (?4 = '' OR TRIM(IFNULL(r.class_name, '')) = ?4)
              ORDER BY c.ts",
         )?;
         let rows = stmt.query_map(
@@ -1357,6 +1358,55 @@ mod tests {
         assert!(csv_m.contains("李四") && !csv_m.contains("张三"));
         // 兼容入口仍是全量（表头 + 4 行）
         assert_eq!(s.export_attendance_csv(0).unwrap().lines().count(), 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attendance_filters_roundtrip_via_production_claim_paths() {
+        let (s, dir) = store("attf2");
+        let now = now_ms();
+        s.start_roll_session(1).unwrap();
+        s.set_roll_roster(
+            1,
+            &[
+                ("张三".into(), "软件2401".into()),
+                ("李四".into(), "软件2401".into()),
+                ("王五".into(), "网络2402".into()),
+            ],
+        )
+        .unwrap();
+        assert!(s.try_claim(1, "张三", "st01").unwrap());
+        assert!(s.try_claim(1, "李四", "st02").unwrap());
+        assert!(s.try_claim(1, "王五", "st03").unwrap());
+        let from = now - 86_400_000;
+        // 不带筛选 = 3 条，且带班级
+        let all = s.attendance_filtered(from, 500, None, None).unwrap();
+        assert_eq!(all.len(), 3, "不带筛选应全量: {all:?}");
+        assert!(all.iter().all(|r| r["className"].as_str().map(|c| !c.is_empty()).unwrap_or(false)));
+        // 用下拉候选值逐个筛：每个候选值都应有结果（这正是界面做的事）
+        let (seats, classes) = s.attendance_filter_values(from).unwrap();
+        assert_eq!(seats.len(), 3, "seats={seats:?}");
+        assert_eq!(classes.len(), 2, "classes={classes:?}");
+        for seat in &seats {
+            let rows = s
+                .attendance_filtered(from, 500, Some(seat.as_str()), None)
+                .unwrap();
+            assert_eq!(rows.len(), 1, "座位 {seat} 筛选应命中 1 条");
+            assert_eq!(rows[0]["seat"].as_str(), Some(seat.as_str()));
+        }
+        for c in &classes {
+            let rows = s
+                .attendance_filtered(from, 500, None, Some(c.as_str()))
+                .unwrap();
+            assert!(!rows.is_empty(), "班级 {c} 筛选应命中");
+            assert!(rows.iter().all(|r| r["className"].as_str() == Some(c.as_str())));
+        }
+        // 同时选：软件2401 + st02 → 李四
+        let both = s
+            .attendance_filtered(from, 500, Some("st02"), Some("软件2401"))
+            .unwrap();
+        assert_eq!(both.len(), 1);
+        assert_eq!(both[0]["name"].as_str(), Some("李四"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

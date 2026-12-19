@@ -1417,6 +1417,14 @@ fn attendance(
         seat.as_deref(),
         class_name.as_deref(),
     ))?;
+    // 排查用：老师点筛选后究竟传进来什么、命中几条（写进 teach 日志）。
+    tracing::info!(
+        "上机记录查询：窗口 {}h，机器 {:?}，班级 {:?} → {} 条",
+        hours.unwrap_or(24.0),
+        seat.as_deref().unwrap_or(""),
+        class_name.as_deref().unwrap_or(""),
+        rows.len()
+    );
     Ok(Value::Array(rows))
 }
 

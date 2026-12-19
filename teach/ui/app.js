@@ -1085,52 +1085,71 @@ async function loadSettings() {
 
 /// 上机记录筛选下拉：机器（座位）= 座位档案里的全部机器 ∪ 窗口内出现过的座位；
 /// 班级 = 窗口内上机记录对应场次名单里出现过的班级（roll_roster.class_name）。
+// 上次加载「筛选候选」时的时间窗：只有首次/换时间窗/手动刷新才重建下拉，
+// 定时刷新（6 秒）不碰下拉 —— 避免把老师正在选的筛选项冲掉。
+let attendanceFiltersHours = null;
+let attendanceFiltersBusy = false;
+
 async function refreshAttendanceFilters() {
+  const hours = Number($("at-hours").value);
+  attendanceFiltersBusy = true;
   try {
-    const f = await invoke("attendance_filters", { hours: Number($("at-hours").value) });
+    const f = await invoke("attendance_filters", { hours });
     const seatSel = $("at-seat");
     if (seatSel) {
       const cur = seatSel.value;
-      const vals = [
-        ...new Set([
-          ...seatsCache.map((s) => s.seatId).filter(Boolean),
-          ...((f && f.seats) || []),
-        ]),
-      ].sort((a, b) => a.localeCompare(b, "zh-CN", { numeric: true }));
-      seatSel.innerHTML =
+      // 只列这个时间窗里真的出现过的机器（来自 roll_claims 本身）：选任何一个都必然有记录。
+      const vals = [...new Set(((f && f.seats) || []).map((x) => String(x).trim()).filter(Boolean))].sort(
+        (a, b) => a.localeCompare(b, "zh-CN", { numeric: true }),
+      );
+      const want = vals.includes(cur) || !cur ? vals : [...vals, cur];
+      const html =
         `<option value="">全部机器</option>` +
-        vals.map((v) => `<option value="${esc(v)}">${esc(v)}</option>`).join("");
-      seatSel.value = vals.includes(cur) ? cur : "";
+        want.map((v) => `<option value="${esc(v)}">${esc(v)}</option>`).join("");
+      if (seatSel.innerHTML !== html) seatSel.innerHTML = html;
+      seatSel.value = want.includes(cur) ? cur : "";
     }
     const classSel = $("at-class");
     if (classSel) {
       const cur = classSel.value;
-      const vals = ((f && f.classes) || []).filter(Boolean);
-      classSel.innerHTML =
+      const vals = [
+        ...new Set(((f && f.classes) || []).map((x) => String(x).trim()).filter(Boolean)),
+      ];
+      const want = vals.includes(cur) || !cur ? vals : [...vals, cur];
+      const html =
         `<option value="">全部班级</option>` +
-        vals.map((v) => `<option value="${esc(v)}">${esc(v)}</option>`).join("");
-      classSel.value = vals.includes(cur) ? cur : "";
+        want.map((v) => `<option value="${esc(v)}">${esc(v)}</option>`).join("");
+      if (classSel.innerHTML !== html) classSel.innerHTML = html;
+      classSel.value = want.includes(cur) ? cur : "";
     }
+    attendanceFiltersHours = hours;
   } catch (e) {
     console.error("读取上机记录筛选项失败", e);
+  } finally {
+    attendanceFiltersBusy = false;
   }
 }
 
-async function refreshAttendance() {
+async function refreshAttendance(forceFilters = false) {
+  const hours = Number($("at-hours").value);
+  // 先记住当前选择，再（必要时）重建下拉；重建也不会丢选择
+  const seat = $("at-seat").value || null;
+  const className = $("at-class").value || null;
+  const tbody = $("at-table")?.querySelector("tbody");
   try {
-    // 下拉选项随窗口更新（不阻塞列表刷新）
-    refreshAttendanceFilters();
+    if (forceFilters || attendanceFiltersHours !== hours) await refreshAttendanceFilters(true);
     const rows = await invoke("attendance", {
-      hours: Number($("at-hours").value),
+      hours,
       limit: 500,
-      seat: $("at-seat").value || null,
-      className: $("at-class").value || null,
+      seat,
+      className,
     });
-    const tbody = $("at-table").querySelector("tbody");
+    if (!tbody) return;
     tbody.innerHTML =
-      rows
-        .map(
-          (r) => `<tr>
+      (rows && rows.length
+        ? rows
+            .map(
+              (r) => `<tr>
           <td class="mono">${fmtTime(r.bucketMs)} ~ ${fmtTime(r.bucketEndMs).slice(11)}</td>
           <td>${esc(r.seat)}</td>
           <td>${esc(r.name)}</td>
@@ -1138,13 +1157,25 @@ async function refreshAttendance() {
           <td class="mono">${fmtTime(r.ts)}</td>
           <td class="mono">${esc(r.sessionId)}</td>
         </tr>`,
-        )
-        .join("") || `<tr><td colspan="6" class="empty">没有匹配的上机记录（可换时间范围或清空机器/班级筛选）</td></tr>`;
+            )
+            .join("")
+        : `<tr><td colspan="6" class="empty">${
+            seat || className
+              ? `没有符合当前筛选的上机记录（${[
+                  seat ? "机器 " + esc(seat) : "",
+                  className ? "班级 " + esc(className) : "",
+                ]
+                  .filter(Boolean)
+                  .join(" + ")}）；可把对应下拉改回「全部」看全部记录`
+              : "这段时间没有上机记录"
+          }</td></tr>`);
   } catch (e) {
+    if (tbody) {
+      tbody.innerHTML = `<tr><td colspan="6" class="empty">读取上机记录失败：${esc(String(e))}</td></tr>`;
+    }
     toast(`读取上机记录失败: ${e}`, true);
   }
 }
-
 // ---------------------------------------------------------------------------
 // 导航与事件绑定
 // ---------------------------------------------------------------------------
@@ -1246,10 +1277,13 @@ $("set-save")?.addEventListener("click", async () => {
   }
 });
 $("ev-refresh").addEventListener("click", refreshEvents);
-$("at-refresh").addEventListener("click", refreshAttendance);
-$("at-seat").addEventListener("change", refreshAttendance);
-$("at-class").addEventListener("change", refreshAttendance);
-$("at-hours").addEventListener("change", refreshAttendance);
+$("at-refresh").addEventListener("click", () => refreshAttendance(true));
+$("at-seat").addEventListener("change", () => refreshAttendance());
+$("at-class").addEventListener("change", () => refreshAttendance());
+$("at-hours").addEventListener("change", () => {
+  attendanceFiltersHours = null;
+  refreshAttendance(true);
+});
 /// 导出 CSV：**弹窗让老师选保存位置**。
 ///
 /// 取消时后端返回空串 —— 那不是错误，别弹红字。
