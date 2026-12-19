@@ -204,6 +204,62 @@ mod window_tests {
         assert!(timer_targets(&[], &[]).is_empty());
         assert!(timer_targets(&[], &["st01".into()]).is_empty());
     }
+
+    #[test]
+    fn timer_runs_on_uses_days_when_present_else_legacy_repeat() {
+        let legacy_weekdays = settings::TimerTask {
+            repeat: "weekdays".into(),
+            ..Default::default()
+        };
+        assert!(timer_runs_on(&legacy_weekdays, 1), "旧 weekdays：周一跑");
+        assert!(timer_runs_on(&legacy_weekdays, 5), "旧 weekdays：周五跑");
+        assert!(!timer_runs_on(&legacy_weekdays, 6), "旧 weekdays：周六不跑");
+        assert!(!timer_runs_on(&legacy_weekdays, 7), "旧 weekdays：周日不跑");
+        let legacy_daily = settings::TimerTask::default();
+        for d in 1..=7 {
+            assert!(timer_runs_on(&legacy_daily, d), "旧 daily：周{d}也跑");
+        }
+        // 新 days：例如只选周三、周日
+        let custom = settings::TimerTask {
+            repeat: "custom".into(),
+            days: vec![3, 7],
+            ..Default::default()
+        };
+        let hit: Vec<u8> = (1..=7).filter(|d| timer_runs_on(&custom, *d)).collect();
+        assert_eq!(hit, vec![3, 7]);
+        // days 优先于 repeat（days 选了周六，即使 repeat=weekdays 也跑）
+        let both = settings::TimerTask {
+            repeat: "weekdays".into(),
+            days: vec![6],
+            ..Default::default()
+        };
+        assert!(timer_runs_on(&both, 6) && !timer_runs_on(&both, 1));
+        // TimerTask::normalized：mode/roll_mode/days 收敛
+        let n = settings::TimerTask {
+            mode: "rollcall".into(),
+            days: vec![7, 1, 1, 0, 9, 3],
+            roll_mode: "typed".into(),
+            roll_class: " 软件2401 ".into(),
+            ..Default::default()
+        }
+        .normalized()
+        .unwrap();
+        assert_eq!(n.mode, "rollcall");
+        assert_eq!(n.days, vec![1, 3, 7], "只留 1..=7、去重排序");
+        assert_eq!(n.roll_mode, "typed");
+        assert_eq!(n.roll_class, "软件2401");
+        let n2 = settings::TimerTask {
+            mode: "bogus".into(),
+            roll_mode: "bogus".into(),
+            roll_class: "  ".into(),
+            ..Default::default()
+        }
+        .normalized()
+        .unwrap();
+        assert_eq!(n2.mode, "shutdown");
+        assert_eq!(n2.roll_mode, "pick");
+        assert!(n2.roll_class.is_empty());
+    }
 }
 
 #[tauri::command]
@@ -424,28 +480,33 @@ fn send_command(
     Ok(ok)
 }
 
-#[tauri::command]
-async fn start_rollcall(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
+/// 发起点名的核心（界面命令与定时「点名」共用）：登记场次/名单/目标座位并下发 StartRollCall。
+///
+/// 不碰窗口（`show_roll_wait_window` 由调用方在非主线程里自己调）。
+#[allow(clippy::too_many_arguments)]
+fn start_rollcall_core(
+    store: &crate::store::Store,
+    registry: &crate::registry::Registry,
+    roll: &std::sync::Arc<std::sync::Mutex<crate::server::RollSession>>,
+    session_seq: &std::sync::atomic::AtomicU64,
     names: Vec<String>,
     mode: RollMode,
     class_name: Option<String>,
     seats: Option<Vec<String>>,
 ) -> Result<serde_json::Value, String> {
     // 场次号必须大于库里已有的最大场次（见 next_seq 的说明）。
-    let latest = st(state.store.latest_roll_session())?.unwrap_or(0);
-    let session = next_seq(&state.session_seq, latest);
+    let latest = st(store.latest_roll_session())?.unwrap_or(0);
+    let session = next_seq(session_seq, latest);
     // 记下本场名单：拒绝代点时要用它算"剩余可选"。
     {
-        let mut roll = state.roll.lock().unwrap_or_else(|p| p.into_inner());
+        let mut roll = roll.lock().unwrap_or_else(|p| p.into_inner());
         roll.session_id = session;
         roll.names = names.clone();
         roll.mode = mode;
         roll.active = true;
     }
     // 登记场次（= 新的一次上机），并让所有学生端清空上一次锁定的姓名。
-    if let Err(e) = state.store.start_roll_session(session) {
+    if let Err(e) = store.start_roll_session(session) {
         tracing::warn!("登记点名场次失败: {e}");
     }
     // 记下应到名单（姓名 + 班级）：点名结束后要能导出「已签到 / 未签到」。
@@ -454,7 +515,7 @@ async fn start_rollcall(
         .iter()
         .map(|n| (n.clone(), class_name.clone()))
         .collect();
-    if let Err(e) = state.store.set_roll_roster(session, &roster) {
+    if let Err(e) = store.set_roll_roster(session, &roster) {
         tracing::warn!("记录点名应到名单失败: {e}");
     }
     // 座位页里勾选的座位 = 「只对这些人点名」（例如给还没点名/还没确认的座位单独发一次）。
@@ -472,7 +533,7 @@ async fn start_rollcall(
         Some(list) => list
             .iter()
             .filter(|seat| {
-                state.registry.send_to(
+                registry.send_to(
                     seat,
                     &TeacherMsg::Command {
                         command: Command::ClearName,
@@ -480,7 +541,7 @@ async fn start_rollcall(
                 )
             })
             .count(),
-        None => state.registry.broadcast(&TeacherMsg::Command {
+        None => registry.broadcast(&TeacherMsg::Command {
             command: Command::ClearName,
         }),
     };
@@ -499,9 +560,9 @@ async fn start_rollcall(
     let sent = match &targets {
         Some(list) => list
             .iter()
-            .filter(|seat| state.registry.send_to(seat, &start_cmd))
+            .filter(|seat| registry.send_to(seat, &start_cmd))
             .count(),
-        None => state.registry.broadcast(&start_cmd),
+        None => registry.broadcast(&start_cmd),
     };
     if sent == 0 {
         // 老师点了"发起点名"却毫无反应，绝大多数情况就是这里：
@@ -513,6 +574,28 @@ async fn start_rollcall(
             if targets.is_some() { "（仅选中座位）" } else { "" }
         );
     }
+    Ok(serde_json::json!({ "session": session, "sent": sent }))
+}
+
+#[tauri::command]
+async fn start_rollcall(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    names: Vec<String>,
+    mode: RollMode,
+    class_name: Option<String>,
+    seats: Option<Vec<String>>,
+) -> Result<serde_json::Value, String> {
+    let res = start_rollcall_core(
+        &state.store,
+        &state.registry,
+        &state.roll,
+        &state.session_seq,
+        names,
+        mode,
+        class_name,
+        seats,
+    )?;
     // 老师点「点名」→ 显示「等待签到」窗口（学生一选中就亮起，显示座位号）。
     //
     // 注意：本命令是 **async**（跑在异步线程，不在主线程）。Windows 上
@@ -520,9 +603,8 @@ async fn start_rollcall(
     // 窗口平时在 setup 里已预建好（隐藏），这里只是 show；万一窗口被老师关掉过，
     // 异步线程里重建是安全的（Tauri 文档要求 async 命令/独立线程里建窗）。
     show_roll_wait_window(&app);
-    Ok(serde_json::json!({ "session": session, "sent": sent }))
+    Ok(res)
 }
-
 // ---------------------------------------------------------------------------
 // 班级名册
 // ---------------------------------------------------------------------------
@@ -1571,14 +1653,30 @@ fn timer_targets(online: &[String], whitelist: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// 定时任务线程：每 5 秒看一次本机时间，命中「已启用 + 时间一致 + 星期匹配」的任务，
-/// 就按配置文件里该动作（下课关机/下课重启）的下课参数发起一次冒泡式下课。
+/// 今天（ISO 周一=1 … 周日=7）要不要跑这个定时任务。
+///
+/// `days` 非空 → 只看 `days`（周一~周日任选）；空（旧配置）→ 兼容旧 `repeat`：
+/// `weekdays` 只周一到周五，其余每天。
+fn timer_runs_on(t: &settings::TimerTask, iso_day: u8) -> bool {
+    if !t.days.is_empty() {
+        return t.days.contains(&iso_day);
+    }
+    !(t.repeat == "weekdays" && (iso_day == 6 || iso_day == 7))
+}
+
+/// 定时任务线程：每 5 秒看一次本机时间，命中「已启用 + 时间一致 + 星期匹配」的任务：
+/// * `shutdown` / `restart` → 按配置文件里该动作的下课参数发起冒泡式下课/重启；
+/// * `rollcall` → 按所选班级（或学生手写）自动发起点名并弹出等待签到窗口。
 /// 同一分钟内只触发一次（按 id + 当天日期时间记）。
 fn spawn_timer_scheduler(
     root: PathBuf,
+    store: Arc<crate::store::Store>,
     registry: Arc<Registry>,
     seq: Arc<AtomicU64>,
     timers: Arc<Mutex<Vec<settings::TimerTask>>>,
+    roll: Arc<Mutex<server::RollSession>>,
+    classes: Arc<Mutex<classes::ClassBook>>,
+    app: tauri::AppHandle,
 ) {
     let spawned = std::thread::Builder::new()
         .name("cladm-teach-timers".into())
@@ -1590,13 +1688,14 @@ fn spawn_timer_scheduler(
                 let lt = cladm_win::sys::local_time();
                 let hm = format!("{:02}:{:02}", lt.hour, lt.minute);
                 let day = format!("{:04}-{:02}-{:02}", lt.year, lt.month, lt.day);
-                let weekday = lt.weekday;
+                // Windows GetLocalTime：0=周日、1=周一 … 6=周六 → ISO：1=周一 … 7=周日
+                let iso_day: u8 = if lt.weekday == 0 { 7 } else { lt.weekday as u8 };
                 let tasks = timers.lock().unwrap_or_else(|p| p.into_inner()).clone();
                 for t in tasks {
                     if !t.enabled || t.time != hm {
                         continue;
                     }
-                    if t.repeat == "weekdays" && (weekday == 0 || weekday == 6) {
+                    if !timer_runs_on(&t, iso_day) {
                         continue;
                     }
                     let key = format!("{day} {hm}");
@@ -1618,6 +1717,59 @@ fn spawn_timer_scheduler(
                         );
                         continue;
                     }
+
+                    // ---- 定时「点名」：按班级名册取名单（手写模式不需要名单） ----
+                    if t.mode == "rollcall" {
+                        let roll_mode = if t.roll_mode == "typed" {
+                            RollMode::Typed
+                        } else {
+                            RollMode::Pick
+                        };
+                        let class_name = t.roll_class.trim().to_string();
+                        let names: Vec<String> = if class_name.is_empty() {
+                            Vec::new()
+                        } else {
+                            classes
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .find(&class_name)
+                                .map(|c| c.names.clone())
+                                .unwrap_or_default()
+                        };
+                        if !matches!(roll_mode, RollMode::Typed) && names.is_empty() {
+                            tracing::warn!(
+                                "定时点名 {}：班级「{}」不存在或名单为空，跳过",
+                                t.time,
+                                if class_name.is_empty() { "（未选）" } else { class_name.as_str() }
+                            );
+                            continue;
+                        }
+                        match start_rollcall_core(
+                            &store,
+                            &registry,
+                            &roll,
+                            &seq,
+                            names,
+                            roll_mode,
+                            if class_name.is_empty() { None } else { Some(class_name.clone()) },
+                            Some(targets),
+                        ) {
+                            Ok(v) => {
+                                tracing::info!(
+                                    "定时点名 {}（班级 {} / {}）已发起：场次 {}，下发 {} 台",
+                                    t.time,
+                                    if class_name.is_empty() { "无" } else { class_name.as_str() },
+                                    if matches!(roll_mode, RollMode::Typed) { "学生手写" } else { "从名单选择" },
+                                    v["session"],
+                                    v["sent"]
+                                );
+                                show_roll_wait_window(&app);
+                            }
+                            Err(e) => tracing::warn!("定时点名 {} 失败: {e}", t.time),
+                        }
+                        continue;
+                    }
+
                     let s = settings::load(&root);
                     let (mode, d) = match t.mode.as_str() {
                         "restart" => (DismissMode::Restart, &s.dismiss.restart),
@@ -1913,6 +2065,7 @@ fn main() {
                 setup_root.display()
             );
 
+            let classes_arc = Arc::new(Mutex::new(classes::ClassBook::load(&setup_root)));
             app.manage(AppState {
                 root: setup_root.clone(),
                 store: setup_store.clone(),
@@ -1920,20 +2073,24 @@ fn main() {
                 policy: setup_policy.clone(),
                 listeners: Mutex::new(status),
                 session_seq: session_seq.clone(),
-                roll,
+                roll: roll.clone(),
                 advertise_ip: ctx_advertise,
-                classes: Arc::new(Mutex::new(classes::ClassBook::load(&setup_root))),
+                classes: classes_arc.clone(),
                 settings_gate: Arc::new(Mutex::new(())),
                 auto_confirm,
                 timers: timers.clone(),
             });
 
-            // 定时任务：每 5 秒看一次本机时间，到点按配置文件里的参数发起下课。
+            // 定时任务：每 5 秒看一次本机时间，到点按配置文件里的参数发起下课/重启/点名。
             spawn_timer_scheduler(
                 setup_root.clone(),
+                setup_store.clone(),
                 setup_registry.clone(),
                 session_seq,
                 timers,
+                roll,
+                classes_arc,
+                app.handle().clone(),
             );
 
             // 把窗口拉起来（配置里 visible=true 时也会自动显示，这里只确保焦点）。

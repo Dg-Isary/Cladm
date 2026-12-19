@@ -99,12 +99,16 @@ pub struct TimerTask {
     /// `HH:MM`（24 小时制，本机时间）。
     #[serde(default = "default_timer_time")]
     pub time: String,
-    /// `shutdown` = 下课关机；`restart` = 下课重启。
+    /// `shutdown` = 下课关机；`restart` = 下课重启；`rollcall` = 点名（自动发起点名）。
     #[serde(default = "default_timer_mode")]
     pub mode: String,
-    /// `daily` = 每天；`weekdays` = 工作日（周一~周五）。
+    /// 旧字段：`daily` = 每天；`weekdays` = 工作日（周一~周五）；`custom` = 自定义。
+    /// **新配置以 `days` 为准**；`days` 为空时（老配置）才回退用这个。
     #[serde(default = "default_repeat")]
     pub repeat: String,
+    /// 每周哪几天执行（ISO：1=周一 … 7=周日）。空 = 回退旧 `repeat` 的语义。
+    #[serde(default)]
+    pub days: Vec<u8>,
     /// 学生机白名单（座位号）：**不执行**定时关机/重启的机器（免关机名单）；
     /// 其余在线机器全部执行；留空 = 不排除任何机器，全部在线机器都执行。
     #[serde(default)]
@@ -114,6 +118,12 @@ pub struct TimerTask {
     /// 提示文字；留空 = 用该动作的默认提示（下课）。
     #[serde(default)]
     pub reason: String,
+    /// `rollcall` 动作的形态：`pick`（从名单选择，默认）或 `typed`（学生手写姓名）。
+    #[serde(default)]
+    pub roll_mode: String,
+    /// `rollcall` 动作使用的班级名（班级名册里的名字）；空 = 仅手写模式可用。
+    #[serde(default)]
+    pub roll_class: String,
 }
 
 impl Default for TimerTask {
@@ -123,9 +133,12 @@ impl Default for TimerTask {
             time: default_timer_time(),
             mode: default_timer_mode(),
             repeat: default_repeat(),
+            days: Vec::new(),
             seats: Vec::new(),
             enabled: true,
             reason: String::new(),
+            roll_mode: String::new(),
+            roll_class: String::new(),
         }
     }
 }
@@ -149,8 +162,28 @@ impl TimerTask {
     /// 校验收敛：时间不合法返回 None（丢弃这条）；其余给默认值。
     pub fn normalized(self) -> Option<Self> {
         let time = norm_time(&self.time)?;
-        let mode = if self.mode == "restart" { "restart" } else { "shutdown" }.to_string();
-        let repeat = if self.repeat == "weekdays" { "weekdays" } else { "daily" }.to_string();
+        let mode = match self.mode.as_str() {
+            "restart" => "restart",
+            "rollcall" => "rollcall",
+            _ => "shutdown",
+        }
+        .to_string();
+        let repeat = match self.repeat.as_str() {
+            "weekdays" => "weekdays",
+            "custom" => "custom",
+            _ => "daily",
+        }
+        .to_string();
+        // 周一~周日：只留 1..=7，去重排序；全空 = 继续用旧 repeat 语义。
+        let mut days: Vec<u8> = self
+            .days
+            .into_iter()
+            .filter(|d| (1..=7).contains(d))
+            .collect();
+        days.sort_unstable();
+        days.dedup();
+        let roll_mode = if self.roll_mode == "typed" { "typed" } else { "pick" }.to_string();
+        let roll_class = self.roll_class.trim().to_string();
         let mut seats: Vec<String> = Vec::new();
         for s in self.seats {
             let s = s.trim().to_string();
@@ -163,9 +196,12 @@ impl TimerTask {
             time,
             mode,
             repeat,
+            days,
             seats,
             enabled: self.enabled,
             reason: self.reason.trim().to_string(),
+            roll_mode,
+            roll_class,
         })
     }
 }

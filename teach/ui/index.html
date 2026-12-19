@@ -260,28 +260,52 @@
             <select id="tm-mode">
               <option value="shutdown">下课关机</option>
               <option value="restart">下课重启</option>
+              <option value="rollcall">点名</option>
             </select>
           </label>
-          <label>重复
-            <select id="tm-repeat">
-              <option value="daily">每天</option>
-              <option value="weekdays">工作日（周一~周五）</option>
+          <div class="tm-days" id="tm-days" role="group" aria-label="每周哪几天执行">
+            <span class="note">重复</span>
+            <label><input type="checkbox" class="tm-day" value="1" checked />一</label>
+            <label><input type="checkbox" class="tm-day" value="2" checked />二</label>
+            <label><input type="checkbox" class="tm-day" value="3" checked />三</label>
+            <label><input type="checkbox" class="tm-day" value="4" checked />四</label>
+            <label><input type="checkbox" class="tm-day" value="5" checked />五</label>
+            <label><input type="checkbox" class="tm-day" value="6" checked />六</label>
+            <label><input type="checkbox" class="tm-day" value="7" checked />日</label>
+            <button type="button" id="tm-days-all" class="ghost mini" title="周一到周日全选">每天</button>
+            <button type="button" id="tm-days-week" class="ghost mini" title="只选周一~周五">工作日</button>
+          </div>
+          <label id="tm-reason-wrap">提示 <input id="tm-reason" placeholder="留空 = 下课" /></label>
+          <label id="tm-roll-class-wrap" hidden>点名班级
+            <select id="tm-roll-class" title="点名用的班级（来自「班级」页的名册）；手写形态可不选"><option value="">（不选班级）</option></select>
+          </label>
+          <label id="tm-roll-mode-wrap" hidden>点名形态
+            <select id="tm-roll-mode">
+              <option value="pick">从名单选择</option>
+              <option value="typed">学生手写姓名</option>
             </select>
           </label>
-          <label>提示 <input id="tm-reason" placeholder="留空 = 下课" /></label>
-          <label>学生机白名单
-            <select id="tm-seats" multiple size="5" title="选中的机器不执行定时关机/重启；不选 = 全部在线机器都执行；按住 Ctrl/Shift 可多选"></select>
-          </label>
-          <button type="button" id="tm-seats-clear" class="ghost mini" title="清空白名单 = 全部在线机器都执行">清空白名单</button>
-          <span id="tm-seats-note" class="note">全部执行（未设白名单）</span>
+          <div class="tm-dd" id="tm-seats-dd">
+            <button type="button" id="tm-seats-btn" class="ghost tm-dd-btn" aria-haspopup="true" aria-expanded="false" title="白名单里的机器不执行（免关机 / 免重启 / 不点名）；不选 = 全部在线机器都执行">
+              <span id="tm-seats-label">学生机白名单：全部执行（未选）</span><i>▾</i>
+            </button>
+            <div class="tm-dd-panel" id="tm-seats-panel" hidden>
+              <div class="tm-dd-head">
+                <span class="note">勾选的机器<b>不执行</b>；不勾 = 全部执行</span>
+                <button type="button" id="tm-seats-clear" class="ghost mini">清空</button>
+              </div>
+              <div class="tm-dd-list" id="tm-seats-list"></div>
+            </div>
+            <select id="tm-seats" multiple hidden></select>
+          </div>
           <button id="tm-add" class="primary">添加定时</button>
         </div>
         <p class="hint">
-          到点自动按「下课关机 / 下课重启」对话框里最近一次填写的参数（总时长 / 批数 / 倒计时）
-          发起冒泡式下课；<b>学生机白名单</b>是<b>不执行</b>定时关机/重启的机器，其余在线机器全部执行；
-          白名单留空 = 不排除任何机器，全部在线机器都执行（按住 Ctrl/Shift 可多选）。
-          任务和参数都保存在教师端配置文件
-          <code>teacher-settings.json</code>，定时触发时对当时在线的机器下发，白名单里的机器跳过（不执行）。
+          到点自动执行所选动作：<b>下课关机 / 下课重启</b>按对话框里最近一次填写的参数（总时长 / 批数 / 倒计时）发起冒泡式下课；
+          <b>点名</b>按所选班级（或学生手写）自动发起点名并弹出等待签到窗口。
+          <b>重复</b>可分别勾选周一~周日；<b>学生机白名单</b>是<b>不执行</b>的机器（免关机 / 免重启 / 不点名），
+          其余在线机器全部执行；留空 = 不排除任何机器、全部在线机器都执行。
+          任务和参数保存在教师端配置文件 <code>teacher-settings.json</code>。
         </p>
         <div class="tablewrap">
           <table id="tm-table">

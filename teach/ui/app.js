@@ -1553,10 +1553,14 @@ function renderTimers() {
       .map(
         (t, i) => `<tr>
           <td class="mono">${esc(t.time)}</td>
-          <td>${t.mode === "restart" ? "下课重启" : "下课关机"}</td>
-          <td>${t.repeat === "weekdays" ? "工作日（周一~周五）" : "每天"}</td>
+          <td>${timerActionText(t.mode)}</td>
+          <td>${esc(timerDaysText(t))}</td>
           <td>${t.seats && t.seats.length ? "不执行：" + t.seats.map(esc).join("、") : "全部执行"}</td>
-          <td>${esc(t.reason || "下课")}</td>
+          <td>${
+            t.mode === "rollcall"
+              ? `点名 · ${esc(t.roll_class || "无班级")} · ${t.roll_mode === "typed" ? "学生手写" : "从名单选择"}`
+              : esc(t.reason || "下课")
+          }</td>
           <td><input type="checkbox" data-tm-enable="${i}" ${t.enabled ? "checked" : ""} /></td>
           <td><button class="ghost mini" data-tm-del="${i}">删除</button></td>
         </tr>`,
@@ -1564,27 +1568,116 @@ function renderTimers() {
       .join("") || `<tr><td colspan="7" class="empty">还没有定时任务</td></tr>`;
 }
 
-/// 定时页的「学生机白名单」多选下拉：列出全部座位（最近一次 refreshSeats 的档案）。
+/// 重复的星期（ISO 1=周一 … 7=周日）：新配置看 days；老配置（days 为空）回退旧 repeat。
+function timerDaysOf(t) {
+  let d = Array.isArray(t.days)
+    ? t.days.filter((n) => Number.isInteger(n) && n >= 1 && n <= 7)
+    : [];
+  if (!d.length) d = t.repeat === "weekdays" ? [1, 2, 3, 4, 5] : [1, 2, 3, 4, 5, 6, 7];
+  return [...new Set(d)].sort((a, b) => a - b);
+}
+
+const TIMER_DAY_NAMES = ["一", "二", "三", "四", "五", "六", "日"];
+
+function timerDaysText(t) {
+  const d = timerDaysOf(t);
+  if (d.length === 7) return "每天（周一~周日）";
+  if (d.length === 5 && d.every((v, i) => v === i + 1)) return "工作日（周一~周五）";
+  if (d.length === 2 && d[0] === 6 && d[1] === 7) return "周末（周六、周日）";
+  return "每周" + d.map((v) => TIMER_DAY_NAMES[v - 1]).join("、");
+}
+
+function timerActionText(mode) {
+  if (mode === "rollcall") return "点名";
+  if (mode === "restart") return "下课重启";
+  return "下课关机";
+}
+
+function timerDaysPicked() {
+  return [...document.querySelectorAll("#tm-days input.tm-day:checked")]
+    .map((x) => Number(x.value))
+    .filter((n) => n >= 1 && n <= 7)
+    .sort((a, b) => a - b);
+}
+
+// ---- 学生机白名单：下拉框 + 勾选面板（可多选）----
+// 真正的多选状态仍存放在隐藏的 <select id="tm-seats" multiple>（添加/保存逻辑照旧读 selectedOptions），
+// 界面上是一个按钮（实时汇总「多少台不执行」）+ 展开后的复选框列表。
+function timerSelectedSeats() {
+  const sel = $("tm-seats");
+  return sel ? [...sel.selectedOptions].map((o) => o.value) : [];
+}
+
+function syncTimerSeatChecks() {
+  const picked = new Set(timerSelectedSeats());
+  document.querySelectorAll("#tm-seats-list input.tm-seat-ck").forEach((cb) => {
+    cb.checked = picked.has(cb.value);
+  });
+}
+
+function updateTimerSeatNote() {
+  const picked = timerSelectedSeats();
+  const label = $("tm-seats-label");
+  if (label) {
+    label.textContent = picked.length
+      ? `学生机白名单：${picked.length} 台不执行（${picked.join("、")}）`
+      : "学生机白名单：全部执行（未选）";
+  }
+  syncTimerSeatChecks();
+}
+
+/// 重建隐藏 select 的选项与下拉面板里的勾选项（只显示座位号，不跟学生姓名）。
 function fillTimerSeatOptions() {
   const sel = $("tm-seats");
   if (!sel) return;
-  const picked = new Set([...sel.selectedOptions].map((o) => o.value));
+  const picked = new Set(timerSelectedSeats());
   const ids = seatsCache.map((s) => s.seatId).filter(Boolean);
-  // 只显示机器（座位号）：机器和学生无关，不跟学生姓名
   sel.innerHTML = ids.map((id) => `<option value="${esc(id)}">${esc(id)}</option>`).join("");
   for (const o of sel.options) if (picked.has(o.value)) o.selected = true;
+  const list = $("tm-seats-list");
+  if (list) {
+    list.innerHTML = ids.length
+      ? ids
+          .map(
+            (id) =>
+              `<label class="tm-dd-item"><input type="checkbox" class="tm-seat-ck" value="${esc(id)}" ${picked.has(id) ? "checked" : ""} /><span>${esc(id)}</span></label>`,
+          )
+          .join("")
+      : `<div class="note" style="padding:6px">还没有座位档案</div>`;
+  }
   updateTimerSeatNote();
 }
 
-/// 白名单多选旁的实时提示：选中 = 这些机器不执行（其余执行）；未选 = 全部执行。
-function updateTimerSeatNote() {
-  const sel = $("tm-seats");
-  const note = $("tm-seats-note");
-  if (!sel || !note) return;
-  const picked = [...sel.selectedOptions].map((o) => o.value);
-  note.textContent = picked.length
-    ? `不执行：${picked.join("、")}（共 ${picked.length} 台；其余在线机器全部执行）`
-    : "全部执行（未设白名单）";
+/// 点名班级下拉：来自「班级」页保存的名册（classes_list）。
+async function refreshTimerRollClasses() {
+  const sel = $("tm-roll-class");
+  if (!sel) return;
+  const cur = sel.value;
+  try {
+    const list = (await invoke("classes_list")) || [];
+    sel.innerHTML =
+      `<option value="">（不选班级）</option>` +
+      list
+        .map(
+          (c) =>
+            `<option value="${esc(c.name)}">${esc(c.name)}（${Number(c.count) || 0} 人）</option>`,
+        )
+        .join("");
+    sel.value = list.some((c) => c.name === cur) ? cur : "";
+  } catch (e) {
+    console.error("读取班级列表失败", e);
+  }
+}
+
+/// 动作 = 点名 时显示「点名班级 / 点名形态」并隐藏「提示」；其它动作相反。
+function renderTimerModeFields() {
+  const isRoll = $("tm-mode")?.value === "rollcall";
+  for (const id of ["tm-roll-class-wrap", "tm-roll-mode-wrap"]) {
+    const el = $(id);
+    if (el) el.hidden = !isRoll;
+  }
+  const rw = $("tm-reason-wrap");
+  if (rw) rw.hidden = isRoll;
 }
 
 async function refreshTimers() {
@@ -1592,6 +1685,8 @@ async function refreshTimers() {
     const s = await invoke("get_settings");
     timersCache = (s.timers || []).slice();
     fillTimerSeatOptions();
+    refreshTimerRollClasses();
+    renderTimerModeFields();
     const nowEl = $("tm-now");
     if (nowEl) {
       nowEl.textContent = `本机时间 ${s.now || "—"} · 定时任务 ${timersCache.length} 条` +
@@ -1616,17 +1711,34 @@ async function saveTimers() {
 
 $("tm-add")?.addEventListener("click", async () => {
   const time = $("tm-time").value.trim();
-  if (!/^\d{1,2}:\d{2}$/.test(time)) return toast("先选一个时间（HH:MM）", true);
+  if (!/^([01]?\d|2[0-3]):[0-5]\d$/.test(time)) return toast("时间格式应为 HH:MM", true);
+  const days = timerDaysPicked();
+  if (!days.length) return toast("重复至少要选一天（周一~周日）", true);
+  const mode = $("tm-mode").value;
+  const rollMode = $("tm-roll-mode")?.value || "pick";
+  const rollClass = $("tm-roll-class")?.value || "";
+  if (mode === "rollcall" && rollMode === "pick" && !rollClass) {
+    return toast("点名（从名单选择）要先选一个班级", true);
+  }
+  const repeat =
+    days.length === 7
+      ? "daily"
+      : days.length === 5 && days.every((v, i) => v === i + 1)
+        ? "weekdays"
+        : "custom";
   const seatsSel = $("tm-seats");
   const seats = seatsSel ? [...seatsSel.selectedOptions].map((o) => o.value) : [];
   timersCache.push({
     id: "",
     time,
-    mode: $("tm-mode").value,
-    repeat: $("tm-repeat").value,
+    mode,
+    repeat,
+    days,
     seats,
     enabled: true,
-    reason: $("tm-reason").value.trim(),
+    reason: mode === "rollcall" ? "" : $("tm-reason").value.trim(),
+    roll_mode: mode === "rollcall" ? rollMode : "",
+    roll_class: mode === "rollcall" ? rollClass : "",
   });
   await saveTimers();
   $("tm-reason").value = "";
@@ -1634,11 +1746,43 @@ $("tm-add")?.addEventListener("click", async () => {
   updateTimerSeatNote();
 });
 
-$("tm-seats")?.addEventListener("change", updateTimerSeatNote);
+// 白名单下拉：按钮开合 / 面板勾选 / 点外面关掉 / 清空
+$("tm-seats-btn")?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  const panel = $("tm-seats-panel");
+  if (!panel) return;
+  const show = panel.hidden;
+  panel.hidden = !show;
+  $("tm-seats-btn")?.setAttribute("aria-expanded", show ? "true" : "false");
+});
+$("tm-seats-list")?.addEventListener("change", (e) => {
+  const cb = e.target.closest("input.tm-seat-ck");
+  if (!cb) return;
+  const sel = $("tm-seats");
+  for (const o of sel.options) if (o.value === cb.value) o.selected = cb.checked;
+  updateTimerSeatNote();
+});
+document.addEventListener("click", (e) => {
+  const dd = $("tm-seats-dd");
+  const panel = $("tm-seats-panel");
+  if (panel && !panel.hidden && dd && !dd.contains(e.target)) {
+    panel.hidden = true;
+    $("tm-seats-btn")?.setAttribute("aria-expanded", "false");
+  }
+});
 $("tm-seats-clear")?.addEventListener("click", () => {
   const sel = $("tm-seats");
   if (sel) for (const o of sel.options) o.selected = false;
   updateTimerSeatNote();
+});
+$("tm-mode")?.addEventListener("change", renderTimerModeFields);
+
+// 重复：周一~周日快捷按钮
+$("tm-days-all")?.addEventListener("click", () => {
+  document.querySelectorAll("#tm-days input.tm-day").forEach((cb) => (cb.checked = true));
+});
+$("tm-days-week")?.addEventListener("click", () => {
+  document.querySelectorAll("#tm-days input.tm-day").forEach((cb, i) => (cb.checked = i < 5));
 });
 
 $("tm-table")?.addEventListener("click", async (e) => {
