@@ -1193,7 +1193,8 @@ $("tabs").addEventListener("click", (e) => {
   // 自动刷新只刷明细表：排行列表不动（保持滚动位置和已选域名）；点「刷新」才重拉排行
   if (activeTab === "browse") refreshBrowseDetail();
   if (activeTab === "attendance") {
-    refreshAttendance();
+    // 每次切回上机记录页都重载一次筛选候选：刚点名产生的新座位/新班级/新名单能立刻出现在下拉里
+    refreshAttendance(true);
     refreshRollcallReport();
   }
   if (activeTab === "classes") refreshClasses();
