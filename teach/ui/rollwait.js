@@ -251,8 +251,11 @@ el.end.addEventListener("click", async () => {
 el.reroll.addEventListener("click", async () => {
   try {
     const r = await invoke("reroll_unfinished");
+    const targets = Array.isArray(r.targets) ? r.targets : [];
+    const shown = targets.slice(0, 8).join("、") + (targets.length > 8 ? "…" : "");
     el.msg.textContent =
       `已对 ${r.sent ?? 0} 台未点名的在线机器重新弹窗` +
+      (shown ? `（${shown}）` : "") +
       `（在线 ${r.online ?? 0} 台；待确认 ${r.pending ?? 0}、已签到 ${r.signed ?? 0} 不动）`;
     poll();
   } catch (e) {

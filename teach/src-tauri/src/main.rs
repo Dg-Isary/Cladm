@@ -887,6 +887,15 @@ fn reroll_unfinished(state: tauri::State<'_, AppState>) -> Result<serde_json::Va
             mode,
         },
     };
+    // 与首次发起点名一致：先让目标座位清掉可能残留的旧姓名显示（真正的本场占用由
+    // pending/signed 判定，目标里没有已确认的人，清掉不会误伤）。
+    let clear = TeacherMsg::Command {
+        command: Command::ClearName,
+    };
+    let cleared = targets
+        .iter()
+        .filter(|seat| state.registry.send_to(seat, &clear))
+        .count();
     let sent = targets
         .iter()
         .filter(|seat| state.registry.send_to(seat, &cmd))
@@ -901,6 +910,7 @@ fn reroll_unfinished(state: tauri::State<'_, AppState>) -> Result<serde_json::Va
     Ok(serde_json::json!({
         "targets": targets,
         "sent": sent,
+        "cleared": cleared,
         "online": online.len(),
         "pending": pending.len(),
         "signed": signed.len(),
