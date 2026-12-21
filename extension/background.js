@@ -23,7 +23,9 @@ const DEDUPE_WINDOW_MS = 4000;
 // 本机服务提供的配置端点：端口范围与路径必须和 cladm-proto 里的一致。
 const LOCAL_PORTS = [5120, 5121, 5122, 5123, 5124, 5125, 5126, 5127, 5128, 5129];
 const LOCAL_PATH = "/cladm/ext-config";
-const LOCAL_POLL_MINUTES = 1;
+// 30 秒取一次配置：既刷新 relay/机号，也充当给本机服务的「扩展存活心跳」
+// （旧版 4.1 是 60 秒；Chrome 120+ 的 MV3 alarms 最小 30 秒，更老的浏览器会自动钳到 1 分钟）。
+const LOCAL_POLL_MINUTES = 0.5;
 
 let cfg = { relay: "", enabled: true, browser: "chrome" };
 let queue = [];

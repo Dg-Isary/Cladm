@@ -15,7 +15,7 @@
 //! 只在「正常 → 不正常」那一下记事件，不会每轮刷屏。
 //!
 //! 另外还看**扩展存活心跳**：扩展每分钟 `GET /cladm/ext-config`（有记录也 POST）。
-//! 若 Chrome/Edge 进程在运行、但扩展超过 150 秒没有任何心跳 → 判定扩展无响应
+//! 若 Chrome/Edge 进程在运行、但扩展超过 90 秒没有任何心跳 → 判定扩展无响应
 //! （被停用 / 被移除 / 后台卡死）→ **结束浏览器进程并在学生会话里重启**，
 //! 同时给教师端记一条 `Tamper`（「浏览器扩展无响应，已自动重启浏览器」）。
 //! 每次失联只重启一次；收到新鲜心跳（扩展恢复）后才重置，避免学生停用扩展时被反复杀浏览器。
@@ -31,8 +31,9 @@ use crate::hub::Hub;
 /// 每 15 秒检查一次（每秒看一次 stop，停机不会拖）。
 const CHECK_SECS: u64 = 15;
 
-/// 扩展心跳断了多久算「被停用/卸载」：扩展每 1 分钟 GET 一次配置，留 2 次轮询余量 → 150 秒。
-const EXT_STALE_MS: i64 = 150_000;
+/// 扩展心跳断了多久算「被停用/卸载」：扩展（4.2 起）每 30 秒 GET 一次配置，
+/// 留 3 次轮询余量 → 90 秒（旧版 4.1 是 60 秒一次，90 秒也能覆盖）。
+const EXT_STALE_MS: i64 = 90_000;
 /// 看到浏览器进程后先给这么久让扩展启动并完成第一次心跳（也覆盖服务刚重启的情况），避免误报。
 const EXT_START_GRACE_MS: u64 = 90_000;
 /// 判定扩展无响应后，屏幕全屏警告的倒计时秒数（复用下课窗；结束后才重启浏览器）。
@@ -133,6 +134,8 @@ pub fn run(hub: Arc<Hub>) {
     // 扩展存活监视：第一次看到浏览器在运行的时间点；以及本轮「失联」是否已记过篡改事件。
     let mut browser_since: Option<std::time::Instant> = None;
     let mut ext_lost_reported = false;
+    // 定期写一条「心跳正常」的日志（约 5 分钟一次），方便排查学生端到底有没有收到扩展心跳。
+    let mut last_hb_log = std::time::Instant::now();
 
     loop {
         if hub.stop.load(Ordering::SeqCst) {
@@ -210,7 +213,7 @@ pub fn run(hub: Arc<Hub>) {
         }
         // ---- 扩展存活心跳（防停用/卸载的“发现”半边） ----
         // 扩展每 1 分钟 GET /cladm/ext-config（有记录也会 POST），extcfg 记 LAST_EXT_SEEN_MS。
-        // 浏览器在运行、却超过 150 秒没有心跳 → 扩展多半被停用/移除了 → 教师端记 Tamper。
+        // 浏览器在运行、却超过 90 秒没有心跳 → 扩展多半被停用/移除了 → 警告后重启浏览器并记 Tamper。
         {
             let running = cladm_win::process::is_running("chrome.exe")
                 || cladm_win::process::is_running("msedge.exe");
@@ -234,8 +237,16 @@ pub fn run(hub: Arc<Hub>) {
                     EXT_START_GRACE_MS,
                     EXT_STALE_MS,
                 );
-                // 心跳新鲜（≤150 秒）才算恢复；失联时保持已报告状态，避免每 15 秒刷事件。
+                // 心跳新鲜（≤90 秒）才算恢复；失联时保持已报告状态，避免每 15 秒刷事件。
                 let fresh = matches!(age, Some(a) if a <= EXT_STALE_MS);
+                if fresh && last_hb_log.elapsed() >= Duration::from_secs(300) {
+                    tracing::info!(
+                        "扩展心跳正常：最近 {} 秒前有响应（浏览器在运行；阈值 {} 秒）",
+                        age.unwrap_or(0) / 1000,
+                        EXT_STALE_MS / 1000
+                    );
+                    last_hb_log = std::time::Instant::now();
+                }
                 if fresh && ext_lost_reported {
                     tracing::info!("扩展心跳恢复：浏览器扩展重新开始取配置/上报（已重新启用）");
                     ext_lost_reported = false;
@@ -243,7 +254,7 @@ pub fn run(hub: Arc<Hub>) {
                     ext_lost_reported = true;
                     let why = match age {
                         Some(a) => format!(
-                            "浏览器正在运行，但扩展已 {} 秒没有心跳（正常应每 60 秒取一次配置）",
+                            "浏览器正在运行，但扩展已 {} 秒没有心跳（4.2 版每 30 秒、旧版每 60 秒取一次配置）",
                             a / 1000
                         ),
                         None => "浏览器正在运行，但扩展自本服务启动以来从未取过配置".to_string(),
