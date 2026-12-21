@@ -1327,6 +1327,12 @@ async function doExport(kind, hoursId) {
       const hosts = rankEffectiveHosts();
       if (hosts.length) args.hosts = hosts;
     }
+    // DNS 审计导出跟随当前筛选：时间窗（hours）/ 关键词 / 已选域名
+    if (kind === "dns") {
+      args.keyword = $("dns-kw")?.value.trim() || null;
+      const hosts = [...dnsRankState.selected];
+      if (hosts.length) args.hosts = hosts;
+    }
     const path = await invoke("export_csv", args);
     if (!path) {
       toast("已取消导出");
@@ -1927,7 +1933,10 @@ setInterval(() => {
   if (activeTab === "events") refreshEvents();
   // 自动刷新只刷明细表：排行列表不动（保持滚动位置和已选域名）；点「刷新」才重拉排行
   if (activeTab === "browse") refreshBrowseDetail();
-  if (activeTab === "dns") refreshDnsLog();
+  if (activeTab === "dns") {
+    refreshDnsLog();
+    maybeAutoSyncDns();
+  }
   if (activeTab === "attendance") {
     refreshAttendance();
     refreshRollcallReport();
@@ -1951,6 +1960,8 @@ setInterval(() => {
 // ===========================================================================
 const DNS_CHUNK = 80;
 const DNS_SORT_DEFAULT_DIR = { score: -1, visits: -1, seats: -1, host: 1 };
+// 自动同步状态（打开 DNS 审计页期间生效；手动同步始终可用）
+const adguardAuto = { auto: false, mins: 5, last: 0, busy: false };
 const dnsRankState = {
   items: [],
   sortKey: "score",
@@ -2121,6 +2132,7 @@ async function refreshDnsAll() {
 }
 
 $("dns-refresh")?.addEventListener("click", refreshDnsAll);
+$("dns-export")?.addEventListener("click", () => doExport("dns", "dns-hours"));
 $("dns-hours")?.addEventListener("change", refreshDnsAll);
 $("dns-kw")?.addEventListener("keydown", (e) => {
   if (e.key === "Enter") refreshDnsLog();
@@ -2137,6 +2149,7 @@ $("dns-sync")?.addEventListener("click", async () => {
     const r = await invoke("adguard_sync");
     const msg = `同步完成：拉取 ${r.fetched ?? 0} 条，新增 ${r.inserted ?? 0} 条，本地共 ${r.total ?? 0} 条`;
     if (status) status.textContent = msg;
+    adguardAuto.last = Date.now();
     toast(msg);
     await refreshDnsAll();
     if (status) {
@@ -2195,6 +2208,10 @@ async function loadAdguard() {
     if ($("ag-user")) $("ag-user").value = a?.username || "";
     if ($("ag-pass")) $("ag-pass").value = a?.password || "";
     if ($("ag-limit")) $("ag-limit").value = a?.limit || 1000;
+    if ($("ag-auto")) $("ag-auto").checked = !!a?.auto_sync;
+    if ($("ag-mins")) $("ag-mins").value = a?.sync_mins || 5;
+    adguardAuto.auto = !!a?.auto_sync;
+    adguardAuto.mins = Number(a?.sync_mins) || 5;
   } catch (_) {}
 }
 
@@ -2202,16 +2219,24 @@ $("ag-save")?.addEventListener("click", async () => {
   const note = $("ag-note");
   try {
     const limit = Number($("ag-limit")?.value) || 1000;
+    const syncMins = Number($("ag-mins")?.value) || 5;
+    const autoSync = !!$("ag-auto")?.checked;
     const saved = await invoke("save_adguard", {
       adguard: {
         url: $("ag-url").value.trim(),
         username: $("ag-user").value.trim(),
         password: $("ag-pass").value,
         limit,
+        auto_sync: autoSync,
+        sync_mins: syncMins,
       },
     });
     if ($("ag-url")) $("ag-url").value = saved.url || "";
     if ($("ag-limit")) $("ag-limit").value = saved.limit || 1000;
+    if ($("ag-auto")) $("ag-auto").checked = !!saved.auto_sync;
+    if ($("ag-mins")) $("ag-mins").value = saved.sync_mins || 5;
+    adguardAuto.auto = !!saved.auto_sync;
+    adguardAuto.mins = Number(saved.sync_mins) || 5;
     if (note) note.textContent = "已保存。可点「测试连接」，或到「DNS 审计」页点「从 AdGuard 同步」。";
     toast("AdGuard 设置已保存");
   } catch (e) {
@@ -2236,3 +2261,33 @@ $("ag-test")?.addEventListener("click", async () => {
     if (note) note.textContent = `连接失败: ${e}`;
   }
 });
+
+// 自动同步：只在「DNS 审计」页打开时由 6 秒定时器触发检查（到间隔就拉一次，失败不刷 toast）。
+async function maybeAutoSyncDns() {
+  if (!adguardAuto.auto || adguardAuto.busy) return;
+  const now = Date.now();
+  if (now - adguardAuto.last < Math.max(1, adguardAuto.mins) * 60000) return;
+  adguardAuto.busy = true;
+  adguardAuto.last = now;
+  const status = $("dns-status");
+  try {
+    const r = await invoke("adguard_sync");
+    const msg = `自动同步完成：拉取 ${r.fetched ?? 0} 条，新增 ${r.inserted ?? 0} 条，本地共 ${r.total ?? 0} 条`;
+    if (status) {
+      status.dataset.synced = "1";
+      status.textContent = msg;
+    }
+    await refreshDnsAll();
+    if (status) {
+      status.dataset.synced = "1";
+      status.textContent = msg;
+    }
+  } catch (e) {
+    if (status) {
+      status.dataset.synced = "1";
+      status.textContent = `自动同步失败: ${e}`;
+    }
+  } finally {
+    adguardAuto.busy = false;
+  }
+}

@@ -219,10 +219,20 @@ pub struct AdGuardSettings {
     /// 每次同步从 AdGuard Home 拉取最近多少条查询日志（1..=5000）。
     #[serde(default = "default_adguard_limit")]
     pub limit: u32,
+    /// 打开「DNS 审计」页期间是否按间隔自动同步（手动「从 AdGuard 同步」始终可用）。
+    #[serde(default)]
+    pub auto_sync: bool,
+    /// 自动同步间隔（分钟，1..=1440；默认 5）。
+    #[serde(default = "default_adguard_sync_mins")]
+    pub sync_mins: u32,
 }
 
 fn default_adguard_limit() -> u32 {
     1000
+}
+
+fn default_adguard_sync_mins() -> u32 {
+    5
 }
 
 impl Default for AdGuardSettings {
@@ -232,6 +242,8 @@ impl Default for AdGuardSettings {
             username: String::new(),
             password: String::new(),
             limit: default_adguard_limit(),
+            auto_sync: false,
+            sync_mins: default_adguard_sync_mins(),
         }
     }
 }
@@ -244,6 +256,10 @@ impl AdGuardSettings {
             self.limit = default_adguard_limit();
         }
         self.limit = self.limit.clamp(1, 5000);
+        if self.sync_mins == 0 {
+            self.sync_mins = default_adguard_sync_mins();
+        }
+        self.sync_mins = self.sync_mins.clamp(1, 1440);
         self
     }
 }

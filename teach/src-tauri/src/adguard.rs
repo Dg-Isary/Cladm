@@ -508,6 +508,13 @@ mod tests {
                 .len(),
             2
         );
+        let csv = s.export_dns_csv_filtered(0, Some("rare"), &[]).unwrap();
+        assert!(csv.starts_with("时间,客户端,域名,类型"), "CSV 表头: {csv}");
+        assert!(csv.contains("rare.example") && !csv.contains("common.example"));
+        let csv_hosts = s
+            .export_dns_csv_filtered(0, None, &["common.example".to_string()])
+            .unwrap();
+        assert!(csv_hosts.contains("common.example") && !csv_hosts.contains("rare.example"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

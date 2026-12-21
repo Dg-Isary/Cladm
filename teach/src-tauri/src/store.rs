@@ -874,6 +874,59 @@ impl Store {
         Ok(total)
     }
 
+    /// 导出 DNS 查询为 CSV，跟随界面筛选：时间窗 / 关键词（域名、客户端、类型）/ 已选域名（OR）。
+    pub fn export_dns_csv_filtered(
+        &self,
+        from_ms: i64,
+        keyword: Option<&str>,
+        hosts: &[String],
+    ) -> Result<String> {
+        let mut hosts: Vec<String> = hosts
+            .iter()
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty())
+            .collect();
+        hosts.sort();
+        hosts.dedup();
+        let conn = self.lock();
+        let mut sql = String::from(
+            "SELECT ts, client, domain, qtype FROM dns_queries
+             WHERE ts >= ?1
+               AND (?2 = '' OR domain LIKE '%' || ?2 || '%'
+                            OR client LIKE '%' || ?2 || '%'
+                            OR qtype LIKE '%' || ?2 || '%')",
+        );
+        let mut args: Vec<rusqlite::types::Value> = vec![
+            rusqlite::types::Value::Integer(from_ms),
+            rusqlite::types::Value::Text(keyword.unwrap_or("").to_string()),
+        ];
+        if !hosts.is_empty() {
+            sql.push_str(" AND domain IN (");
+            for i in 0..hosts.len() {
+                if i > 0 {
+                    sql.push(',');
+                }
+                sql.push('?');
+            }
+            sql.push(')');
+            for h in &hosts {
+                args.push(rusqlite::types::Value::Text(h.clone()));
+            }
+        }
+        sql.push_str(" ORDER BY ts");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args.iter()), |r| {
+            Ok(vec![
+                fmt_ts(r.get::<_, i64>(0)?),
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ])
+        })?;
+        let rows: Vec<Vec<String>> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(to_csv(&["时间", "客户端", "域名", "类型"], &rows))
+    }
+
     /// 上机记录的分桶宽度：30 分钟。
     ///
     /// 老师的要求：实际上课约 40 分钟，用 30 分钟一档既能区隔相邻两节课，

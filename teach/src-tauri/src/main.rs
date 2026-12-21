@@ -1772,6 +1772,15 @@ fn export_csv(
                 keyword.as_deref(),
             ))?,
         ),
+        // AdGuard DNS 审计导出跟随界面筛选：时间窗 / 关键词 / 已选域名
+        "dns" => (
+            "DNS 查询日志",
+            st(state.store.export_dns_csv_filtered(
+                from,
+                keyword.as_deref(),
+                hosts.as_deref().unwrap_or(&[]),
+            ))?,
+        ),
         // 事件导出跟随界面当前筛选：座位 / 类别 / 等级
         "events" => (
             "事件日志",
