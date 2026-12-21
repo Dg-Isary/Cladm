@@ -89,9 +89,11 @@ pub fn run(hub: Arc<Hub>) {
             }
         }
 
-        // ---- 扩展补装：清「用户曾卸载过外部扩展」标记（extensions.external_uninstalls） ----
-        // 学生点过「移除」后浏览器就记着不装回；浏览器关闭时清掉，下次启动按注册表补装。
-        if tick % 2 == 0 {
+        // ---- 扩展补装：只在「受管设备」上清「用户曾卸载过外部扩展」标记（extensions.external_uninstalls） ----
+        // 受管（AD 域 / Chrome Enterprise Core 令牌）才接受自托管 force_installed，清标记后能按注册表装回。
+        // 未受管：Chrome 137+ / Edge 会禁用非商店扩展，保留标记，避免反复装回被禁用的外部版
+        // （也免得和开发者模式手动加载的 ext-unpacked 同 ID 冲突）。
+        if tick % 2 == 0 && cladm_win::extrearm::device_is_managed() {
             if let Some((id, _version, _)) = crate::extcfg::ext_package() {
                 let rep = cladm_win::extrearm::clear_external_uninstall_marks(&id);
                 if !rep.cleared.is_empty() {

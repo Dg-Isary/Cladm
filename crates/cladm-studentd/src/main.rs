@@ -443,12 +443,22 @@ fn doctor(paths: &Paths) {
                 format!("缺 {edge_gaps} 个键 —— 多半是没装新版学生包，或服务未以 SYSTEM 写策略")
             }
         );
-        if edge_gaps == 0 {
-            println!("    Edge 提示：未加入 AD 域的 Windows 上，Edge 的强制安装只认 Edge 加载项商店里的扩展；");
-            println!("    本扩展是自托管 crx（非商店）→ Edge 可能仍显示「未列在 Microsoft Edge 加载项中」。");
-            println!("    这是 Edge 自身限制（Chrome 的同一套策略已验证可用）。");
+        if gaps.is_empty() {
+            if cladm_win::extrearm::device_is_managed() {
+                println!("  受管状态：是（已入 AD 域 / 有云管理注册令牌）—— 自托管 force_installed 会生效");
+            } else {
+                println!("  受管状态：否（未入 AD 域、也没有 Chrome/Edge 云管理注册令牌）");
+                println!("    Chrome 137+ / Edge 新版会禁用非商店扩展：策略键虽齐全，浏览器仍提示");
+                println!("    「该扩展程序未列在 Chrome 应用商店中」并保持禁用。这是浏览器对未受管设备的限制。");
+                println!("    办法①受管：AD 入域 / Chrome Enterprise Core 令牌（docs/enterprise-management.md）；");
+                println!(
+                    "    办法②手动：chrome://extensions 开开发者模式 →「加载已解压的扩展程序」→ 选 {}（同目录 加载说明.txt）",
+                    paths.exe_dir().join("ext-unpacked").display()
+                );
+                println!("    未受管时不再清「曾卸载」标记：免得 Chrome 又把被禁用的外部版装回来，与手动加载的同 ID 扩展冲突。");
+            }
         } else {
-            println!("    Edge 提示：先装新版学生包并重启服务（或重跑 cladm-studentd.exe --install）再试。");
+            println!("  提示：策略键不全 → 先装新版学生包并重启服务（或重跑 cladm-studentd.exe --install）；再重启浏览器看 chrome://policy。");
         }
         // 浏览器「用户曾卸载过外部扩展」的记忆：存在的话，重装包/重写注册表都不会自动补装，
         // 要等 extguard 清掉它（浏览器没在运行时）。
@@ -663,24 +673,34 @@ fn install_extension(program_dir: &std::path::Path) {
         Err(e) => println!("警告：写企业策略失败（{e}）。扩展可能仍显示为已停用。"),
     }
 
-    // 补装：浏览器会记住「用户移除过这个外部扩展」(extensions.external_uninstalls)，之后
-    // 重装包/重写注册表都不会自动装回。浏览器没在运行时清掉这个标记，下次启动就会补装；
-    // 正在运行时跳过（服务 extguard 会在它关闭后约 30 秒内清掉）。
-    let rep = cladm_win::extrearm::clear_external_uninstall_marks(&id);
-    if !rep.cleared.is_empty() {
-        println!("扩展补装：已清除 {} 个浏览器配置的「曾卸载」标记，下次启动浏览器自动重装：", rep.cleared.len());
-        for p in &rep.cleared {
-            println!("  {p}");
+    // 补装：只在「受管设备」上清浏览器记着的「用户移除过这个外部扩展」(extensions.external_uninstalls)。
+    // 受管设备（AD 域 / Chrome Enterprise Core）才会接受自托管的 force_installed，清掉标记后能自动装回。
+    // 未受管设备上 Chrome 137+ / Edge 新版会禁用非商店的外部安装扩展：此时要保留标记（不再自动装回
+    // 那个被禁用的外部版），改走开发者模式手动加载 ext-unpacked（同 ID，带 key）。
+    if cladm_win::extrearm::device_is_managed() {
+        let rep = cladm_win::extrearm::clear_external_uninstall_marks(&id);
+        if !rep.cleared.is_empty() {
+            println!("扩展补装：已清除 {} 个浏览器配置的「曾卸载」标记，下次启动浏览器自动重装：", rep.cleared.len());
+            for p in &rep.cleared {
+                println!("  {p}");
+            }
         }
-    }
-    if !rep.skipped_running.is_empty() {
+        if !rep.skipped_running.is_empty() {
+            println!(
+                "扩展补装：{} 正在运行，暂不改其配置；服务会在浏览器关闭后自动清除标记并补装。",
+                rep.skipped_running.join(" / ")
+            );
+        }
+        for e in &rep.errors {
+            println!("  补装跳过（读取失败）：{e}");
+        }
+    } else {
+        println!("未受管设备：不清「曾卸载」标记（新版浏览器本来就会禁用非商店外部扩展）。");
         println!(
-            "扩展补装：{} 正在运行，暂不改其配置；服务会在浏览器关闭后自动清除标记并补装。",
-            rep.skipped_running.join(" / ")
+            "  请用开发者模式手动加载解包版：{}（Chrome: chrome://extensions；Edge: edge://extensions；步骤见 加载说明.txt）",
+            program_dir.join("ext-unpacked").display()
         );
-    }
-    for e in &rep.errors {
-        println!("  补装跳过（读取失败）：{e}");
+        println!("  或按安装目录 enterprise\\check-browser-management.ps1 体检后让设备受管（docs/enterprise-management.md）。");
     }
 }
 

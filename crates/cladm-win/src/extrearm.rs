@@ -44,6 +44,43 @@ fn valid_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b))
 }
 
+/// 这台电脑是否属于「受管设备」：决定 Chrome 137+ / Edge 新版是否接受非商店扩展的
+/// `force_installed`（未受管时浏览器会丢弃/禁用，注册表写得再对也没用）。
+///
+/// 目前识别两种判据（任一满足 = 受管）：
+/// * 已加入 AD 域：`HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Domain` 非空；
+/// * 写了 Chrome / Edge 的云管理注册令牌 `CloudManagementEnrollmentToken`。
+///
+/// （Azure AD 加入的设备由 `dsregcmd /status` 的 `AzureAdJoined` 体现；这里未识别，
+///  这类机器 `--doctor` 会显示「否」，需人工按 docs/enterprise-management.md 判断。）
+pub fn device_is_managed() -> bool {
+    let domain = crate::registry::read_hklm_string(
+        r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters",
+        "Domain",
+    );
+    let tokens = [
+        crate::registry::read_hklm_string(
+            r"SOFTWARE\Policies\Google\Chrome",
+            "CloudManagementEnrollmentToken",
+        ),
+        crate::registry::read_hklm_string(
+            r"SOFTWARE\Policies\Microsoft\Edge",
+            "CloudManagementEnrollmentToken",
+        ),
+    ];
+    managed_from_values(domain.as_deref(), &[tokens[0].as_deref(), tokens[1].as_deref()])
+}
+
+/// 纯判据（方便单测）：AD 域名字非空，或任一浏览器有非空的云管理注册令牌。
+fn managed_from_values(domain: Option<&str>, tokens: &[Option<&str>]) -> bool {
+    if domain.map(|d| !d.trim().is_empty()).unwrap_or(false) {
+        return true;
+    }
+    tokens
+        .iter()
+        .any(|t| t.map(|x| !x.trim().is_empty()).unwrap_or(false))
+}
+
 /// 所有用户的 `%LOCALAPPDATA%` 候选：当前进程环境的 + `%SystemDrive%\Users\*\AppData\Local`。
 ///
 /// 服务以 SYSTEM 跑在 session 0 时自己的 `LOCALAPPDATA` 是 SYSTEM 的，必须去扫真实用户目录。
@@ -202,6 +239,19 @@ mod tests {
     use super::*;
 
     const ID: &str = "dndlidhnhbjljgchkomhhojpfpgncgii";
+
+    #[test]
+    fn managed_detection_requires_domain_or_cloud_token() {
+        assert!(!managed_from_values(None, &[None, None]));
+        assert!(!managed_from_values(Some(""), &[Some("  "), None]));
+        // 工作组电脑：无域、无令牌 → 未受管（Chrome 159 会禁用非商店扩展）
+        assert!(!managed_from_values(Some(""), &[None, None]));
+        // AD 入域（或本地域名残留）→ 受管
+        assert!(managed_from_values(Some("school.edu.cn"), &[None, None]));
+        // Chrome Enterprise Core 注册令牌 → 受管
+        assert!(managed_from_values(None, &[Some("tok-abc"), None]));
+        assert!(managed_from_values(Some(""), &[None, Some("edge-tok")]));
+    }
 
     #[test]
     fn strip_removes_only_our_id_and_keeps_other_settings() {
