@@ -808,6 +808,9 @@ async fn roll_wait_state(state: tauri::State<'_, AppState>) -> Result<serde_json
         "mode": mode,
         "autoConfirm": state.auto_confirm.load(Ordering::Relaxed),
         "online": state.registry.online_ids().len(),
+        // 在线座位号列表：等待窗口用它算「未点名机器」= 在线 −（待确认 ∪ 已签到），
+        // 供「重新点名未点名机器」显示数量并提示。
+        "onlineSeats": state.registry.online_ids(),
         "roster": roster.iter().map(|(name, class)| serde_json::json!({ "name": name, "class": class })).collect::<Vec<_>>(),
         "pending": pending_json,
         "signed": signed_json,
@@ -830,6 +833,67 @@ fn confirm_all_roll(state: tauri::State<'_, AppState>) -> Result<serde_json::Val
     }
     tracing::info!("一键确认全部：成功 {confirmed}，失败 {}", failed.len());
     Ok(serde_json::json!({ "confirmed": confirmed, "failed": failed }))
+}
+
+/// 单独对「未点名的机器」重新弹点名窗口（沿用当前场次，不开新场次）：
+/// 目标 = 当前在线座位 −（已选中待确认 pending）−（已确认/已签到 signed）。
+///
+/// 已选中待确认的机器只差老师点确认，不该重弹；已确认的更不打扰。
+/// 不新建 session：继续用当前 `roll` 的 session_id / 名单 / 形态，把 StartRollCall 只发给目标座位
+/// （新上线错过最初广播、或没选名字/选完被退回的机器会重新弹出名单窗口）。
+#[tauri::command]
+fn reroll_unfinished(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let (sid, active, names, mode) = {
+        let r = state.roll.lock().unwrap_or_else(|p| p.into_inner());
+        (
+            r.session_id,
+            r.active,
+            r.names.clone(),
+            r.mode,
+        )
+    };
+    if !active || sid == 0 {
+        return Err("当前没有进行中的点名".into());
+    }
+    let online = state.registry.online_ids();
+    let pending: std::collections::HashSet<String> = st(state.store.roll_pending(sid))?
+        .into_iter()
+        .map(|(seat, _, _)| seat)
+        .collect();
+    let signed: std::collections::HashSet<String> = st(state.store.roll_signed(sid))?
+        .into_iter()
+        .map(|(_, seat, _)| seat)
+        .collect();
+    let targets: Vec<String> = online
+        .iter()
+        .filter(|seat| !pending.contains(*seat) && !signed.contains(*seat))
+        .cloned()
+        .collect();
+    let cmd = TeacherMsg::Command {
+        command: Command::StartRollCall {
+            session_id: sid,
+            names,
+            mode,
+        },
+    };
+    let sent = targets
+        .iter()
+        .filter(|seat| state.registry.send_to(seat, &cmd))
+        .count();
+    tracing::info!(
+        "重新点名未点名机器（场次 {sid}）：在线 {} 台，待确认 {}、已签到 {}、目标 {} 台，已下发 {sent} 台",
+        online.len(),
+        pending.len(),
+        signed.len(),
+        targets.len()
+    );
+    Ok(serde_json::json!({
+        "targets": targets,
+        "sent": sent,
+        "online": online.len(),
+        "pending": pending.len(),
+        "signed": signed.len(),
+    }))
 }
 
 /// 等待签到窗口的「自动确认」总开关（写配置文件 + 立即生效）。
@@ -2057,6 +2121,7 @@ fn main() {
             reject_roll,
             roll_wait_state,
             confirm_all_roll,
+            reroll_unfinished,
             set_roll_auto_confirm,
             hide_roll_wait,
             open_roll_wait,

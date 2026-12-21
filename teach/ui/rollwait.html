@@ -22,6 +22,9 @@
             <span>自动确认（总开关）</span>
           </label>
           <button id="rw-all" class="primary">一键确认全部 (<span id="rw-pending-n">0</span>)</button>
+          <button id="rw-all-end" class="ghost" title="确认所有待确认的学生，然后直接结束本次点名（学生端弹窗全部关闭）">一键确认并结束</button>
+          <button id="rw-reroll" class="ghost" title="只对「当前在线、本场还没选名字（也没被确认）」的机器重新弹点名窗口；已签到 / 待确认的机器不受影响">重新点名未点名 (<span id="rw-reroll-n">0</span>)</button>
+          <button id="rw-end" class="ghost" title="结束本次点名：通知所有学生端关闭点名弹窗，并隐藏本窗口">结束点名</button>
           <button id="rw-close" class="ghost">关闭窗口</button>
         </div>
       </header>

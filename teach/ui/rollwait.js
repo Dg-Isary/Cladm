@@ -34,6 +34,10 @@ const el = {
   grid: document.getElementById("rw-grid"),
   auto: document.getElementById("rw-auto"),
   all: document.getElementById("rw-all"),
+  allEnd: document.getElementById("rw-all-end"),
+  reroll: document.getElementById("rw-reroll"),
+  rerollN: document.getElementById("rw-reroll-n"),
+  end: document.getElementById("rw-end"),
   close: document.getElementById("rw-close"),
   msg: document.getElementById("rw-msg"),
   signedN: document.getElementById("rw-signed-n"),
@@ -103,10 +107,27 @@ function render(st) {
   el.onlineN.textContent = String(st.online ?? 0);
   el.pendBtnN.textContent = String(pendingN);
   el.all.disabled = !active || pendingN === 0;
+  el.allEnd.disabled = !active;
+  el.end.disabled = !active;
+  {
+    // 未点名机器 = 当前在线座位 −（待确认 ∪ 已签到）。已选中待确认的只差老师点确认，不重弹。
+    const doneSeats = new Set([
+      ...(st.pending || []).map((p) => p.seat),
+      ...(st.signed || []).map((s) => s.seat),
+    ]);
+    const unfinished = (st.onlineSeats || []).filter((s) => s && !doneSeats.has(s));
+    if (el.rerollN) el.rerollN.textContent = String(unfinished.length);
+    if (el.reroll) el.reroll.disabled = !active || unfinished.length === 0;
+  }
 
   if (!autoTouched) el.auto.checked = !!st.autoConfirm;
 
-  const sig = JSON.stringify([st.sessionId, active, entries.map((e) => [e.name, e.state, e.seat])]);
+  const sig = JSON.stringify([
+    st.sessionId,
+    active,
+    st.onlineSeats || [],
+    entries.map((e) => [e.name, e.state, e.seat]),
+  ]);
   if (sig === lastSig) return;
   lastSig = sig;
 
@@ -189,6 +210,53 @@ el.all.addEventListener("click", async () => {
     poll();
   } catch (e) {
     el.msg.textContent = `一键确认失败: ${e}`;
+  }
+});
+
+// 一键确认全部待确认的，然后直接结束本次点名。
+// 有确认失败的（例如该座位名字刚被别人占了）不结束，让老师先处理冲突。
+el.allEnd.addEventListener("click", async () => {
+  try {
+    const r = await invoke("confirm_all_roll");
+    const failed = (r?.failed || []).length;
+    if (failed > 0) {
+      el.msg.textContent = `一键确认：${r.confirmed} 人，${failed} 个失败 —— 未结束点名，请先处理失败项`;
+      poll();
+      return;
+    }
+    const e = await invoke("end_rollcall");
+    el.msg.textContent =
+      `一键确认 ${r?.confirmed ?? 0} 人并结束点名` +
+      (e?.ended ? `（已通知 ${e.sent ?? 0} 台关闭弹窗）` : "（点名已不在进行中）");
+    poll();
+  } catch (e) {
+    el.msg.textContent = `一键确认并结束失败: ${e}`;
+  }
+});
+
+// 结束本次点名：学生端弹窗关闭、本窗口隐藏（主界面的「结束点名」同一命令）。
+el.end.addEventListener("click", async () => {
+  try {
+    const e = await invoke("end_rollcall");
+    el.msg.textContent = e?.ended
+      ? `已结束点名（通知 ${e.sent ?? 0} 台关闭弹窗）`
+      : "当前没有进行中的点名";
+    poll();
+  } catch (e) {
+    el.msg.textContent = `结束点名失败: ${e}`;
+  }
+});
+
+// 单独对未点名机器重新弹点名窗口（沿用当前场次，已签到的不会被打扰）。
+el.reroll.addEventListener("click", async () => {
+  try {
+    const r = await invoke("reroll_unfinished");
+    el.msg.textContent =
+      `已对 ${r.sent ?? 0} 台未点名的在线机器重新弹窗` +
+      `（在线 ${r.online ?? 0} 台；待确认 ${r.pending ?? 0}、已签到 ${r.signed ?? 0} 不动）`;
+    poll();
+  } catch (e) {
+    el.msg.textContent = `重新点名失败: ${e}`;
   }
 });
 
