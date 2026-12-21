@@ -44,6 +44,8 @@ const EXT_RESTART_WARN_SECS: u32 = 10;
 ///
 /// 未受管机器的开发者模式手动加载版没有策略锁，学生可以停用/移除扩展；
 /// 这里负责**发现**并在教师端记一条篡改事件（真正的防停用只有受管设备 force_installed）。
+// 现在判定改为直接读浏览器配置（extstate）；这个纯函数只留给旧心跳兜底单测/参考。
+#[allow(dead_code)]
 fn ext_missing(run_ms: u64, age_ms: Option<i64>, grace_ms: u64, stale_ms: i64) -> bool {
     run_ms >= grace_ms
         && match age_ms {
@@ -211,9 +213,10 @@ pub fn run(hub: Arc<Hub>) {
                 last_rearm_err = err;
             }
         }
-        // ---- 扩展存活心跳（防停用/卸载的“发现”半边） ----
-        // 扩展每 1 分钟 GET /cladm/ext-config（有记录也会 POST），extcfg 记 LAST_EXT_SEEN_MS。
-        // 浏览器在运行、却超过 90 秒没有心跳 → 扩展多半被停用/移除了 → 警告后重启浏览器并记 Tamper。
+        // ---- 扩展存活：直接读浏览器配置（Chrome/Edge 的 Secure Preferences / Preferences） ----
+        // 读 extensions.settings.<id>.state：1=启用，0=停用；disable_reasons 非 0 也算停用。
+        // 浏览器在运行、却没有任何一个配置启用本扩展 → 判定被停用/卸载 → 10 秒全屏警告 → 重启浏览器 → 记 Tamper。
+        // 心跳（扩展 GET /cladm/ext-config）只作兜底：配置里完全看不到这个扩展时，心跳新鲜仍算活着。
         {
             let running = cladm_win::process::is_running("chrome.exe")
                 || cladm_win::process::is_running("msedge.exe");
@@ -231,33 +234,39 @@ pub fn run(hub: Arc<Hub>) {
                 } else {
                     None
                 };
-                let missing = ext_missing(
-                    since.elapsed().as_millis() as u64,
-                    age,
-                    EXT_START_GRACE_MS,
-                    EXT_STALE_MS,
-                );
-                // 心跳新鲜（≤90 秒）才算恢复；失联时保持已报告状态，避免每 15 秒刷事件。
-                let fresh = matches!(age, Some(a) if a <= EXT_STALE_MS);
-                if fresh && last_hb_log.elapsed() >= Duration::from_secs(300) {
+                let hb_fresh = matches!(age, Some(a) if a <= EXT_STALE_MS);
+                let ext_id = crate::extcfg::ext_package()
+                    .map(|(id, _, _)| id)
+                    .unwrap_or_default();
+                let state = cladm_win::extstate::extension_state(&ext_id);
+                let profile_seen = state.any_enabled() || state.any_disabled();
+                // 直接读配置为准；配置里没有这个扩展（例如路径没扫到）才退回心跳判断。
+                let healthy = state.any_enabled() || (!profile_seen && hb_fresh);
+                let missing =
+                    since.elapsed().as_millis() as u64 >= EXT_START_GRACE_MS && !healthy;
+                if healthy && last_hb_log.elapsed() >= Duration::from_secs(300) {
                     tracing::info!(
-                        "扩展心跳正常：最近 {} 秒前有响应（浏览器在运行；阈值 {} 秒）",
-                        age.unwrap_or(0) / 1000,
-                        EXT_STALE_MS / 1000
+                        "扩展状态正常（直接读浏览器配置）：{}；心跳最近 {} 秒前",
+                        state.describe(),
+                        age.map(|a| a / 1000).unwrap_or(-1)
                     );
                     last_hb_log = std::time::Instant::now();
                 }
-                if fresh && ext_lost_reported {
-                    tracing::info!("扩展心跳恢复：浏览器扩展重新开始取配置/上报（已重新启用）");
+                if healthy && ext_lost_reported {
+                    tracing::info!(
+                        "扩展状态恢复：浏览器配置显示扩展已重新启用（{}）",
+                        state.describe()
+                    );
                     ext_lost_reported = false;
                 } else if missing && !ext_lost_reported {
                     ext_lost_reported = true;
-                    let why = match age {
-                        Some(a) => format!(
-                            "浏览器正在运行，但扩展已 {} 秒没有心跳（4.2 版每 30 秒、旧版每 60 秒取一次配置）",
-                            a / 1000
-                        ),
-                        None => "浏览器正在运行，但扩展自本服务启动以来从未取过配置".to_string(),
+                    let why = if state.any_disabled() {
+                        format!("浏览器正在运行，但扩展已被停用（{}）", state.describe())
+                    } else {
+                        format!(
+                            "浏览器正在运行，但浏览器配置里找不到已启用的本扩展（{}）",
+                            state.describe()
+                        )
                     };
                     // 屏幕警告（复用下课全屏倒计时窗）：给出 10 秒倒计时再重启浏览器。
                     let warn_reason = format!(
@@ -269,7 +278,7 @@ pub fn run(hub: Arc<Hub>) {
                         EXT_RESTART_WARN_SECS,
                         &warn_reason,
                     );
-                    // 倒计时内：扩展心跳恢复 / 服务停止 / 进入下课流程 → 取消重启。
+                    // 倒计时内：浏览器配置重新显示启用 / 服务停止 / 进入下课流程 → 取消重启。
                     let deadline = std::time::Instant::now()
                         + Duration::from_secs(EXT_RESTART_WARN_SECS as u64);
                     let mut recovered = false;
@@ -283,19 +292,14 @@ pub fn run(hub: Arc<Hub>) {
                             aborted = true;
                             break;
                         }
-                        let last2 = crate::extcfg::last_ext_seen_ms();
-                        let now2 = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .map(|d| d.as_millis() as i64)
-                            .unwrap_or(0);
-                        if last2 > 0 && now2 - last2 <= EXT_STALE_MS {
+                        if cladm_win::extstate::extension_state(&ext_id).any_enabled() {
                             recovered = true;
                             break;
                         }
                     }
                     if recovered {
                         crate::ipc::push_reboot_warning_cancel();
-                        tracing::info!("扩展心跳在重启倒计时内恢复，取消重启浏览器");
+                        tracing::info!("扩展状态在重启倒计时内恢复（配置显示已启用），取消重启浏览器");
                         ext_lost_reported = false;
                         browser_since = None;
                     } else if aborted {

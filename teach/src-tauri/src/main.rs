@@ -1916,6 +1916,67 @@ fn timer_runs_on(t: &settings::TimerTask, iso_day: u8) -> bool {
     !(t.repeat == "weekdays" && (iso_day == 6 || iso_day == 7))
 }
 
+/// AdGuard DNS 审计的**后台自动同步**：教师端进程活着就按设置里的间隔从 AdGuard Home 拉查询日志，
+/// 不要求「DNS 审计」页开着。每 5 秒看一次设置（settings::load 很轻）；到间隔就同步一次，
+/// uid 去重后写 dns_queries；失败只记日志（同一错误不刷屏），下个间隔再试。
+fn spawn_dns_autosync(root: PathBuf, store: Arc<crate::store::Store>) {
+    let spawned = std::thread::Builder::new()
+        .name("cladm-teach-dns-sync".into())
+        .spawn(move || {
+            let mut last_attempt: Option<std::time::Instant> = None;
+            let mut last_err = String::new();
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                let a = settings::load(&root).adguard;
+                if !a.auto_sync || a.url.trim().is_empty() {
+                    last_attempt = None;
+                    last_err.clear();
+                    continue;
+                }
+                let due = last_attempt
+                    .map(|t| t.elapsed() >= std::time::Duration::from_secs(a.sync_mins.max(1) as u64 * 60))
+                    .unwrap_or(true);
+                if !due {
+                    continue;
+                }
+                last_attempt = Some(std::time::Instant::now());
+                match adguard::fetch_queries(&a.url, &a.username, &a.password, a.limit) {
+                    Ok(q) => {
+                        let fetched = q.len();
+                        let rows: Vec<(String, i64, String, String, String)> = q
+                            .into_iter()
+                            .map(|x| (x.uid, x.ts, x.client, x.domain, x.qtype))
+                            .collect();
+                        match store.insert_dns_queries(&rows) {
+                            Ok(inserted) => {
+                                tracing::info!(
+                                    "AdGuard 后台自动同步：拉取 {fetched} 条，新增 {inserted} 条"
+                                );
+                                last_err.clear();
+                            }
+                            Err(e) => {
+                                let msg = e.to_string();
+                                if last_err != msg {
+                                    tracing::warn!("AdGuard 后台自动同步写库失败: {msg}");
+                                    last_err = msg;
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if last_err != e {
+                            tracing::warn!("AdGuard 后台自动同步失败: {e}");
+                            last_err = e;
+                        }
+                    }
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!("启动 AdGuard 后台自动同步线程失败: {e}");
+    }
+}
+
 /// 定时任务线程：每 5 秒看一次本机时间，命中「已启用 + 时间一致 + 星期匹配」的任务：
 /// * `shutdown` / `restart` → 按配置文件里该动作的下课参数发起冒泡式下课/重启；
 /// * `rollcall` → 按所选班级（或学生手写）自动发起点名并弹出等待签到窗口。
@@ -2353,6 +2414,8 @@ fn main() {
                 classes_arc,
                 app.handle().clone(),
             );
+            // AdGuard DNS 审计后台自动同步（设置里勾了 auto_sync 且填了地址才真正联网）。
+            spawn_dns_autosync(setup_root.clone(), setup_store.clone());
 
             // 把窗口拉起来（配置里 visible=true 时也会自动显示，这里只确保焦点）。
             if let Some(w) = app.get_webview_window("main") {
