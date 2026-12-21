@@ -35,6 +35,8 @@ const CHECK_SECS: u64 = 15;
 const EXT_STALE_MS: i64 = 150_000;
 /// 看到浏览器进程后先给这么久让扩展启动并完成第一次心跳（也覆盖服务刚重启的情况），避免误报。
 const EXT_START_GRACE_MS: u64 = 90_000;
+/// 判定扩展无响应后，屏幕全屏警告的倒计时秒数（复用下课窗；结束后才重启浏览器）。
+const EXT_RESTART_WARN_SECS: u32 = 10;
 
 /// 纯判定：浏览器已连续运行 `run_ms` 毫秒，扩展最后一次心跳距现在 `age_ms`（None=本进程启动后从未见过）
 /// → 是否判定「浏览器在跑但扩展失联」。
@@ -246,26 +248,70 @@ pub fn run(hub: Arc<Hub>) {
                         ),
                         None => "浏览器正在运行，但扩展自本服务启动以来从未取过配置".to_string(),
                     };
-                    tracing::warn!("扩展存活：{why} —— 判定扩展无响应，重启浏览器");
-                    let rep = restart_browsers();
-                    // 重启后重新给启动宽限期；ext_lost_reported 保持 true：本轮不再反复杀浏览器，
-                    // 直到收到新鲜心跳（扩展恢复/被重新启用）才重置。
-                    browser_since = None;
-                    let summary = format!(
-                        "{why}——可能被停用、移除或扩展后台卡死；已自动重启浏览器：结束 [{}]，重新打开 [{}]{}",
-                        rep.killed.join("、"),
-                        rep.relaunched.join("、"),
-                        if rep.errors.is_empty() {
-                            String::new()
-                        } else {
-                            format!("；问题：{}", rep.errors.join("；"))
-                        },
+                    // 屏幕警告（复用下课全屏倒计时窗）：给出 10 秒倒计时再重启浏览器。
+                    let warn_reason = format!(
+                        "{why}——检测到浏览器扩展被停用或卸载，将在 {EXT_RESTART_WARN_SECS} 秒后自动重启浏览器"
                     );
-                    tracing::warn!("扩展存活：{summary}");
-                    hub.record(Event::Tamper {
-                        what: "浏览器扩展无响应，已自动重启浏览器".to_string(),
-                        detail: summary,
-                    });
+                    tracing::warn!("扩展存活：{warn_reason}");
+                    crate::ipc::push_reboot_warning(
+                        "extlost",
+                        EXT_RESTART_WARN_SECS,
+                        &warn_reason,
+                    );
+                    // 倒计时内：扩展心跳恢复 / 服务停止 / 进入下课流程 → 取消重启。
+                    let deadline = std::time::Instant::now()
+                        + Duration::from_secs(EXT_RESTART_WARN_SECS as u64);
+                    let mut recovered = false;
+                    let mut aborted = false;
+                    while std::time::Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(1000));
+                        if hub.stop.load(Ordering::SeqCst)
+                            || cladm_win::sys::stop_all_requested(&hub.paths.root)
+                            || cladm_win::sys::kill_switch_present()
+                        {
+                            aborted = true;
+                            break;
+                        }
+                        let last2 = crate::extcfg::last_ext_seen_ms();
+                        let now2 = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_millis() as i64)
+                            .unwrap_or(0);
+                        if last2 > 0 && now2 - last2 <= EXT_STALE_MS {
+                            recovered = true;
+                            break;
+                        }
+                    }
+                    if recovered {
+                        crate::ipc::push_reboot_warning_cancel();
+                        tracing::info!("扩展心跳在重启倒计时内恢复，取消重启浏览器");
+                        ext_lost_reported = false;
+                        browser_since = None;
+                    } else if aborted {
+                        crate::ipc::push_reboot_warning_cancel();
+                        tracing::info!("扩展重启倒计时内服务停止/进入下课流程，取消本次浏览器重启");
+                    } else {
+                        let rep = restart_browsers();
+                        // 隐藏警告窗（浏览器正在重启）；重新给启动宽限期。
+                        // ext_lost_reported 保持 true：本轮不再反复杀浏览器，直到收到新鲜心跳才重置。
+                        crate::ipc::push_reboot_warning_cancel();
+                        browser_since = None;
+                        let summary = format!(
+                            "{why}——可能被停用、移除或扩展后台卡死；警告 {EXT_RESTART_WARN_SECS} 秒后已自动重启浏览器：结束 [{}]，重新打开 [{}]{}",
+                            rep.killed.join("、"),
+                            rep.relaunched.join("、"),
+                            if rep.errors.is_empty() {
+                                String::new()
+                            } else {
+                                format!("；问题：{}", rep.errors.join("；"))
+                            },
+                        );
+                        tracing::warn!("扩展存活：{summary}");
+                        hub.record(Event::Tamper {
+                            what: "浏览器扩展无响应，已自动重启浏览器".to_string(),
+                            detail: summary,
+                        });
+                    }
                 }
             }
         }

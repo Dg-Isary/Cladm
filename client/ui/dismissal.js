@@ -62,10 +62,10 @@ function start(info) {
   sessionId = info.sessionId ?? 0;
   const seconds = Math.max(0, Number(info.seconds ?? 0));
   const mode = info.mode ?? "shutdown";
-  // kind：空/dismissal = 下课关机/重启；netdown = 断网超时重启警告；uninstall = 卸载学生端重启警告。
-  // 三种共用这一个全屏倒计时窗，只是文案不同。
+  // kind：空/dismissal = 下课关机/重启；netdown = 断网超时重启警告；uninstall = 卸载学生端重启警告；
+  // extlost = 扩展被卸载/停用无心跳 → 重启浏览器警告。共用这一个全屏倒计时窗，只是文案不同。
   const kind = info.kind || "dismissal";
-  const warn = kind === "netdown" || kind === "uninstall";
+  const warn = kind === "netdown" || kind === "uninstall" || kind === "extlost";
 
   el.body.classList.remove("fired", "cancelled");
   el.body.dataset.mode = mode;
@@ -81,6 +81,11 @@ function start(info) {
     el.title.textContent = "正在卸载 cladm";
     el.tip.textContent = "倒计时结束后将自动重启本机；如需取消卸载请联系老师";
     nearTip = "请立即保存正在编辑的内容，本机即将重启";
+  } else if (kind === "extlost") {
+    el.badge.textContent = "扩展";
+    el.title.textContent = "扩展未响应";
+    el.tip.textContent = "检测到浏览器扩展被停用或卸载，倒计时结束后将自动重启浏览器";
+    nearTip = "请立即保存正在编辑的内容，浏览器即将重启";
   } else {
     el.badge.textContent = modeLabel(mode);
     el.title.textContent = "下课了";
@@ -106,9 +111,21 @@ function cancel() {
   const kind = el.body.dataset.kind || "dismissal";
   el.body.classList.add("cancelled");
   el.title.textContent =
-    kind === "netdown" ? "已取消重启" : kind === "uninstall" ? "卸载已取消" : "下课已取消";
+    kind === "netdown"
+      ? "已取消重启"
+      : kind === "uninstall"
+        ? "卸载已取消"
+        : kind === "extlost"
+          ? "已取消重启浏览器"
+          : "下课已取消";
   el.tip.textContent =
-    kind === "netdown" ? "网络已恢复，无需重启" : kind === "dismissal" ? "老师已取消本次下课" : "";
+    kind === "netdown"
+      ? "网络已恢复，无需重启"
+      : kind === "extlost"
+        ? "扩展心跳已恢复"
+        : kind === "dismissal"
+          ? "老师已取消本次下课"
+          : "";
   el.count.textContent = "—";
 }
 
