@@ -1302,6 +1302,12 @@ async function doExport(kind, hoursId) {
       args.seat = $("at-seat")?.value || null;
       args.className = $("at-class")?.value || null;
     }
+    // 事件导出跟随界面当前筛选：座位 / 类别 / 等级
+    if (kind === "events") {
+      args.seat = $("ev-seat")?.value || null;
+      args.category = $("ev-cat")?.value || null;
+      args.level = $("ev-level")?.value || null;
+    }
     const path = await invoke("export_csv", args);
     if (!path) {
       toast("已取消导出");

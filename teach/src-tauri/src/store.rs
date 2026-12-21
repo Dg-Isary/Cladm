@@ -526,6 +526,7 @@ impl Store {
     }
 
     /// 导出事件为 CSV 文本。
+    #[allow(dead_code)] // 旧入口（兼容 / 单测）；界面导出走 export_events_csv_filtered
     pub fn export_events_csv(&self, from_ms: i64) -> Result<String> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
@@ -542,6 +543,55 @@ impl Store {
         })?;
         let rows: Vec<Vec<String>> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(to_csv(&["时间", "座位", "大类", "事件", "摘要"], &rows))
+    }
+
+    /// 导出事件为 CSV，跟随界面当前筛选：座位 / 类别 / 等级（high/medium/low，空=全部）。
+    /// 多一列「等级」方便老师对照；筛选语义与 `query_events` 完全一致。
+    pub fn export_events_csv_filtered(
+        &self,
+        from_ms: i64,
+        seat: Option<&str>,
+        category: Option<&str>,
+        level: Option<&str>,
+    ) -> Result<String> {
+        let conn = self.lock();
+        let level = level.unwrap_or("").trim();
+        let mut stmt = conn.prepare(
+            "SELECT ts, seat, category, kind, summary, alert FROM events
+             WHERE ts >= ?1
+               AND (?2 = '' OR seat = ?2)
+               AND (?3 = '' OR category = ?3)
+               AND (?4 = ''
+                    OR (?4 = 'high' AND alert != 0)
+                    OR (?4 = 'medium' AND alert = 0 AND category IN
+                         ('forge','eclass','keyboard','game','input','tamper','net'))
+                    OR (?4 = 'low' AND alert = 0 AND category NOT IN
+                         ('forge','eclass','keyboard','game','input','tamper','net')))
+             ORDER BY ts",
+        )?;
+        let rows = stmt.query_map(
+            params![from_ms, seat.unwrap_or(""), category.unwrap_or(""), level],
+            |r| {
+                let category: String = r.get(2)?;
+                let alert = r.get::<_, i64>(5)? != 0;
+                let lv = event_level(&category, alert);
+                let lv_text = match lv {
+                    "high" => "告警",
+                    "medium" => "异常",
+                    _ => "常规",
+                };
+                Ok(vec![
+                    fmt_ts(r.get::<_, i64>(0)?),
+                    r.get::<_, String>(1)?,
+                    category,
+                    lv_text.to_string(),
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ])
+            },
+        )?;
+        let rows: Vec<Vec<String>> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(to_csv(&["时间", "座位", "大类", "等级", "事件", "摘要"], &rows))
     }
 
     /// 导出浏览记录为 CSV（含域名与标题，便于交给政教处）。
@@ -1007,6 +1057,11 @@ mod tests {
         assert_eq!(seat.len(), 1);
         assert!(seat[0]["summary"].as_str().unwrap().contains("卡键"));
         assert_eq!(seat[0]["level"], "medium", "卡键（非告警）→ medium 异常");
+        let med_csv = s
+            .export_events_csv_filtered(0, None, None, Some("medium"))
+            .unwrap();
+        assert!(med_csv.contains("等级"), "导出应带等级列: {med_csv}");
+        assert!(med_csv.contains("卡键") && !med_csv.contains("断网"), "level 过滤导出: {med_csv}");
         // 分级筛选：high 只出 NetDown；medium 只出 KeyStuck；low 为空
         let high = s.query_events(None, None, Some("high"), 0, 100).unwrap();
         assert_eq!(high.len(), 1);

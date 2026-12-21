@@ -290,6 +290,10 @@ pub fn run(hub: Arc<Hub>) {
                     } else if aborted {
                         crate::ipc::push_reboot_warning_cancel();
                         tracing::info!("扩展重启倒计时内服务停止/进入下课流程，取消本次浏览器重启");
+                        // 不计入「已处理」：若只是老师取消了下课/停止流程（stop_all 清掉后）扩展仍失联，
+                        // 下一轮还能重新警告/重启。
+                        ext_lost_reported = false;
+                        browser_since = None;
                     } else {
                         let rep = restart_browsers();
                         // 隐藏警告窗（浏览器正在重启）；重新给启动宽限期。

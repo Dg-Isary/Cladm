@@ -1544,11 +1544,22 @@ fn export_csv(
     hours: Option<f64>,
     seat: Option<String>,
     class_name: Option<String>,
+    category: Option<String>,
+    level: Option<String>,
 ) -> Result<String, String> {
     let from = window_start(hours);
     let (name, body) = match kind.as_str() {
         "browse" => ("浏览记录", st(state.store.export_browse_csv(from))?),
-        "events" => ("事件日志", st(state.store.export_events_csv(from))?),
+        // 事件导出跟随界面当前筛选：座位 / 类别 / 等级
+        "events" => (
+            "事件日志",
+            st(state.store.export_events_csv_filtered(
+                from,
+                seat.as_deref(),
+                category.as_deref(),
+                level.as_deref(),
+            ))?,
+        ),
         // 上机记录导出跟随界面上的机器/班级筛选（班级列在 CSV 末尾）
         "attendance" => (
             "上机记录",
