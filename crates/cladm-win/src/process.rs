@@ -64,6 +64,25 @@ pub fn is_running(exe: &str) -> bool {
     !find_by_exe(exe).is_empty()
 }
 
+/// 取某个进程的完整可执行文件路径（失败返回 None）。
+///
+/// 用途：SYSTEM 服务要「重启浏览器」时，从正在运行的进程拿到真实安装路径
+/// （学生机可能装在非默认目录 / 32 位 / 用户目录），杀完再按这个路径在学生会话里重新打开。
+pub fn process_image_path(pid: u32) -> Option<String> {
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let r = QueryFullProcessImageNameW(h, PROCESS_NAME_FORMAT(0), PWSTR(buf.as_mut_ptr()), &mut len);
+        let _ = CloseHandle(h);
+        r.ok()?;
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
 /// 结束指定 pid。进程已退出视为成功。
 pub fn kill_pid(pid: u32) -> Result<()> {
     unsafe {

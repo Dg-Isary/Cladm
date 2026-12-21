@@ -17,13 +17,33 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cladm_proto::{AgentMsg, BrowseRecord};
 
 use crate::hub::Hub;
+
+/// 扩展最后一次「活着」的证据（取配置 / 交浏览记录）的毫秒时间戳。
+///
+/// 扩展的 service worker 每 1 分钟 `GET /cladm/ext-config`（另有 onStartup/onInstalled 立刻取一次，
+/// 有浏览记录时也会 POST）。所以这条时间戳就是**扩展存活心跳**：
+/// 学生在 chrome://extensions 里停用/移除了扩展，心跳就会断。`extguard` 用它发现并记 Tamper。
+static LAST_EXT_SEEN_MS: AtomicI64 = AtomicI64::new(0);
+
+fn mark_ext_seen() {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    LAST_EXT_SEEN_MS.store(now, Ordering::Relaxed);
+}
+
+/// 最近一次收到扩展心跳的时间（ms since epoch）；0 = 本进程启动以来还没见过扩展。
+pub fn last_ext_seen_ms() -> i64 {
+    LAST_EXT_SEEN_MS.load(Ordering::Relaxed)
+}
 
 /// 在回环地址上找一个能用的端口。
 fn bind_loopback() -> Option<TcpListener> {
@@ -233,6 +253,7 @@ fn handle(hub: &Hub, port: u16, stream: TcpStream) {
         // 预检：扩展跨域请求前可能先发 OPTIONS。
         "OPTIONS" => respond(&mut out, "204 No Content", ""),
         "GET" if path == cladm_proto::EXT_CONFIG_PATH || path == "/ext-config" => {            let body = config_json(hub, port);
+            mark_ext_seen();
             // 记 INFO：这条是"扩展确实来取过配置"的唯一证据，排查时很关键。
             tracing::info!("扩展已取配置：{body}");
             respond(&mut out, "200 OK", &body);
@@ -268,6 +289,7 @@ fn handle(hub: &Hub, port: u16, stream: TcpStream) {
             let text = String::from_utf8_lossy(&body).to_string();
             match parse_browse(&text) {
                 Some(rec) => {
+                    mark_ext_seen();
                     // 记 INFO：这是"扩展真的把记录交过来了"的唯一证据。
                     // 真机上排查"浏览记录没数据"时，第一步就是看这行在不在。
                     tracing::info!(

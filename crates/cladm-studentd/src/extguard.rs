@@ -13,10 +13,16 @@
 //! * 之前是好的、现在没了 → 给教师端记一条 `Tamper` 事件（「浏览器扩展企业策略被删除」）。
 //!
 //! 只在「正常 → 不正常」那一下记事件，不会每轮刷屏。
+//!
+//! 另外还看**扩展存活心跳**：扩展每分钟 `GET /cladm/ext-config`（有记录也 POST）。
+//! 若 Chrome/Edge 进程在运行、但扩展超过 150 秒没有任何心跳 → 判定扩展无响应
+//! （被停用 / 被移除 / 后台卡死）→ **结束浏览器进程并在学生会话里重启**，
+//! 同时给教师端记一条 `Tamper`（「浏览器扩展无响应，已自动重启浏览器」）。
+//! 每次失联只重启一次；收到新鲜心跳（扩展恢复）后才重置，避免学生停用扩展时被反复杀浏览器。
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cladm_proto::Event;
 
@@ -24,6 +30,93 @@ use crate::hub::Hub;
 
 /// 每 15 秒检查一次（每秒看一次 stop，停机不会拖）。
 const CHECK_SECS: u64 = 15;
+
+/// 扩展心跳断了多久算「被停用/卸载」：扩展每 1 分钟 GET 一次配置，留 2 次轮询余量 → 150 秒。
+const EXT_STALE_MS: i64 = 150_000;
+/// 看到浏览器进程后先给这么久让扩展启动并完成第一次心跳（也覆盖服务刚重启的情况），避免误报。
+const EXT_START_GRACE_MS: u64 = 90_000;
+
+/// 纯判定：浏览器已连续运行 `run_ms` 毫秒，扩展最后一次心跳距现在 `age_ms`（None=本进程启动后从未见过）
+/// → 是否判定「浏览器在跑但扩展失联」。
+///
+/// 未受管机器的开发者模式手动加载版没有策略锁，学生可以停用/移除扩展；
+/// 这里负责**发现**并在教师端记一条篡改事件（真正的防停用只有受管设备 force_installed）。
+fn ext_missing(run_ms: u64, age_ms: Option<i64>, grace_ms: u64, stale_ms: i64) -> bool {
+    run_ms >= grace_ms
+        && match age_ms {
+            Some(a) => a > stale_ms,
+            None => true,
+        }
+}
+
+/// 监视的浏览器主进程名。
+const BROWSER_EXES: [&str; 2] = ["chrome.exe", "msedge.exe"];
+
+/// 一次「重启浏览器」的结果摘要。
+#[derive(Debug, Default)]
+struct RestartReport {
+    killed: Vec<String>,
+    relaunched: Vec<String>,
+    errors: Vec<String>,
+}
+
+/// 结束正在运行的 Chrome / Edge 全部进程，并在已登录的交互会话里重新打开。
+///
+/// 只对「正在运行」的浏览器动手；可执行文件路径从正在运行的进程取（兼容非默认安装目录），
+/// 再用 `WTSQueryUserToken` + `CreateProcessAsUserW` 在学生会话里启动（服务在 session 0，不能直接开）。
+/// 重启后由 extguard 继续看心跳：恢复则结束本轮；仍无心跳说明扩展被停用/移除，不再反复杀浏览器。
+fn restart_browsers() -> RestartReport {
+    let mut report = RestartReport::default();
+    let mut targets: Vec<(String, Option<String>)> = Vec::new();
+    for exe in BROWSER_EXES {
+        let procs = cladm_win::process::find_by_exe(exe);
+        if procs.is_empty() {
+            continue;
+        }
+        let path = procs
+            .iter()
+            .find_map(|p| cladm_win::process::process_image_path(p.pid));
+        targets.push((exe.to_string(), path));
+    }
+    if targets.is_empty() {
+        return report;
+    }
+    for (exe, _) in &targets {
+        let killed = cladm_win::process::kill_by_exe(exe);
+        // 等进程真正退出（最多约 2 秒）；否则紧接着重开会撞上旧实例的单例锁。
+        for _ in 0..20 {
+            if !cladm_win::process::is_running(exe) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if killed.is_empty() {
+            report.errors.push(format!("结束 {exe} 失败（进程可能拒绝结束）"));
+        } else {
+            report.killed.push(format!("{exe}×{}", killed.len()));
+        }
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let Some(session) = cladm_win::session::preferred_session() else {
+        report
+            .errors
+            .push("找不到已登录的交互会话，无法重新打开浏览器".into());
+        return report;
+    };
+    for (exe, path) in &targets {
+        let Some(path) = path.as_deref() else {
+            report
+                .errors
+                .push(format!("取不到 {exe} 的安装路径，无法重新打开"));
+            continue;
+        };
+        match cladm_win::session::launch_in_session(session, path, "", None) {
+            Ok(pid) => report.relaunched.push(format!("{exe}(pid {pid})")),
+            Err(e) => report.errors.push(format!("重新打开 {exe} 失败: {e}")),
+        }
+    }
+    report
+}
 
 pub fn run(hub: Arc<Hub>) {
     // 是否见过「策略齐全」的状态：只有见过之后又变缺，才算被学生删了（记 Tamper）。
@@ -35,6 +128,9 @@ pub fn run(hub: Arc<Hub>) {
     let mut tick: u64 = 0;
     // 上一次补装见过的错误，避免每 30 秒重复刷日志。
     let mut last_rearm_err = String::new();
+    // 扩展存活监视：第一次看到浏览器在运行的时间点；以及本轮「失联」是否已记过篡改事件。
+    let mut browser_since: Option<std::time::Instant> = None;
+    let mut ext_lost_reported = false;
 
     loop {
         if hub.stop.load(Ordering::SeqCst) {
@@ -110,6 +206,69 @@ pub fn run(hub: Arc<Hub>) {
                 last_rearm_err = err;
             }
         }
+        // ---- 扩展存活心跳（防停用/卸载的“发现”半边） ----
+        // 扩展每 1 分钟 GET /cladm/ext-config（有记录也会 POST），extcfg 记 LAST_EXT_SEEN_MS。
+        // 浏览器在运行、却超过 150 秒没有心跳 → 扩展多半被停用/移除了 → 教师端记 Tamper。
+        {
+            let running = cladm_win::process::is_running("chrome.exe")
+                || cladm_win::process::is_running("msedge.exe");
+            if !running {
+                browser_since = None;
+            } else {
+                let since = *browser_since.get_or_insert_with(std::time::Instant::now);
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                let last = crate::extcfg::last_ext_seen_ms();
+                let age = if last > 0 {
+                    Some((now - last).max(0))
+                } else {
+                    None
+                };
+                let missing = ext_missing(
+                    since.elapsed().as_millis() as u64,
+                    age,
+                    EXT_START_GRACE_MS,
+                    EXT_STALE_MS,
+                );
+                // 心跳新鲜（≤150 秒）才算恢复；失联时保持已报告状态，避免每 15 秒刷事件。
+                let fresh = matches!(age, Some(a) if a <= EXT_STALE_MS);
+                if fresh && ext_lost_reported {
+                    tracing::info!("扩展心跳恢复：浏览器扩展重新开始取配置/上报（已重新启用）");
+                    ext_lost_reported = false;
+                } else if missing && !ext_lost_reported {
+                    ext_lost_reported = true;
+                    let why = match age {
+                        Some(a) => format!(
+                            "浏览器正在运行，但扩展已 {} 秒没有心跳（正常应每 60 秒取一次配置）",
+                            a / 1000
+                        ),
+                        None => "浏览器正在运行，但扩展自本服务启动以来从未取过配置".to_string(),
+                    };
+                    tracing::warn!("扩展存活：{why} —— 判定扩展无响应，重启浏览器");
+                    let rep = restart_browsers();
+                    // 重启后重新给启动宽限期；ext_lost_reported 保持 true：本轮不再反复杀浏览器，
+                    // 直到收到新鲜心跳（扩展恢复/被重新启用）才重置。
+                    browser_since = None;
+                    let summary = format!(
+                        "{why}——可能被停用、移除或扩展后台卡死；已自动重启浏览器：结束 [{}]，重新打开 [{}]{}",
+                        rep.killed.join("、"),
+                        rep.relaunched.join("、"),
+                        if rep.errors.is_empty() {
+                            String::new()
+                        } else {
+                            format!("；问题：{}", rep.errors.join("；"))
+                        },
+                    );
+                    tracing::warn!("扩展存活：{summary}");
+                    hub.record(Event::Tamper {
+                        what: "浏览器扩展无响应，已自动重启浏览器".to_string(),
+                        detail: summary,
+                    });
+                }
+            }
+        }
         tick = tick.wrapping_add(1);
 
         // 1 秒切片睡眠：停机时 1 秒内能退出
@@ -119,5 +278,25 @@ pub fn run(hub: Arc<Hub>) {
             }
             std::thread::sleep(Duration::from_secs(1));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ext_missing;
+
+    #[test]
+    fn ext_missing_needs_browser_grace_and_stale_heartbeat() {
+        // 浏览器刚启动：宽限期内不报（哪怕上次心跳很旧/还没有）
+        assert!(!ext_missing(10_000, None, 90_000, 150_000));
+        assert!(!ext_missing(89_999, Some(999_999), 90_000, 150_000));
+        // 过了宽限期：从没见过心跳 → 失联
+        assert!(ext_missing(90_000, None, 90_000, 150_000));
+        // 有心跳：150 秒内正常，超过才失联
+        assert!(!ext_missing(600_000, Some(60_000), 90_000, 150_000));
+        assert!(!ext_missing(600_000, Some(150_000), 90_000, 150_000));
+        assert!(ext_missing(600_000, Some(150_001), 90_000, 150_000));
+        // 宽限期内的旧心跳不报（等扩展完成首次轮询）
+        assert!(!ext_missing(60_000, Some(300_000), 90_000, 150_000));
     }
 }
