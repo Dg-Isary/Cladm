@@ -802,15 +802,16 @@ async fn roll_wait_state(state: tauri::State<'_, AppState>) -> Result<serde_json
         .iter()
         .map(|(name, seat, ts)| serde_json::json!({ "name": name, "seat": seat, "ts": ts }))
         .collect();
+    let online_seats = state.registry.online_ids();
     Ok(serde_json::json!({
         "sessionId": sid,
         "active": active && sid == latest,
         "mode": mode,
         "autoConfirm": state.auto_confirm.load(Ordering::Relaxed),
-        "online": state.registry.online_ids().len(),
+        "online": online_seats.len(),
         // 在线座位号列表：等待窗口用它算「未点名机器」= 在线 −（待确认 ∪ 已签到），
         // 供「重新点名未点名机器」显示数量并提示。
-        "onlineSeats": state.registry.online_ids(),
+        "onlineSeats": online_seats,
         "roster": roster.iter().map(|(name, class)| serde_json::json!({ "name": name, "class": class })).collect::<Vec<_>>(),
         "pending": pending_json,
         "signed": signed_json,
@@ -835,6 +836,26 @@ fn confirm_all_roll(state: tauri::State<'_, AppState>) -> Result<serde_json::Val
     Ok(serde_json::json!({ "confirmed": confirmed, "failed": failed }))
 }
 
+/// 未点名的在线座位 = 在线座位 −（待确认 pending 的座位 ∪ 已签到 signed 的座位）。
+fn unfinished_seats(
+    online: &[String],
+    pending: &[(String, String, i64)],
+    signed: &[(String, String, i64)],
+) -> Vec<String> {
+    let mut done: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for (seat, _, _) in pending {
+        done.insert(seat.as_str());
+    }
+    for (_, seat, _) in signed {
+        done.insert(seat.as_str());
+    }
+    online
+        .iter()
+        .filter(|seat| !done.contains(seat.as_str()))
+        .cloned()
+        .collect()
+}
+
 /// 单独对「未点名的机器」重新弹点名窗口（沿用当前场次，不开新场次）：
 /// 目标 = 当前在线座位 −（已选中待确认 pending）−（已确认/已签到 signed）。
 ///
@@ -856,19 +877,9 @@ fn reroll_unfinished(state: tauri::State<'_, AppState>) -> Result<serde_json::Va
         return Err("当前没有进行中的点名".into());
     }
     let online = state.registry.online_ids();
-    let pending: std::collections::HashSet<String> = st(state.store.roll_pending(sid))?
-        .into_iter()
-        .map(|(seat, _, _)| seat)
-        .collect();
-    let signed: std::collections::HashSet<String> = st(state.store.roll_signed(sid))?
-        .into_iter()
-        .map(|(_, seat, _)| seat)
-        .collect();
-    let targets: Vec<String> = online
-        .iter()
-        .filter(|seat| !pending.contains(*seat) && !signed.contains(*seat))
-        .cloned()
-        .collect();
+    let pending = st(state.store.roll_pending(sid))?;
+    let signed = st(state.store.roll_signed(sid))?;
+    let targets = unfinished_seats(&online, &pending, &signed);
     let cmd = TeacherMsg::Command {
         command: Command::StartRollCall {
             session_id: sid,
@@ -2297,5 +2308,32 @@ mod roll_confirm_tests {
         assert_eq!(next_seq(&seq, 5), 7);
         assert_eq!(next_seq(&seq, 10), 11);
         assert_eq!(next_seq(&seq, 0), 12);
+    }
+
+    #[test]
+    fn unfinished_seats_is_online_minus_pending_and_signed() {
+        let online: Vec<String> = ["st01", "st02", "st03", "st04", "st05"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        // st01 已签到（signed）；st02 选中待确认（pending）；st04 不在线但在 pending 里（离线也要排除）
+        let pending = vec![
+            ("st02".to_string(), "张三".to_string(), 1i64),
+            ("st04".to_string(), "李四".to_string(), 2i64),
+        ];
+        let signed = vec![("王五".to_string(), "st01".to_string(), 3i64)];
+        assert_eq!(
+            unfinished_seats(&online, &pending, &signed),
+            vec!["st03".to_string(), "st05".to_string()],
+            "未点名机器 = 在线 −（待确认 ∪ 已签到）；已签到/待确认的不能重弹"
+        );
+        // 全部有结果 → 没有可重弹目标
+        let all_signed: Vec<(String, String, i64)> = online
+            .iter()
+            .map(|s| ("某人".to_string(), s.clone(), 0i64))
+            .collect();
+        assert!(unfinished_seats(&online, &[], &all_signed).is_empty());
+        // 没有在线座位 → 空
+        assert!(unfinished_seats(&[], &pending, &signed).is_empty());
     }
 }
