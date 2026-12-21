@@ -10,8 +10,15 @@
     "48": "icons/icon48.png",
     "128": "icons/icon128.png"
   },
-  "permissions": ["webNavigation", "tabs", "storage", "alarms"],
-  "host_permissions": ["http://127.0.0.1/*"],
+  "permissions": [
+    "webNavigation",
+    "tabs",
+    "storage",
+    "alarms"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*"
+  ],
   "background": {
     "service_worker": "background.js"
   },
@@ -23,5 +30,6 @@
       "48": "icons/icon48.png",
       "128": "icons/icon128.png"
     }
-  }
+  },
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA8aZenTPcdXSkcqZkLxmb1tYCFv/b3E1yx4GGi65Q8JCvdK6ax8Rvf+CacL+q1vFAGyIljUAz8nhvrClFeddID4QA1gZJijEOcZkGRpqAcYhM7HhhTjUJZIq8OKCKh/rJl6MDZFClAa41z305vSS3ay1VrNixIxLnT1XXBgK5LPqcqqkf97enQO7X68xJ5ghgxnK8Oqa+F6Ws8zJk5GbRuulVTifALEjYMph/dDaSY5ixXkPfSZ2scflWvAWZF69PeOoQ6VKz/ajZ04vcFY3njQgB5kgfS4NFMKA9hPAU60lzdmkBVp0UU9S6LjZRh8maMbaEPMm2DC5wwFAwj1vxwQIDAQAB"
 }

@@ -42,6 +42,13 @@ Source: "{#SrcDir}\cladm-hc.exe";        DestDir: "{app}"; Flags: ignoreversion
 ; 浏览器扩展：第一行是扩展 ID，第二行是版本；--install 读它写注册表。
 Source: "{#ExtDir}\cladm-ext.crx"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#ExtDir}\cladm-ext.id";  DestDir: "{app}"; Flags: ignoreversion
+; 兜底：开发者模式“加载已解压的扩展程序”用的解包版（manifest 带 key → 与 crx 同一扩展 ID）
+Source: "..\extension\manifest.json"; DestDir: "{app}\ext-unpacked"; Flags: ignoreversion
+Source: "..\extension\background.js"; DestDir: "{app}\ext-unpacked"; Flags: ignoreversion
+Source: "..\extension\icons\*"; DestDir: "{app}\ext-unpacked\icons"; Flags: ignoreversion
+Source: "ext-unpacked-README.txt"; DestDir: "{app}\ext-unpacked"; DestName: "加载说明.txt"; Flags: ignoreversion
+; 受管设备（AD 入域 / Chrome Enterprise Core）检查与注册令牌脚本
+Source: "enterprise\*"; DestDir: "{app}\enterprise"; Flags: ignoreversion
 
 [Dirs]
 ; 目录由 Inno 建好，权限由 Rust 的 Win32 ACL 负责（切断继承 + 精确授权）。
