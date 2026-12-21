@@ -421,7 +421,14 @@ function rankRowHtml(it) {
   return `<div class="rk-row${sel}" data-host="${esc(host)}">
     <label class="rk-check" title="勾选这个域名筛选（可多选）"><input type="checkbox" class="rk-ck" data-host="${esc(host)}"${checked} /></label>
     <div class="rk-main">
-      <div class="rk-line1"><span class="rk-host" title="${esc(host)}">${esc(host)}</span><span class="rk-score" title="IDF 综合分（越高越值得看）">${Number(it.score || 0).toFixed(2)}</span></div>
+      <div class="rk-line1"><span class="rk-host" title="${esc(host)}">${esc(host)}</span><span class="rk-score" title="IDF 综合分（越高越值得看；每次降权 −0.5）">${Number(it.score || 0).toFixed(2)}</span>
+        <button type="button" class="ghost mini rk-down" data-down="${esc(it.url_shape || "")}" title="降权：每点一次综合分 −0.5（只影响本机排行；可多次点，越点越低）">降权 −0.5</button>
+        ${
+          Number(it.downweight) > 0
+            ? `<span class="rk-dn" title="已降权 ${Number(it.downweight)} 次，共 −${(Number(it.downweight) * 0.5).toFixed(1)} 分">已降 ${Number(it.downweight)} 次</span>`
+            : ""
+        }
+      </div>
       <div class="rk-shape" title="${esc(it.url_shape)}">${esc(rankShapePath(it))}</div>
       <div class="rk-meta"><span>访 ${Number(it.visits) || 0}</span><span>${Number(it.seats) || 0} 台</span><span>域名IDF ${Number(it.host_idf || 0).toFixed(2)}</span><span>形态IDF ${Number(it.shape_idf || 0).toFixed(2)}</span>${reasons}${title}</div>
     </div>
@@ -1391,6 +1398,53 @@ $("rank-clear")?.addEventListener("click", () => {
 $("rank-showall")?.addEventListener("click", () => {
   rankState.showAll = !rankState.showAll;
   renderRank();
+});
+
+// ---- 排行：降权（每点一次综合分 −0.5，持久化）与重置权重 ----
+$("rank-list")?.addEventListener("click", async (e) => {
+  const btn = e.target.closest("button[data-down]");
+  if (!btn) return;
+  const shape = btn.dataset.down || "";
+  if (!shape) return;
+  try {
+    const r = await invoke("browse_downweight", { shape });
+    const it = rankState.items.find((x) => String(x.url_shape || "") === shape);
+    if (it) {
+      it.downweight = Number(r.clicks) || (Number(it.downweight) || 0) + 1;
+      const base = Number(it.base_score ?? it.score ?? 0);
+      it.base_score = base;
+      it.score = Math.max(0, Math.round((base - 0.5 * it.downweight) * 1000) / 1000);
+      if (!Array.isArray(it.reasons)) it.reasons = [];
+      if (!it.reasons.includes("downweighted")) it.reasons.push("downweighted");
+    }
+    // 重排后尽量保持滚动位置与已展开的行数
+    const list = $("rank-list");
+    const top = list ? list.scrollTop : 0;
+    const prevRendered = rankState.rendered;
+    renderRank();
+    while (rankState.rendered < prevRendered && rankState.rendered < rankState.rows.length) pumpRankRows();
+    if (list) list.scrollTop = top;
+    if (it) {
+      toast(`已降权：${it.host}（已降 ${it.downweight} 次，−${(it.downweight * 0.5).toFixed(1)} 分）`);
+    }
+  } catch (err) {
+    toast(`降权失败: ${err}`, true);
+  }
+});
+
+$("rank-reset-weights")?.addEventListener("click", async () => {
+  try {
+    const r = await invoke("browse_reset_downweights");
+    for (const it of rankState.items) {
+      it.downweight = 0;
+      if (typeof it.base_score === "number") it.score = it.base_score;
+      if (Array.isArray(it.reasons)) it.reasons = it.reasons.filter((x) => x !== "downweighted");
+    }
+    renderRank();
+    toast(`已重置权重（清除 ${Number(r.cleared) || 0} 条降权记录）`);
+  } catch (err) {
+    toast(`重置权重失败: ${err}`, true);
+  }
 });
 
 $("ev-seat").addEventListener("keydown", (e) => e.key === "Enter" && refreshEvents());

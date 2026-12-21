@@ -436,6 +436,30 @@ fn top_browse_idf(
     serde_json::to_value(items).map_err(|e| e.to_string())
 }
 
+/// 浏览排行「降权」：每点一次综合分 −0.5（持久化；可多次点）。返回累计次数。
+#[tauri::command]
+fn browse_downweight(state: tauri::State<'_, AppState>, shape: String) -> Result<Value, String> {
+    if shape.trim().is_empty() {
+        return Err("shape 为空".into());
+    }
+    if shape.len() > 4096 {
+        return Err("shape 过长".into());
+    }
+    let clicks = st(state.store.bump_browse_downweight(&shape))?;
+    Ok(serde_json::json!({
+        "shape": shape,
+        "clicks": clicks,
+        "step": browse_rank::DOWNWEIGHT_STEP,
+    }))
+}
+
+/// 重置全部浏览排行降权权重（恢复原始综合分）。
+#[tauri::command]
+fn browse_reset_downweights(state: tauri::State<'_, AppState>) -> Result<Value, String> {
+    let cleared = st(state.store.reset_browse_downweights())?;
+    Ok(serde_json::json!({ "cleared": cleared }))
+}
+
 // ---------------------------------------------------------------------------
 // 策略
 // ---------------------------------------------------------------------------
@@ -2019,6 +2043,8 @@ fn main() {
             browse_log,
             top_hosts,
             top_browse_idf,
+            browse_downweight,
+            browse_reset_downweights,
             get_config,
             apply_config,
             send_command,

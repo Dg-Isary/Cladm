@@ -113,6 +113,12 @@ impl Store {
             CREATE INDEX IF NOT EXISTS idx_browse_host ON browse(host, ts);
             CREATE UNIQUE INDEX IF NOT EXISTS idx_browse_rid
                 ON browse(record_id) WHERE record_id IS NOT NULL AND record_id <> '';
+            -- 浏览排行「降权」权重：老师每点一次某形态的降权按钮，clicks+1（综合分 −0.5/次）。
+            CREATE TABLE IF NOT EXISTS browse_weights (
+                shape      TEXT    PRIMARY KEY,
+                clicks     INTEGER NOT NULL DEFAULT 0,
+                updated_ts INTEGER NOT NULL DEFAULT 0
+            );
 
             CREATE TABLE IF NOT EXISTS seats (
                 seat       TEXT PRIMARY KEY,
@@ -674,6 +680,48 @@ impl Store {
         Ok(to_csv(&["时间", "座位", "域名", "链接", "标题", "浏览器"], &rows))
     }
 
+    /// 浏览排行「降权」：给某个 URL 形态加一次降权（clicks+1），返回累计次数。
+    /// 每点一次综合分 −DOWNWEIGHT_STEP（0.5），可多次点；权重持久化在 browse_weights 表。
+    pub fn bump_browse_downweight(&self, shape: &str) -> Result<i64> {
+        let shape = shape.trim();
+        if shape.is_empty() {
+            anyhow::bail!("shape 为空");
+        }
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO browse_weights (shape, clicks, updated_ts) VALUES (?1, 1, ?2)
+             ON CONFLICT(shape) DO UPDATE SET clicks = clicks + 1, updated_ts = excluded.updated_ts",
+            params![shape, now_ms()],
+        )?;
+        let clicks: i64 = conn.query_row(
+            "SELECT clicks FROM browse_weights WHERE shape = ?1",
+            params![shape],
+            |r| r.get(0),
+        )?;
+        Ok(clicks)
+    }
+
+    /// 全部降权权重：shape → 点击次数（top_browse_idf 打分时应用）。
+    pub fn browse_downweights(&self) -> Result<std::collections::HashMap<String, i64>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare("SELECT shape, clicks FROM browse_weights")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        let mut out = std::collections::HashMap::new();
+        for row in rows {
+            let (k, v) = row?;
+            out.insert(k, v);
+        }
+        Ok(out)
+    }
+
+    /// 重置全部降权权重（清空 browse_weights），返回清掉的条数。
+    pub fn reset_browse_downweights(&self) -> Result<usize> {
+        let conn = self.lock();
+        Ok(conn.execute("DELETE FROM browse_weights", [])?)
+    }
+
     /// 上机记录的分桶宽度：30 分钟。
     ///
     /// 老师的要求：实际上课约 40 分钟，用 30 分钟一档既能区隔相邻两节课，
@@ -1082,6 +1130,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         (Store::open(&dir).unwrap(), dir)
+    }
+
+    #[test]
+    fn browse_downweights_persist_and_reset() {
+        let (s, dir) = store("dw");
+        assert!(s.browse_downweights().unwrap().is_empty());
+        assert_eq!(s.bump_browse_downweight("a.example/x").unwrap(), 1);
+        assert_eq!(s.bump_browse_downweight("a.example/x").unwrap(), 2);
+        assert_eq!(s.bump_browse_downweight("b.example/y").unwrap(), 1);
+        assert_eq!(
+            s.browse_downweights().unwrap().get("a.example/x").copied(),
+            Some(2)
+        );
+        assert_eq!(s.reset_browse_downweights().unwrap(), 2);
+        assert!(s.browse_downweights().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

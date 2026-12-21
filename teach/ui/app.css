@@ -621,3 +621,5 @@ legend { padding: 0 6px; font-size: 12px; color: var(--accent); }
 .ev-lv-high { background: #fee2e2; color: #b91c1c; font-weight: 600; }
 .ev-lv-medium { background: #fef3c7; color: #92400e; }
 .ev-lv-low { color: #475569; }
+.rk-down { margin-left: 6px; padding: 1px 6px; font-size: 11px; }
+.rk-dn { margin-left: 4px; font-size: 11px; color: #92400e; white-space: nowrap; }

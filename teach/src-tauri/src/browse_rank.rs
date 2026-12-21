@@ -38,9 +38,17 @@ pub struct BrowseIdfItem {
     pub host_idf: f64,
     pub shape_idf: f64,
     pub score: f64,
+    /// 降权之前的综合分（`score = max(0, base_score - DOWNWEIGHT_STEP × downweight)`；
+    /// 重置权重 = 恢复成 base_score）。
+    pub base_score: f64,
+    /// 被老师点了几次「降权」（持久化在 browse_weights 表）。
+    pub downweight: i64,
     pub sample_title: String,
     pub reasons: Vec<String>,
 }
+
+/// 每点一次「降权」，综合分降低多少（可多次点，累积）。
+pub const DOWNWEIGHT_STEP: f64 = 0.5;
 
 // ---------------------------------------------------------------------------
 // IDF 数学
@@ -489,6 +497,8 @@ impl Ranker {
                     host_idf: round3(host_idf),
                     shape_idf: round3(shape_idf),
                     score: round3(score),
+                    base_score: round3(score),
+                    downweight: 0,
                     sample_title: agg.sample_title.clone(),
                     reasons,
                 }
@@ -511,9 +521,39 @@ impl Ranker {
         }
         items
     }
+
+    /// 把持久化的「降权」应用到排行：`score = max(0, base_score − 0.5×clicks)`，
+    /// 并给条目加上 `downweighted` 标签；有变化就重新按新分数排序（同一形态的 IDF 不变）。
+    pub fn apply_downweights(
+        items: &mut Vec<BrowseIdfItem>,
+        weights: &std::collections::HashMap<String, i64>,
+    ) {
+        let mut changed = false;
+        for it in items.iter_mut() {
+            let clicks = weights.get(&it.url_shape).copied().unwrap_or(0).max(0);
+            it.downweight = clicks;
+            if clicks > 0 {
+                it.score = round3((it.base_score - DOWNWEIGHT_STEP * clicks as f64).max(0.0));
+                if !it.reasons.iter().any(|r| r == "downweighted") {
+                    it.reasons.push("downweighted".to_string());
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            items.sort_by(|a, b| {
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| b.visits.cmp(&a.visits))
+                    .then_with(|| a.host.cmp(&b.host))
+                    .then_with(|| a.url_shape.cmp(&b.url_shape))
+            });
+        }
+    }
 }
 
-/// 排行入口：流式读取 `browse` 表的**全部历史记录** → IDF 聚合 → 再按时间窗筛显示行。
+/// 排行入口：流式读取 `browse` 表的**全部历史记录** → IDF 聚合 → 再按时间窗筛显示行 → 应用降权。
 ///
 /// 打分（N / df / IDF / score）始终用全量历史（保留期 90 天内的所有行）计算，
 /// **不受时间筛选影响**；`since_ms` 只保留「该时间窗内出现过」的形态（`last_ts >= since_ms`）。
@@ -538,7 +578,15 @@ pub fn top_browse_idf(
         ranker.skipped_invalid(),
         ranker.shapes.len()
     );
-    Ok(ranker.finish_since(limit, since_ms))
+    let mut items = ranker.finish_since(None, since_ms);
+    let weights = store.browse_downweights()?;
+    Ranker::apply_downweights(&mut items, &weights);
+    if let Some(l) = limit {
+        if l > 0 && (l as usize) < items.len() {
+            items.truncate(l as usize);
+        }
+    }
+    Ok(items)
 }
 
 #[cfg(test)]
@@ -871,5 +919,36 @@ mod tests {
         }
         // 没给时间过滤（i64::MIN）= 全部行
         assert_eq!(rk.finish_since(None, i64::MIN).len(), all.len());
+    }
+
+    #[test]
+    fn downweight_lowers_score_cumulatively_and_keeps_idf() {
+        let rows = vec![
+            r("st01", "a.example", "https://a.example/x", "", ""),
+            r("st02", "b.example", "https://b.example/y", "", ""),
+            r("st03", "b.example", "https://b.example/y", "", ""),
+        ];
+        let mut rk = Ranker::new(&[]);
+        for row in rows {
+            rk.push(row);
+        }
+        let base = rk.finish(None);
+        let top_shape = base[0].url_shape.clone();
+        let top_base = base[0].base_score;
+        let mut items = base.clone();
+        let mut w = std::collections::HashMap::new();
+        w.insert(top_shape.clone(), 2i64);
+        Ranker::apply_downweights(&mut items, &w);
+        let got = items.iter().find(|i| i.url_shape == top_shape).unwrap();
+        assert_eq!(got.downweight, 2);
+        assert_eq!(got.base_score, top_base, "base_score 不变");
+        assert!((got.score - (top_base - 1.0).max(0.0)).abs() < 1e-9);
+        assert!(got.reasons.iter().any(|x| x == "downweighted"));
+        assert_eq!(items.last().unwrap().url_shape, top_shape, "降权后掉到后面");
+        // 重置（空权重）恢复 base
+        let mut reset = base.clone();
+        Ranker::apply_downweights(&mut reset, &std::collections::HashMap::new());
+        assert_eq!(reset[0].score, base[0].score);
+        assert_eq!(reset[0].downweight, 0);
     }
 }
