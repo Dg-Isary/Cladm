@@ -12,6 +12,7 @@
 
 mod browse_rank;
 mod classes;
+mod adguard;
 mod policy;
 mod settings;
 mod ports;
@@ -458,6 +459,106 @@ fn browse_downweight(state: tauri::State<'_, AppState>, shape: String) -> Result
 fn browse_reset_downweights(state: tauri::State<'_, AppState>) -> Result<Value, String> {
     let cleared = st(state.store.reset_browse_downweights())?;
     Ok(serde_json::json!({ "cleared": cleared }))
+}
+
+// ---------------------------------------------------------------------------
+// AdGuard Home DNS 查询审计
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn get_adguard(state: tauri::State<'_, AppState>) -> Value {
+    let s = settings::load(&state.root);
+    serde_json::to_value(s.adguard).unwrap_or(Value::Null)
+}
+
+#[tauri::command]
+fn save_adguard(
+    state: tauri::State<'_, AppState>,
+    adguard: settings::AdGuardSettings,
+) -> Result<Value, String> {
+    let saved = adguard.clone().normalized();
+    if !saved.url.is_empty()
+        && !saved.url.to_ascii_lowercase().starts_with("http://")
+    {
+        return Err("AdGuard Home 地址请填 http:// 开头（暂不支持 HTTPS）".into());
+    }
+    if saved.url.len() > 300 || saved.username.len() > 200 || saved.password.len() > 300 {
+        return Err("AdGuard 设置内容过长".into());
+    }
+    edit_settings(&state.settings_gate, &state.root, |s| {
+        s.adguard = saved.clone();
+    })?;
+    tracing::info!(
+        "AdGuard DNS 审计设置已保存：url={:?} user={:?} limit={}",
+        saved.url,
+        saved.username,
+        saved.limit
+    );
+    serde_json::to_value(saved).map_err(|e| e.to_string())
+}
+
+/// 测试连接：用表单里当前填的地址/账号直接拉 5 条，不落库。
+#[tauri::command]
+fn adguard_test(url: String, username: String, password: String) -> Result<Value, String> {
+    if url.trim().is_empty() {
+        return Err("先填 AdGuard Home 地址".into());
+    }
+    let q = adguard::fetch_queries(&url, &username, &password, 5)?;
+    Ok(serde_json::json!({
+        "ok": true,
+        "count": q.len(),
+        "sample": q.first().map(|x| x.domain.clone()).unwrap_or_default(),
+    }))
+}
+
+/// 从 AdGuard Home 拉最近 `limit` 条查询日志进本地库（uid 去重），返回数量。
+#[tauri::command]
+fn adguard_sync(state: tauri::State<'_, AppState>) -> Result<Value, String> {
+    let a = settings::load(&state.root).adguard;
+    if a.url.trim().is_empty() {
+        return Err("还没配置 AdGuard Home 地址：到「策略 → AdGuard DNS 审计」里填写并保存".into());
+    }
+    let q = adguard::fetch_queries(&a.url, &a.username, &a.password, a.limit)?;
+    let fetched = q.len();
+    let rows: Vec<(String, i64, String, String, String)> = q
+        .into_iter()
+        .map(|x| (x.uid, x.ts, x.client, x.domain, x.qtype))
+        .collect();
+    let inserted = st(state.store.insert_dns_queries(&rows))?;
+    let total = st(state.store.dns_count())?;
+    tracing::info!("AdGuard DNS 审计同步：拉取 {fetched} 条，新增 {inserted} 条，库里共 {total} 条");
+    Ok(serde_json::json!({ "fetched": fetched, "inserted": inserted, "total": total }))
+}
+
+/// DNS 查询明细（时间窗 + 关键词 + 已选域名 OR）。
+#[tauri::command]
+fn adguard_log(
+    state: tauri::State<'_, AppState>,
+    hours: Option<f64>,
+    keyword: Option<String>,
+    hosts: Option<Vec<String>>,
+    limit: Option<i64>,
+) -> Result<Value, String> {
+    let from = window_start(hours);
+    let rows = st(state.store.query_dns_queries(
+        from,
+        keyword.as_deref(),
+        hosts.as_deref().unwrap_or(&[]),
+        limit.unwrap_or(500),
+    ))?;
+    Ok(Value::Array(rows))
+}
+
+/// DNS 域名 IDF 排行（全量历史算 IDF，时间只筛显示行；与浏览排行同一套公式）。
+#[tauri::command]
+fn adguard_idf(
+    state: tauri::State<'_, AppState>,
+    hours: Option<f64>,
+    limit: Option<i64>,
+) -> Result<Value, String> {
+    let from = window_start(hours);
+    let items = st(adguard::dns_idf(&state.store, from, limit))?;
+    serde_json::to_value(items).map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -1587,6 +1688,7 @@ fn get_settings(state: tauri::State<'_, AppState>) -> Value {
         },
         "autoConfirmRoll": s.auto_confirm_roll,
         "timers": s.timers,
+        "adguard": s.adguard,
         "now": format!("{:02}:{:02}", lt.hour, lt.minute),
         "weekday": lt.weekday,
     })
@@ -2130,6 +2232,12 @@ fn main() {
             top_browse_idf,
             browse_downweight,
             browse_reset_downweights,
+            get_adguard,
+            save_adguard,
+            adguard_test,
+            adguard_sync,
+            adguard_log,
+            adguard_idf,
             get_config,
             apply_config,
             send_command,

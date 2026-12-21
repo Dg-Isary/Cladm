@@ -26,8 +26,9 @@
     <nav class="tabs" id="tabs">
       <button data-tab="seats" class="active">座位</button>
       <button data-tab="events">事件</button>
-      <button data-tab="browse">浏览</button>
-      <button data-tab="attendance">上机记录</button>
+<button data-tab="browse">浏览</button>
+<button data-tab="dns">DNS 审计</button>
+<button data-tab="attendance">上机记录</button>
       <button data-tab="classes">班级</button>
       <button data-tab="timers">定时</button>
       <button data-tab="settings">策略</button>
@@ -161,6 +162,53 @@
             </div>
             <div class="rank-list" id="rank-list" tabindex="0" aria-label="IDF 排行列表（可滚动）"></div>
             <div class="rk-more" id="rk-more"></div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- AdGuard Home DNS 审计 -->
+      <section id="tab-dns" class="tab">
+        <div class="toolbar">
+          <input id="dns-kw" placeholder="域名 / 客户端 IP / 类型 关键词" />
+          <select id="dns-hours">
+            <option value="1">最近 1 小时</option>
+            <option value="24" selected>最近 24 小时</option>
+            <option value="168">最近 7 天</option>
+            <option value="720">最近 30 天</option>
+          </select>
+          <button id="dns-refresh" class="ghost" title="只读本地已同步的数据（不连 AdGuard）">刷新</button>
+          <button id="dns-sync" class="primary" title="从 AdGuard Home 拉取最近查询日志到本地（去重），再刷新页面">从 AdGuard 同步</button>
+          <span class="note" id="dns-status">尚未加载</span>
+        </div>
+        <div class="split">
+          <div class="tablewrap">
+            <table id="dns-table">
+              <thead>
+                <tr><th style="width:150px">时间</th><th style="width:150px">客户端</th><th>域名</th><th style="width:70px">类型</th></tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+          <aside class="side br-rank" id="dns-rank">
+            <div class="rank-head">
+              <h3>域名 / DNS IDF 排行</h3>
+              <span id="dns-rank-count" class="note"></span>
+            </div>
+            <div class="note" style="padding:0 10px 6px">评分复用浏览 IDF：按客户端去重算 DF、越稀有分越高；N/df/综合分按全量已同步历史（90 天）计算，不随时间筛选变；时间只筛显示行。勾选域名 → 排行置顶，下方明细只看已选。</div>
+            <div class="rank-sorts" id="dns-rank-sorts" role="group" aria-label="DNS 排行排序（再点一次切换升/降序）">
+              <button type="button" class="ghost mini on" data-sort="score" title="按 IDF 综合分排序">IDF 综合分 <i>↓</i></button>
+              <button type="button" class="ghost mini" data-sort="visits" title="按查询次数排序">查询次数 <i></i></button>
+              <button type="button" class="ghost mini" data-sort="seats" title="按客户端数（去重 IP）排序">客户端数 <i></i></button>
+              <button type="button" class="ghost mini" data-sort="host" title="按域名排序">域名 <i></i></button>
+            </div>
+            <div class="rank-filter">
+              <div class="rf-row"><span class="rf-label">已选域名筛选（OR 匹配，可多选）</span>
+                <button type="button" id="dns-rank-clear" class="ghost mini" hidden>清空筛选</button>
+              </div>
+              <div id="dns-rank-tags" class="rk-tags"><span class="rk-none">（未选，显示全部域名）</span></div>
+            </div>
+            <div class="rank-list" id="dns-rank-list" tabindex="0" aria-label="DNS IDF 排行列表（可滚动）"></div>
+            <div class="rk-more" id="dns-rk-more"></div>
           </aside>
         </div>
       </section>
@@ -343,6 +391,7 @@
           <button type="button" class="ghost mini" data-sec="set-appearance">信息条外观</button>
           <button type="button" class="ghost mini" data-sec="set-rollcall">点名</button>
           <button type="button" class="ghost mini" data-sec="set-netbind">本机网络</button>
+          <button type="button" class="ghost mini" data-sec="set-adguard">AdGuard DNS</button>
           <button type="button" class="ghost mini" data-sec="set-teacher">学生端连接</button>
           <span class="grow"></span>
           <button type="button" id="cfg-save-top" class="primary">应用并下发</button>
@@ -462,6 +511,20 @@
             <legend>学生端连接</legend>
             <label class="row">教师端地址 <input id="cfg-teacher" placeholder="留空 = 自动发现" /></label>
             <p class="hint">学生端出厂不带规则，也不写死地址。留空时学生端靠 UDP 广播找这台机器；只有广播不通时才需要填，格式为「IP:端口」，端口以本控制台顶部显示的学生端端口为准。</p>
+          </fieldset>
+
+          <fieldset id="set-adguard">
+            <legend>AdGuard Home DNS 审计</legend>
+            <label class="row">AdGuard 地址 <input id="ag-url" placeholder="http://192.168.1.2:3000" style="flex:1" /></label>
+            <label class="row">管理用户名 <input id="ag-user" autocomplete="off" /></label>
+            <label class="row">管理密码 <input id="ag-pass" type="password" autocomplete="new-password" /></label>
+            <label class="row">每次同步拉最近 <input id="ag-limit" type="number" min="1" max="5000" style="width:90px" /> 条查询日志</label>
+            <div class="actions">
+              <button id="ag-save" type="button" class="primary">保存 AdGuard 设置</button>
+              <button id="ag-test" type="button" class="ghost">测试连接</button>
+              <span id="ag-note" class="hint"></span>
+            </div>
+            <p class="hint">独立于浏览器扩展：直接读 AdGuard Home 的查询日志（GET /control/querylog，Basic Auth）。只支持 http:// 地址（管理界面默认端口 3000）；账号/密码只保存在本机 teacher-settings.json。保存后到顶部「DNS 审计」页点「从 AdGuard 同步」。</p>
           </fieldset>
 
           <div class="actions">

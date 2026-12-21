@@ -80,6 +80,12 @@ pub fn damp_idf(raw: f64, n: usize) -> f64 {
     }
 }
 
+/// IDF 综合分（浏览记录排行与 AdGuard DNS 审计排行共用）：
+/// 形态/域名稀有度为主，访问次数只取对数的小权重（避免刷次数霸榜）。
+pub fn composite_score(shape_idf: f64, host_idf: f64, visits: u64) -> f64 {
+    0.65 * shape_idf + 0.35 * host_idf + 0.05 * (1.0 + visits as f64).ln()
+}
+
 fn round3(v: f64) -> f64 {
     if v.is_finite() {
         (v * 1000.0).round() / 1000.0
@@ -470,8 +476,7 @@ impl Ranker {
 
                 // 综合分：形态稀有度为主、域名稀有度兜底（全班共用域名被压到 1），
                 // 访问次数只取对数的小权重，避免刷次数霸榜。
-                let mut score =
-                    0.65 * shape_idf + 0.35 * host_idf + 0.05 * (1.0 + agg.visits as f64).ln();
+                let mut score = composite_score(shape_idf, host_idf, agg.visits);
 
                 let mut reasons: Vec<String> = Vec::new();
                 if agg.euphemism {

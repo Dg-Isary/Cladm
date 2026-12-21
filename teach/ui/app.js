@@ -380,13 +380,10 @@ function rankEffectiveHosts() {
   return arr;
 }
 
-function rankVisibleRows() {
-  // 勾选域名不再隐藏其它域名（否则勾一个就没法接着勾别的）：
-  // 全部行都保留，已勾选的「上浮置顶」；域名勾选只用来过滤下方明细表。
-  const selected = rankState.selected;
-  const rows = rankState.items.slice();
-  const key = rankState.sortKey;
-  const dir = rankState.sortDir;
+// 排行通用排序（浏览 IDF 与 AdGuard DNS 审计共用）：
+//   * 已勾选的域名永远置顶（两组内部再按当前排序字段）；
+//   * key 为 host 时按中文域名排序，其余按数值；再按 score/host/url_shape 做确定性 tie-break。
+function rankSortRows(rows, key, dir, selected) {
   rows.sort((a, b) => {
     const sa = selected.has(a.host) ? 0 : 1;
     const sb = selected.has(b.host) ? 0 : 1;
@@ -400,6 +397,12 @@ function rankVisibleRows() {
     return d * dir;
   });
   return rows;
+}
+
+function rankVisibleRows() {
+  // 勾选域名不再隐藏其它域名（否则勾一个就没法接着勾别的）：
+  // 全部行都保留，已勾选的「上浮置顶」；域名勾选只用来过滤下方明细表。
+  return rankSortRows(rankState.items.slice(), rankState.sortKey, rankState.sortDir, rankState.selected);
 }
 
 function rankShapePath(it) {
@@ -1204,6 +1207,7 @@ $("tabs").addEventListener("click", (e) => {
   if (activeTab === "events") refreshEvents();
   // 切到浏览页时把排行和明细一起加载（以前只刷明细 → 排行一直「暂无数据」直到手动点刷新）
   if (activeTab === "browse") refreshBrowse();
+  if (activeTab === "dns") refreshDnsAll();
   if (activeTab === "attendance") {
     // 每次切回上机记录页都重载一次筛选候选：刚点名产生的新座位/新班级/新名单能立刻出现在下拉里
     refreshAttendance(true);
@@ -1214,6 +1218,7 @@ $("tabs").addEventListener("click", (e) => {
   if (activeTab === "settings") {
     loadConfig();
     loadSettings();
+    loadAdguard();
   }
 });
 
@@ -1922,6 +1927,7 @@ setInterval(() => {
   if (activeTab === "events") refreshEvents();
   // 自动刷新只刷明细表：排行列表不动（保持滚动位置和已选域名）；点「刷新」才重拉排行
   if (activeTab === "browse") refreshBrowseDetail();
+  if (activeTab === "dns") refreshDnsLog();
   if (activeTab === "attendance") {
     refreshAttendance();
     refreshRollcallReport();
@@ -1936,3 +1942,297 @@ setInterval(() => {
   await refreshNames();
   renderSeats();
 })();
+
+// ===========================================================================
+// AdGuard Home DNS 查询审计页
+//   独立数据源（AdGuard /control/querylog）→ SQLite dns_queries → 域名 IDF 排行。
+//   评分公式直接用后端 browse_rank::{smooth_idf,damp_idf,composite_score}（与浏览排行同一套）；
+//   排序/勾选置顶/分块渲染复用上面 rankSortRows 的同一套逻辑。
+// ===========================================================================
+const DNS_CHUNK = 80;
+const DNS_SORT_DEFAULT_DIR = { score: -1, visits: -1, seats: -1, host: 1 };
+const dnsRankState = {
+  items: [],
+  sortKey: "score",
+  sortDir: -1,
+  selected: new Set(),
+  rows: [],
+  rendered: 0,
+};
+
+function dnsVisibleRows() {
+  return rankSortRows(
+    dnsRankState.items.slice(),
+    dnsRankState.sortKey,
+    dnsRankState.sortDir,
+    dnsRankState.selected,
+  );
+}
+
+function dnsRowHtml(it) {
+  const host = String(it.host || "");
+  const checked = dnsRankState.selected.has(host) ? " checked" : "";
+  const sel = dnsRankState.selected.has(host) ? " sel" : "";
+  const reasons = (it.reasons || [])
+    .map((r) => `<span class="rk-tag" title="命中原因：${esc(r)}">${esc(r)}</span>`)
+    .join("");
+  return `<div class="rk-row${sel}" data-host="${esc(host)}">
+    <label class="rk-check" title="勾选这个域名筛选（可多选）"><input type="checkbox" class="rk-ck" data-host="${esc(host)}"${checked} /></label>
+    <div class="rk-main">
+      <div class="rk-line1"><span class="rk-host" title="${esc(host)}">${esc(host)}</span><span class="rk-score" title="IDF 综合分（与浏览排行同一套公式：0.65·域名IDF + 0.05·ln(1+次数)）">${Number(it.score || 0).toFixed(2)}</span></div>
+      <div class="rk-meta"><span>查 ${Number(it.visits) || 0}</span><span>${Number(it.seats) || 0} 个客户端</span><span>域名IDF ${Number(it.host_idf || 0).toFixed(2)}</span>${reasons}</div>
+    </div>
+  </div>`;
+}
+
+function renderDnsRankSort() {
+  document.querySelectorAll("#dns-rank-sorts button[data-sort]").forEach((b) => {
+    const on = b.dataset.sort === dnsRankState.sortKey;
+    b.classList.toggle("on", on);
+    const arrow = b.querySelector("i");
+    if (arrow) arrow.textContent = on ? (dnsRankState.sortDir === -1 ? "↓" : "↑") : "";
+    b.title = on
+      ? dnsRankState.sortDir === -1
+        ? "当前降序，点击切升序"
+        : "当前升序，点击切降序"
+      : "点击按这一项排序";
+  });
+}
+
+function renderDnsRankFilter() {
+  const sel = [...dnsRankState.selected];
+  const tags = $("dns-rank-tags");
+  if (tags) {
+    tags.innerHTML = sel.length
+      ? sel
+          .map(
+            (h) =>
+              `<span class="rk-chip" data-host="${esc(h)}">${esc(h)}<button type="button" class="rk-x" data-remove="${esc(h)}" aria-label="取消 ${esc(h)}" title="取消这个域名筛选">×</button></span>`,
+          )
+          .join("")
+      : `<span class="rk-none">（未选，显示全部域名）</span>`;
+  }
+  const clear = $("dns-rank-clear");
+  if (clear) clear.hidden = sel.length === 0;
+}
+
+function pumpDnsRankRows() {
+  const list = $("dns-rank-list");
+  if (!list || dnsRankState.rendered >= dnsRankState.rows.length) return;
+  const end = Math.min(dnsRankState.rows.length, dnsRankState.rendered + DNS_CHUNK);
+  let html = "";
+  for (let i = dnsRankState.rendered; i < end; i++) html += dnsRowHtml(dnsRankState.rows[i]);
+  list.insertAdjacentHTML("beforeend", html);
+  dnsRankState.rendered = end;
+  const more = $("dns-rk-more");
+  if (more) {
+    more.textContent =
+      dnsRankState.rendered < dnsRankState.rows.length
+        ? `已显示 ${dnsRankState.rendered} / ${dnsRankState.rows.length} 条 · 向下滚动加载更多`
+        : dnsRankState.rows.length > DNS_CHUNK
+          ? `已全部显示（${dnsRankState.rows.length} 条）`
+          : "";
+  }
+}
+
+function renderDnsRank() {
+  const list = $("dns-rank-list");
+  if (!list) return;
+  dnsRankState.rows = dnsVisibleRows();
+  dnsRankState.rendered = 0;
+  list.scrollTop = 0;
+  list.innerHTML = "";
+  renderDnsRankSort();
+  renderDnsRankFilter();
+  const count = $("dns-rank-count");
+  if (count) {
+    count.textContent = dnsRankState.rows.length
+      ? dnsRankState.selected.size
+        ? `已选 ${dnsRankState.selected.size} 个域名（置顶）· 共 ${dnsRankState.rows.length} 条，明细只看已选`
+        : `共 ${dnsRankState.rows.length} 条`
+      : "";
+  }
+  if (!dnsRankState.rows.length) {
+    list.innerHTML = `<div class="empty">暂无数据（点「从 AdGuard 同步」拉取查询日志）</div>`;
+    const more = $("dns-rk-more");
+    if (more) more.textContent = "";
+    return;
+  }
+  pumpDnsRankRows();
+}
+
+async function refreshDnsRank() {
+  try {
+    const hours = Number($("dns-hours")?.value || 24);
+    const items = await invoke("adguard_idf", { hours, limit: null });
+    dnsRankState.items = Array.isArray(items) ? items : [];
+    // 已选域名若不在当前排行（时间窗内没出现过）就取消勾选，避免明细被一个看不见的筛选卡住
+    for (const h of [...dnsRankState.selected]) {
+      if (!dnsRankState.items.some((it) => it.host === h)) dnsRankState.selected.delete(h);
+    }
+    renderDnsRank();
+  } catch (e) {
+    dnsRankState.items = [];
+    renderDnsRank();
+    toast(`读取 DNS 排行失败: ${e}`, true);
+  }
+}
+
+async function refreshDnsLog() {
+  try {
+    const hours = Number($("dns-hours")?.value || 24);
+    const args = {
+      hours,
+      keyword: $("dns-kw")?.value.trim() || null,
+      limit: 500,
+    };
+    const hosts = [...dnsRankState.selected];
+    if (hosts.length) args.hosts = hosts;
+    const rows = await invoke("adguard_log", args);
+    const tbody = $("dns-table")?.querySelector("tbody");
+    if (tbody) {
+      tbody.innerHTML =
+        (Array.isArray(rows) ? rows : [])
+          .map(
+            (r) => `<tr>
+              <td class="mono">${fmtTime(r.ts)}</td>
+              <td>${esc(r.client || "—")}</td>
+              <td>${esc(r.domain)}</td>
+              <td>${esc(r.qtype || "")}</td>
+            </tr>`,
+          )
+          .join("") ||
+        `<tr><td colspan="4" class="empty">没有匹配的 DNS 查询（先点「从 AdGuard 同步」拉取）</td></tr>`;
+    }
+    const status = $("dns-status");
+    if (status && status.dataset.synced !== "1") {
+      status.textContent = `明细 ${Array.isArray(rows) ? rows.length : 0} 条（最多显示 500）· 本地已同步数据`;
+    }
+  } catch (e) {
+    toast(`读取 DNS 明细失败: ${e}`, true);
+  }
+}
+
+async function refreshDnsAll() {
+  const status = $("dns-status");
+  if (status) status.dataset.synced = "";
+  await refreshDnsRank();
+  await refreshDnsLog();
+}
+
+$("dns-refresh")?.addEventListener("click", refreshDnsAll);
+$("dns-hours")?.addEventListener("change", refreshDnsAll);
+$("dns-kw")?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") refreshDnsLog();
+});
+$("dns-sync")?.addEventListener("click", async () => {
+  const btn = $("dns-sync");
+  const status = $("dns-status");
+  if (btn) btn.disabled = true;
+  if (status) {
+    status.dataset.synced = "1";
+    status.textContent = "正在从 AdGuard Home 同步…";
+  }
+  try {
+    const r = await invoke("adguard_sync");
+    const msg = `同步完成：拉取 ${r.fetched ?? 0} 条，新增 ${r.inserted ?? 0} 条，本地共 ${r.total ?? 0} 条`;
+    if (status) status.textContent = msg;
+    toast(msg);
+    await refreshDnsAll();
+    if (status) {
+      status.dataset.synced = "1";
+      status.textContent = msg;
+    }
+  } catch (e) {
+    if (status) status.textContent = `同步失败: ${e}`;
+    toast(`AdGuard 同步失败: ${e}`, true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
+$("dns-rank-sorts")?.addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-sort]");
+  if (!b) return;
+  const key = b.dataset.sort;
+  if (dnsRankState.sortKey === key) dnsRankState.sortDir = -dnsRankState.sortDir;
+  else {
+    dnsRankState.sortKey = key;
+    dnsRankState.sortDir = DNS_SORT_DEFAULT_DIR[key] ?? -1;
+  }
+  renderDnsRank();
+});
+$("dns-rank-list")?.addEventListener("change", (e) => {
+  const cb = e.target.closest("input.rk-ck");
+  if (!cb) return;
+  const host = cb.dataset.host || "";
+  if (cb.checked) dnsRankState.selected.add(host);
+  else dnsRankState.selected.delete(host);
+  renderDnsRank();
+  refreshDnsLog();
+});
+$("dns-rank-tags")?.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-remove]");
+  if (!b) return;
+  dnsRankState.selected.delete(b.dataset.remove);
+  renderDnsRank();
+  refreshDnsLog();
+});
+$("dns-rank-clear")?.addEventListener("click", () => {
+  dnsRankState.selected.clear();
+  renderDnsRank();
+  refreshDnsLog();
+});
+$("dns-rank-list")?.addEventListener("scroll", () => {
+  const l = $("dns-rank-list");
+  if (l && l.scrollTop + l.clientHeight >= l.scrollHeight - 40) pumpDnsRankRows();
+});
+
+// ---- AdGuard 设置（策略页 → AdGuard DNS） ----
+async function loadAdguard() {
+  try {
+    const a = await invoke("get_adguard");
+    if ($("ag-url")) $("ag-url").value = a?.url || "";
+    if ($("ag-user")) $("ag-user").value = a?.username || "";
+    if ($("ag-pass")) $("ag-pass").value = a?.password || "";
+    if ($("ag-limit")) $("ag-limit").value = a?.limit || 1000;
+  } catch (_) {}
+}
+
+$("ag-save")?.addEventListener("click", async () => {
+  const note = $("ag-note");
+  try {
+    const limit = Number($("ag-limit")?.value) || 1000;
+    const saved = await invoke("save_adguard", {
+      adguard: {
+        url: $("ag-url").value.trim(),
+        username: $("ag-user").value.trim(),
+        password: $("ag-pass").value,
+        limit,
+      },
+    });
+    if ($("ag-url")) $("ag-url").value = saved.url || "";
+    if ($("ag-limit")) $("ag-limit").value = saved.limit || 1000;
+    if (note) note.textContent = "已保存。可点「测试连接」，或到「DNS 审计」页点「从 AdGuard 同步」。";
+    toast("AdGuard 设置已保存");
+  } catch (e) {
+    if (note) note.textContent = `保存失败: ${e}`;
+    toast(`保存 AdGuard 设置失败: ${e}`, true);
+  }
+});
+
+$("ag-test")?.addEventListener("click", async () => {
+  const note = $("ag-note");
+  if (note) note.textContent = "正在连接 AdGuard Home…";
+  try {
+    const r = await invoke("adguard_test", {
+      url: $("ag-url").value.trim(),
+      username: $("ag-user").value.trim(),
+      password: $("ag-pass").value,
+    });
+    if (note) {
+      note.textContent = `连接成功：拉到 ${r.count} 条${r.sample ? `（例如 ${r.sample}）` : "（查询日志为空）"}`;
+    }
+  } catch (e) {
+    if (note) note.textContent = `连接失败: ${e}`;
+  }
+});

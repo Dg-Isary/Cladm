@@ -206,6 +206,48 @@ impl TimerTask {
     }
 }
 
+/// AdGuard Home DNS 查询审计设置（教师端本机）。
+/// AdGuard 地址只支持 http://（AdGuard Home 管理界面默认端口 3000；暂不做 TLS）。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct AdGuardSettings {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    /// 每次同步从 AdGuard Home 拉取最近多少条查询日志（1..=5000）。
+    #[serde(default = "default_adguard_limit")]
+    pub limit: u32,
+}
+
+fn default_adguard_limit() -> u32 {
+    1000
+}
+
+impl Default for AdGuardSettings {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            username: String::new(),
+            password: String::new(),
+            limit: default_adguard_limit(),
+        }
+    }
+}
+
+impl AdGuardSettings {
+    pub fn normalized(mut self) -> Self {
+        self.url = self.url.trim().trim_end_matches('/').to_string();
+        self.username = self.username.trim().to_string();
+        if self.limit == 0 {
+            self.limit = default_adguard_limit();
+        }
+        self.limit = self.limit.clamp(1, 5000);
+        self
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct TeacherSettings {
     /// 绑定的对外 IP；`None` 或空串表示不绑定。
@@ -220,6 +262,9 @@ pub struct TeacherSettings {
     /// 定时任务。
     #[serde(default)]
     pub timers: Vec<TimerTask>,
+    /// AdGuard Home DNS 查询审计连接设置。
+    #[serde(default)]
+    pub adguard: AdGuardSettings,
 }
 
 impl TeacherSettings {
@@ -245,6 +290,7 @@ impl TeacherSettings {
             }
         }
         self.timers = out;
+        self.adguard = self.adguard.normalized();
         self
     }
 }

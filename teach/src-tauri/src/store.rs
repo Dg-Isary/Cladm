@@ -71,6 +71,17 @@ pub fn event_level(category: &str, alert: bool) -> &'static str {
     }
 }
 
+/// AdGuard Home DNS 查询审计的一行（来自 `dns_queries` 表）。
+#[derive(Clone, Debug)]
+pub struct DnsRow {
+    pub ts: i64,
+    pub client: String,
+    pub domain: String,
+    /// 查询类型（A/AAAA/CNAME…）：明细表直接查 dns_queries；排行聚合只用到上面三个字段。
+    #[allow(dead_code)]
+    pub qtype: String,
+}
+
 impl Store {
     pub fn open(root: &Path) -> Result<Self> {
         std::fs::create_dir_all(root)?;
@@ -119,6 +130,17 @@ impl Store {
                 clicks     INTEGER NOT NULL DEFAULT 0,
                 updated_ts INTEGER NOT NULL DEFAULT 0
             );
+            -- AdGuard Home DNS 查询审计：从 /control/querylog 拉取的查询日志（uid 去重）。
+            CREATE TABLE IF NOT EXISTS dns_queries (
+                id      INTEGER PRIMARY KEY AUTOINCREMENT,
+                uid     TEXT    NOT NULL UNIQUE,
+                ts      INTEGER NOT NULL,
+                client  TEXT    NOT NULL,
+                domain  TEXT    NOT NULL,
+                qtype   TEXT    NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_dns_ts ON dns_queries(ts);
+            CREATE INDEX IF NOT EXISTS idx_dns_domain ON dns_queries(domain);
 
             CREATE TABLE IF NOT EXISTS seats (
                 seat       TEXT PRIMARY KEY,
@@ -722,6 +744,136 @@ impl Store {
         Ok(conn.execute("DELETE FROM browse_weights", [])?)
     }
 
+    /// 写入 AdGuard Home 查询日志（`uid` 去重；重复同步不重复计数）。返回实际新增条数。
+    /// 元组：(uid, ts_ms, client, domain, qtype)
+    pub fn insert_dns_queries(
+        &self,
+        rows: &[(String, i64, String, String, String)],
+    ) -> Result<usize> {
+        let conn = self.lock();
+        let mut n = 0usize;
+        for (uid, ts, client, domain, qtype) in rows {
+            n += conn.execute(
+                "INSERT OR IGNORE INTO dns_queries (uid, ts, client, domain, qtype)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![uid, ts, client, domain, qtype],
+            )?;
+        }
+        Ok(n)
+    }
+
+    pub fn dns_count(&self) -> Result<i64> {
+        let conn = self.lock();
+        Ok(conn.query_row("SELECT COUNT(*) FROM dns_queries", [], |r| r.get(0))?)
+    }
+
+    /// DNS 查询明细：时间窗 + 关键词（域名/客户端/类型）+ 已选域名（OR）。新的在前。
+    pub fn query_dns_queries(
+        &self,
+        from_ms: i64,
+        keyword: Option<&str>,
+        hosts: &[String],
+        limit: i64,
+    ) -> Result<Vec<serde_json::Value>> {
+        let mut hosts: Vec<String> = hosts
+            .iter()
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty())
+            .collect();
+        hosts.sort();
+        hosts.dedup();
+        let conn = self.lock();
+        let mut sql = String::from(
+            "SELECT ts, client, domain, qtype FROM dns_queries
+             WHERE ts >= ?1
+               AND (?2 = '' OR domain LIKE '%' || ?2 || '%'
+                            OR client LIKE '%' || ?2 || '%'
+                            OR qtype LIKE '%' || ?2 || '%')",
+        );
+        let mut args: Vec<rusqlite::types::Value> = vec![
+            rusqlite::types::Value::Integer(from_ms),
+            rusqlite::types::Value::Text(keyword.unwrap_or("").to_string()),
+        ];
+        if !hosts.is_empty() {
+            sql.push_str(" AND domain IN (");
+            for i in 0..hosts.len() {
+                if i > 0 {
+                    sql.push(',');
+                }
+                sql.push('?');
+            }
+            sql.push(')');
+            for h in &hosts {
+                args.push(rusqlite::types::Value::Text(h.clone()));
+            }
+        }
+        sql.push_str(" ORDER BY ts DESC, id DESC LIMIT ?");
+        args.push(rusqlite::types::Value::Integer(limit.clamp(1, 5_000)));
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args.iter()), |r| {
+            Ok(serde_json::json!({
+                "ts": r.get::<_, i64>(0)?,
+                "client": r.get::<_, String>(1)?,
+                "domain": r.get::<_, String>(2)?,
+                "qtype": r.get::<_, String>(3)?,
+            }))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 分批（id 游标）流式读取 `ts >= from_ms` 的 DNS 查询（供 DNS IDF 排行聚合）。
+    pub fn each_dns_since<F: FnMut(DnsRow)>(
+        &self,
+        from_ms: i64,
+        chunk: usize,
+        mut f: F,
+    ) -> Result<usize> {
+        let chunk = chunk.clamp(1, 5_000) as i64;
+        let conn = self.lock();
+        let mut after_id: i64 = 0;
+        let mut total = 0usize;
+        loop {
+            let (batch, last_id) = {
+                let mut stmt = conn.prepare(
+                    "SELECT id, ts, client, domain, qtype FROM dns_queries
+                     WHERE ts >= ?1 AND id > ?2 ORDER BY id LIMIT ?3",
+                )?;
+                let rows = stmt.query_map(params![from_ms, after_id, chunk], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        DnsRow {
+                            ts: r.get(1)?,
+                            client: r.get(2)?,
+                            domain: r.get(3)?,
+                            qtype: r.get(4)?,
+                        },
+                    ))
+                })?;
+                let mut v = Vec::new();
+                let mut last = after_id;
+                for row in rows {
+                    let (id, d) = row?;
+                    last = id;
+                    v.push(d);
+                }
+                (v, last)
+            };
+            if batch.is_empty() {
+                break;
+            }
+            let got = batch.len();
+            for d in batch {
+                f(d);
+                total += 1;
+            }
+            after_id = last_id;
+            if got < chunk as usize {
+                break;
+            }
+        }
+        Ok(total)
+    }
+
     /// 上机记录的分桶宽度：30 分钟。
     ///
     /// 老师的要求：实际上课约 40 分钟，用 30 分钟一档既能区隔相邻两节课，
@@ -1059,6 +1211,7 @@ impl Store {
         let conn = self.lock();
         let a = conn.execute("DELETE FROM events WHERE ts < ?1", params![cutoff])?;
         let b = conn.execute("DELETE FROM browse WHERE ts < ?1", params![cutoff])?;
+        let d = conn.execute("DELETE FROM dns_queries WHERE ts < ?1", params![cutoff])?;
         // 点名占用只对当堂有意义，超过 24 小时即可清掉。
         let _ = conn.execute(
             "DELETE FROM roll_claims WHERE ts < ?1",
@@ -1075,7 +1228,7 @@ impl Store {
              (SELECT session_id FROM roll_sessions WHERE started_ts < ?1)",
             params![now_ms() - 86_400_000],
         )?;
-        Ok(a + b)
+        Ok(a + b + d)
     }
 }
 
