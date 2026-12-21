@@ -643,52 +643,87 @@ fn main() {
                 }
             }
 
-            // 任务栏会移动（改分辨率、改停靠边、自动隐藏），定期重新对齐。
+            // 任务栏会移动（改分辨率、改停靠边、自动隐藏），定期重新对齐；同时轮询整机重启警告标记。
             {
                 let handle = app.handle().clone();
                 let flag_dir = setup_dir.clone();
                 std::thread::Builder::new()
                     .name("cladm-taskbar-sync".into())
-                    .spawn(move || loop {
-                        std::thread::sleep(Duration::from_secs(2));
-                        if let Some(w) = handle.get_webview_window("taskbar") {
-                            if let Ok(h) = w.hwnd() {
-                                let scale = w.scale_factor().unwrap_or(1.0) as f32;
-                                let _ = cladm_win::desktop::dock_to_taskbar(
-                                    h.0 as isize,
-                                    TASKBAR_W,
-                                    TASKBAR_MARGIN_RIGHT,
-                                    scale,
-                                );
-                            }
-                        }
-                        // 信息板也要跟着走：改分辨率、插拔显示器后它会跑到屏幕外。
-                        if let Some(w) = handle.get_webview_window("desktop") {
-                            if let Ok(h) = w.hwnd() {
-                                let scale = w.scale_factor().unwrap_or(1.0) as f32;
-                                let _ = cladm_win::desktop::reposition_desktop(
-                                    h.0 as isize,
-                                    DESKTOP_W,
-                                    DESKTOP_H,
-                                    DESKTOP_MARGIN,
-                                    scale,
-                                );
-                            }
-                        }
+                    .spawn(move || {
+                        let mut tick: u32 = 0;
+                        // 已显示过的警告内容（kind|seconds|reason），同一条只弹一次。
+                        let mut shown_notice: Option<String> = None;
+                        loop {
+                            // 500ms 一轮为了及时接到卸载/断网的整机重启警告；对齐/退出检查仍 2 秒一次。
+                            std::thread::sleep(Duration::from_millis(500));
+                            tick = tick.wrapping_add(1);
 
-                        // `-exit` 立了标记就自行退出（服务与互锁不会再拉起）。
-                        if cladm_win::sys::overlay_disabled(&flag_dir) {
-                            diag(&flag_dir, "退出：收到 -exit 标记");
-                            tracing::info!("收到关闭标记，界面退出");
-                            std::process::exit(0);
-                        }
-                        if cladm_win::sys::stop_all_requested(&flag_dir) {
-                            diag(&flag_dir, "退出：收到全局停止标记");
-                            std::process::exit(0);
-                        }
-                        if cladm_win::sys::kill_switch_present() {
-                            diag(&flag_dir, "退出：检测到紧急停止标记 cladm.stop");
-                            std::process::exit(0);
+                            // 整机重启警告（卸载学生端时由 --uninstall 写 control/reboot-notice；
+                            // 服务可能已停，所以走文件而不依赖 IPC）。复用下课全屏窗。
+                            let notice = cladm_win::sys::read_reboot_notice(&flag_dir);
+                            match &notice {
+                                Some(n) => {
+                                    let key = format!("{}|{}|{}", n.kind, n.seconds, n.reason);
+                                    if shown_notice.as_deref() != Some(key.as_str()) {
+                                        if let Some(b) =
+                                            handle.try_state::<Arc<crate::bridge::Bridge>>()
+                                        {
+                                            b.show_reboot_notice(&n.kind, n.seconds, &n.reason);
+                                            tracing::info!(
+                                                "显示整机重启警告：kind={}，{} 秒后重启（{}）",
+                                                n.kind,
+                                                n.seconds,
+                                                n.reason
+                                            );
+                                        }
+                                        shown_notice = Some(key);
+                                    }
+                                }
+                                None => shown_notice = None,
+                            }
+                            if tick % 4 != 0 {
+                                continue;
+                            }
+
+                            if let Some(w) = handle.get_webview_window("taskbar") {
+                                if let Ok(h) = w.hwnd() {
+                                    let scale = w.scale_factor().unwrap_or(1.0) as f32;
+                                    let _ = cladm_win::desktop::dock_to_taskbar(
+                                        h.0 as isize,
+                                        TASKBAR_W,
+                                        TASKBAR_MARGIN_RIGHT,
+                                        scale,
+                                    );
+                                }
+                            }
+                            // 信息板也要跟着走：改分辨率、插拔显示器后它会跑到屏幕外。
+                            if let Some(w) = handle.get_webview_window("desktop") {
+                                if let Ok(h) = w.hwnd() {
+                                    let scale = w.scale_factor().unwrap_or(1.0) as f32;
+                                    let _ = cladm_win::desktop::reposition_desktop(
+                                        h.0 as isize,
+                                        DESKTOP_W,
+                                        DESKTOP_H,
+                                        DESKTOP_MARGIN,
+                                        scale,
+                                    );
+                                }
+                            }
+
+                            // `-exit` 立了标记就自行退出（服务与互锁不会再拉起）。
+                            if cladm_win::sys::overlay_disabled(&flag_dir) {
+                                diag(&flag_dir, "退出：收到 -exit 标记");
+                                tracing::info!("收到关闭标记，界面退出");
+                                std::process::exit(0);
+                            }
+                            if cladm_win::sys::stop_all_requested(&flag_dir) {
+                                diag(&flag_dir, "退出：收到全局停止标记");
+                                std::process::exit(0);
+                            }
+                            if cladm_win::sys::kill_switch_present() {
+                                diag(&flag_dir, "退出：检测到紧急停止标记 cladm.stop");
+                                std::process::exit(0);
+                            }
                         }
                     })
                     .ok();

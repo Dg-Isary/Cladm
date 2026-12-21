@@ -365,8 +365,23 @@ mod tests {
         // 成功或失败都行，但不能 panic。
         let _ = enable_privilege("SeShutdownPrivilege");
     }
-}
 
+    #[test]
+    fn reboot_notice_roundtrip_and_clear() {
+        let dir = std::env::temp_dir().join(format!("cladm-reboot-notice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(read_reboot_notice(&dir).is_none());
+        set_reboot_notice(&dir, "uninstall", 20, "检测到卸载\n即将重启").unwrap();
+        let n = read_reboot_notice(&dir).expect("notice");
+        assert_eq!(n.kind, "uninstall");
+        assert_eq!(n.seconds, 20);
+        assert!(n.reason.contains("检测到卸载"), "reason={}", n.reason);
+        assert!(!n.reason.contains('\n'), "换行必须被压成空格");
+        clear_reboot_notice(&dir);
+        assert!(read_reboot_notice(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
 /// 以管理员身份运行一个程序（弹 UAC）。
 ///
 /// 为什么需要：学生端的服务安装、机器级注册表策略都必须提权，
@@ -510,6 +525,76 @@ pub fn set_stop_all(data_dir: &std::path::Path, on: bool) -> std::io::Result<()>
             Err(e) => Err(e),
         }
     }
+}
+
+/// 整机重启警告通知（`control/reboot-notice`）。
+///
+/// 用于「服务/卸载程序 → 界面进程」传话：卸载学生端时服务可能已停，界面进程每 0.5 秒轮询
+/// 这个文件，读到就让「下课全屏窗」显示同款倒计时警告（kind = `uninstall` / `netdown`）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RebootNotice {
+    pub kind: String,
+    pub seconds: u32,
+    pub reason: String,
+}
+
+pub fn reboot_notice_path(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join(CONTROL_DIR).join("reboot-notice")
+}
+
+/// 写重启警告通知（先写临时文件再改名，界面不会读到半截）。
+pub fn set_reboot_notice(
+    data_dir: &std::path::Path,
+    kind: &str,
+    seconds: u32,
+    reason: &str,
+) -> std::io::Result<()> {
+    let p = reboot_notice_path(data_dir);
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let reason = reason.replace(['\r', '\n'], " ");
+    let body = format!(
+        "kind={}\nseconds={}\nreason={}\n",
+        kind.trim(),
+        seconds,
+        reason.trim()
+    );
+    let tmp = p.with_extension("tmp");
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(&tmp, &p)
+}
+
+/// 读重启警告通知；不存在或内容不合法返回 None。
+pub fn read_reboot_notice(data_dir: &std::path::Path) -> Option<RebootNotice> {
+    let text = std::fs::read_to_string(reboot_notice_path(data_dir)).ok()?;
+    let mut kind = String::new();
+    let mut seconds: u32 = 0;
+    let mut reason = String::new();
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("kind=") {
+            kind = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("seconds=") {
+            seconds = v.trim().parse().unwrap_or(0);
+        } else if let Some(v) = line.strip_prefix("reason=") {
+            reason = v.trim().to_string();
+        }
+    }
+    if kind.is_empty() || seconds == 0 {
+        return None;
+    }
+    Some(RebootNotice {
+        kind,
+        seconds,
+        reason,
+    })
+}
+
+/// 清掉重启警告通知（卸载流程收尾 / 下次安装开始时调用，避免陈旧通知再弹窗）。
+pub fn clear_reboot_notice(data_dir: &std::path::Path) {
+    let p = reboot_notice_path(data_dir);
+    let _ = std::fs::remove_file(&p);
+    let _ = std::fs::remove_file(p.with_extension("tmp"));
 }
 
 /// 界面是否被要求关闭。

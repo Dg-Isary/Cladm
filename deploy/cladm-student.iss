@@ -66,10 +66,10 @@ Filename: "{app}\cladm-studentd.exe"; \
   StatusMsg: "正在安装监控服务、加固权限并登记浏览器扩展…"
 
 [UninstallRun]
-; 顺序重要：先停服务，再让 Rust 清注册表与扩展键，最后杀残留进程。
-Filename: "{app}\cladm-studentd.exe"; Parameters: "--stop-all --data-dir ""{code:GetDataDir}"""; Flags: runhidden waituntilterminated; RunOnceId: "StopAll"
-Filename: "{sys}\sc.exe"; Parameters: "stop cladm-studentd";   Flags: runhidden waituntilterminated; RunOnceId: "StopSvc"
+; 顺序重要：先让 --uninstall 在屏幕上警告倒计时（复用下课全屏窗）→ 停一切/清服务与注册表 →
+; 安排整机强制重启（学生端卸载必须重启，防学生卸载脱控）；之后只是兜底停服务/杀残留。
 Filename: "{app}\cladm-studentd.exe"; Parameters: "--uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "RustUninstall"
+Filename: "{sys}\sc.exe"; Parameters: "stop cladm-studentd";   Flags: runhidden waituntilterminated; RunOnceId: "StopSvc"
 Filename: "{sys}\taskkill.exe"; Parameters: "/f /im cladm-client.exe";  Flags: runhidden; RunOnceId: "KillClient"
 Filename: "{sys}\taskkill.exe"; Parameters: "/f /im cladm-guard.exe";   Flags: runhidden; RunOnceId: "KillGuard"
 Filename: "{sys}\taskkill.exe"; Parameters: "/f /im cladm-studentd.exe"; Flags: runhidden; RunOnceId: "KillSvc"

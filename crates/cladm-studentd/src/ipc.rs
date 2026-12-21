@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use cladm_proto::ipc::{self as proto_ipc, ClientToService, ServiceToClient};
-use cladm_proto::{Event, RollMode};
+use cladm_proto::{DismissMode, Event, RollMode};
 use cladm_win::pipe;
 
 use crate::hub::Hub;
@@ -236,20 +236,51 @@ pub fn push_dismissal(plan: &cladm_proto::DismissPlan) {
     if connected_clients() == 0 {
         tracing::warn!("下课提示无法显示：界面进程未连接");
     }
-    broadcast(&ServerMsg::Dismissal {
-        session_id: plan.session_id,
-        ordinal: plan.ordinal,
-        total: plan.total,
-        seconds: (plan.countdown_ms / 1000) as u32,
-        reason: plan.reason.clone(),
-        mode: plan.mode,
-    });
-}
+        broadcast(&ServerMsg::Dismissal {
+            session_id: plan.session_id,
+            ordinal: plan.ordinal,
+            total: plan.total,
+            seconds: (plan.countdown_ms / 1000) as u32,
+            reason: plan.reason.clone(),
+            mode: plan.mode,
+            kind: "dismissal".into(),
+        });
+    }
 
-/// 下课取消：关掉全屏提示。
-pub fn push_dismissal_cancel(session_id: u64) {
-    broadcast(&ServerMsg::DismissalCancelled { session_id });
-}
+    /// 下课取消：关掉全屏提示。
+    pub fn push_dismissal_cancel(session_id: u64) {
+        broadcast(&ServerMsg::DismissalCancelled { session_id });
+    }
+
+    /// 非教师发起的整机重启（断网超时 / 卸载学生端）前，复用下课全屏窗显示倒计时警告。
+    ///
+    /// 合成场次号固定 `REBOOT_WARNING_SESSION`，与真实下课场次不冲突；`kind` 决定界面文案
+    /// （`netdown` / `uninstall`）。真正的重启时刻由调用方控制。
+    pub const REBOOT_WARNING_SESSION: u64 = 0x5245_424F_4F54_0001;
+
+    pub fn push_reboot_warning(kind: &str, seconds: u32, reason: &str) {
+        if connected_clients() == 0 {
+            tracing::warn!("整机重启警告无法显示：界面进程未连接（kind={kind}）");
+        } else {
+            tracing::info!("推送整机重启警告：kind={kind}，{seconds} 秒后重启");
+        }
+        broadcast(&ServerMsg::Dismissal {
+            session_id: REBOOT_WARNING_SESSION,
+            ordinal: 0,
+            total: 0,
+            seconds,
+            reason: reason.to_string(),
+            mode: DismissMode::Restart,
+            kind: kind.to_string(),
+        });
+    }
+
+    /// 取消整机重启警告（例如断网在倒计时内恢复 / 进入下课流程）。
+    pub fn push_reboot_warning_cancel() {
+        broadcast(&ServerMsg::DismissalCancelled {
+            session_id: REBOOT_WARNING_SESSION,
+        });
+    }
 
 // ---------------------------------------------------------------------------
 // 服务端主循环

@@ -1536,6 +1536,11 @@ pub mod ipc {
             seconds: u32,
             reason: String,
             mode: super::DismissMode,
+            /// 提示种类（默认空 = 下课关机/重启）：
+            /// `netdown` = 断网超时即将重启；`uninstall` = 卸载学生端即将重启。
+            /// 复用同一个全屏倒计时窗，界面按它换文案。
+            #[serde(default)]
+            kind: String,
         },
         /// 下课被取消：关掉全屏提示。
         DismissalCancelled { session_id: u64 },

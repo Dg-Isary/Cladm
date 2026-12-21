@@ -518,6 +518,8 @@ fn doctor(paths: &Paths) {
 
 fn install(paths: &Paths) -> Result<()> {
     paths.ensure().ok();
+    // 清掉上次卸载/异常留下的「整机重启警告」通知，免得界面一启动就弹过期警告。
+    cladm_win::sys::clear_reboot_notice(&paths.root);
     // 确认数据目录**真的**可写。
     //
     // 服务启动时第一件事就是在这里开 spool；开不了就停在初始化阶段。
@@ -803,6 +805,20 @@ fn stop_all(paths: &Paths) {
 
 /// 卸载：先全局停止，再删服务 + 清扩展注册表键 + 清拦截策略键。
 fn uninstall(paths: &Paths) -> Result<()> {
+    // 学生端卸载 = 强制整机重启（防止学生通过卸载脱离课堂管理；教师端卸载不动）。
+    // 先在屏幕上显示与「下课关机」同款的全屏倒计时警告（客户端轮询 control/reboot-notice，
+    // 不依赖服务/链路是否还在），倒计时结束再清理并强制重启。
+    const WARN_SECS: u32 = 20;
+    const REBOOT_GRACE_SECS: u32 = 6;
+    let warn_reason = format!(
+        "检测到卸载 cladm 学生端；为防止脱离课堂管理，本机将在 {WARN_SECS} 秒后自动重启"
+    );
+    match cladm_win::sys::set_reboot_notice(&paths.root, "uninstall", WARN_SECS, &warn_reason) {
+        Ok(()) => println!("卸载警告：已在屏幕显示，{WARN_SECS} 秒后整机重启"),
+        Err(e) => println!("写卸载重启警告失败（仍会重启）：{e}"),
+    }
+    std::thread::sleep(std::time::Duration::from_secs(WARN_SECS as u64));
+
     stop_all(paths);
     cladm_win::service::uninstall()?;
     println!("服务已卸载");
@@ -821,6 +837,22 @@ fn uninstall(paths: &Paths) -> Result<()> {
         println!("清除游戏拦截策略键失败（可忽略）：{e}");
     } else {
         println!("已清除游戏拦截策略键");
+    }
+    cladm_win::sys::clear_reboot_notice(&paths.root);
+
+    // 强制整机重启：ExitWindowsEx API 不支持延迟，先用 shutdown.exe 自带 /t（给 Inno 卸载器
+    // 收尾留几秒），失败再退回 API 立即重启。
+    let args = format!("/r /t {REBOOT_GRACE_SECS} /f");
+    match cladm_win::process::spawn_detached("shutdown.exe", &args) {
+        Ok(pid) => println!(
+            "已安排整机重启：{REBOOT_GRACE_SECS} 秒后（shutdown.exe pid {pid}）"
+        ),
+        Err(e) => {
+            tracing::warn!("shutdown.exe 安排重启失败：{e}；改用 ExitWindowsEx 立即重启");
+            if let Err(e2) = cladm_win::sys::power_action(true, 0) {
+                println!("警告：整机重启安排失败：{e2}（请手动重启）");
+            }
+        }
     }
     Ok(())
 }

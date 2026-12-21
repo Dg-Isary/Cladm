@@ -206,18 +206,65 @@ pub fn run(hub: Arc<Hub>) {
                         || cladm_win::sys::kill_switch_present();
                     let down_ms = since.elapsed().as_millis() as i64;
                     if !busy && down_ms >= net.restart_after_ms as i64 {
-                        hub.record(Event::NetRestart {
-                            reason: LinkState::NoCable,
-                            down_duration_ms: down_ms,
-                        });
-                        tracing::warn!(
-                            "拔网线/禁网卡已持续 {down_ms} ms，重启工作站（网络恢复后会补传这条记录）"
+                        // 整机重启前先在屏幕上警告（复用下课全屏窗），倒计时内网络恢复 / 进入
+                        // 下课关机流程则取消重启。
+                        let warn_secs: u64 = 15;
+                        let reason = format!(
+                            "网络已断开 {} 秒，为防止脱离课堂管理，本机将在 {} 秒后自动重启（恢复网络可取消）",
+                            down_ms / 1000,
+                            warn_secs
                         );
-                        let _ = cladm_win::sys::power_action(true, 5);
-                        // 给关机流程留出时间，别继续刷事件。
-                        down_since = None;
-                        fail_streak = 0;
-                        unhealthy_since = None;
+                        tracing::warn!(
+                            "拔网线/禁网卡已持续 {down_ms} ms → 屏幕警告 {warn_secs} 秒后重启（恢复网络则取消）"
+                        );
+                        crate::ipc::push_reboot_warning("netdown", warn_secs as u32, &reason);
+
+                        let deadline = Instant::now() + Duration::from_secs(warn_secs);
+                        let mut recovered = false;
+                        let mut aborted = false;
+                        while Instant::now() < deadline {
+                            std::thread::sleep(Duration::from_millis(1000));
+                            if hub.stop.load(Ordering::SeqCst) {
+                                aborted = true;
+                                break;
+                            }
+                            if cladm_win::sys::stop_all_requested(&hub.paths.root)
+                                || cladm_win::sys::kill_switch_present()
+                            {
+                                aborted = true;
+                                break;
+                            }
+                            let snap2 = netinfo::snapshot(false, gateway_override);
+                            if classify(&snap2) == Verdict::Ok {
+                                recovered = true;
+                                break;
+                            }
+                        }
+                        if recovered {
+                            crate::ipc::push_reboot_warning_cancel();
+                            tracing::info!("断网在重启倒计时内恢复，已取消重启");
+                            down_since = None;
+                            fail_streak = 0;
+                            unhealthy_since = None;
+                        } else if aborted {
+                            crate::ipc::push_reboot_warning_cancel();
+                            tracing::info!("重启倒计时内进入下课/停止流程，取消本次断网重启");
+                            down_since = None;
+                        } else {
+                            hub.record(Event::NetRestart {
+                                reason: LinkState::NoCable,
+                                down_duration_ms: since.elapsed().as_millis() as i64,
+                            });
+                            tracing::warn!(
+                                "拔网线/禁网卡警告倒计时结束，重启工作站（网络恢复后会补传这条记录）"
+                            );
+                            let _ = cladm_win::sys::set_stop_all(&hub.paths.root, true);
+                            let _ = cladm_win::sys::power_action(true, 0);
+                            // 给关机流程留出时间，别继续刷事件。
+                            down_since = None;
+                            fail_streak = 0;
+                            unhealthy_since = None;
+                        }
                     }
                 }
             }

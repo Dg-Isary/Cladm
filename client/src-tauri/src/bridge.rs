@@ -18,6 +18,8 @@ pub struct DismissalInfo {
     pub seconds: u32,
     pub reason: String,
     pub mode: DismissMode,
+    /// 提示种类：空/`dismissal` = 下课；`netdown` = 断网重启警告；`uninstall` = 卸载重启警告。
+    pub kind: String,
 }
 use cladm_win::pipe;
 use tauri::{AppHandle, Emitter, Manager};
@@ -329,6 +331,7 @@ impl Bridge {
                 seconds,
                 reason,
                 mode,
+                kind,
             } => {
                 self.show_dismissal(DismissalInfo {
                     session_id,
@@ -337,6 +340,7 @@ impl Bridge {
                     seconds,
                     reason,
                     mode,
+                    kind,
                 });
             }
             ServiceToClient::DismissalCancelled { session_id } => {
@@ -426,6 +430,7 @@ impl Bridge {
             "seconds": info.seconds,
             "reason": info.reason,
             "mode": info.mode,
+            "kind": if info.kind.is_empty() { "dismissal" } else { info.kind.as_str() },
         });
         *self
             .pending_dismissal
@@ -480,6 +485,21 @@ impl Bridge {
             let _ = w.hide();
         }
         let _ = self.app.emit("dismissal-cancelled", ());
+    }
+
+    /// 文件标记触发的整机重启警告（卸载学生端时服务可能已停）：
+    /// 复用下课全屏倒计时窗，kind 为 `uninstall`（界面文案换成“正在卸载 / 即将重启”）。
+    pub fn show_reboot_notice(&self, kind: &str, seconds: u32, reason: &str) {
+        self.show_dismissal(DismissalInfo {
+            // 合成场次号：与真实下课场次（小整数）不冲突，DismissalCancelled 不会误关。
+            session_id: 0x5245_424F_4F54_0001,
+            ordinal: 0,
+            total: 0,
+            seconds,
+            reason: reason.to_string(),
+            mode: DismissMode::Restart,
+            kind: kind.to_string(),
+        });
     }
 
     /// 下课窗口晚于事件就绪时，问一次当前状态。

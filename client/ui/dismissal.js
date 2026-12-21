@@ -22,6 +22,7 @@ const el = {
 let remaining = 0;
 let sessionId = 0;
 let timer = null;
+let nearTip = "请立即停止操作，准备离开";
 
 function modeLabel(mode) {
   return mode === "restart" ? "重启" : "关机";
@@ -32,7 +33,7 @@ function paint() {
   el.lineSeconds.textContent = String(remaining);
   el.count.classList.toggle("urgent", remaining <= 5);
   if (remaining <= 5) {
-    el.tip.textContent = "请立即停止操作，准备离开";
+    el.tip.textContent = nearTip;
   }
 }
 
@@ -61,17 +62,36 @@ function start(info) {
   sessionId = info.sessionId ?? 0;
   const seconds = Math.max(0, Number(info.seconds ?? 0));
   const mode = info.mode ?? "shutdown";
+  // kind：空/dismissal = 下课关机/重启；netdown = 断网超时重启警告；uninstall = 卸载学生端重启警告。
+  // 三种共用这一个全屏倒计时窗，只是文案不同。
+  const kind = info.kind || "dismissal";
+  const warn = kind === "netdown" || kind === "uninstall";
 
   el.body.classList.remove("fired", "cancelled");
   el.body.dataset.mode = mode;
-  el.badge.textContent = modeLabel(mode);
-  el.title.textContent = "下课了";
+  el.body.dataset.kind = kind;
+
+  if (kind === "netdown") {
+    el.badge.textContent = "断网";
+    el.title.textContent = "网络已断开";
+    el.tip.textContent = "倒计时结束后将自动重启本机，请立即检查网线 / 网络";
+    nearTip = "请立即保存正在编辑的内容，本机即将重启";
+  } else if (kind === "uninstall") {
+    el.badge.textContent = "卸载";
+    el.title.textContent = "正在卸载 cladm";
+    el.tip.textContent = "倒计时结束后将自动重启本机；如需取消卸载请联系老师";
+    nearTip = "请立即保存正在编辑的内容，本机即将重启";
+  } else {
+    el.badge.textContent = modeLabel(mode);
+    el.title.textContent = "下课了";
+    el.tip.textContent = "请收拾好物品，按顺序离开教室";
+    nearTip = "请立即停止操作，准备离开";
+  }
   el.lineMode.textContent = modeLabel(mode);
-  el.tip.textContent = "请收拾好物品，按顺序离开教室";
 
   const ord = Number(info.ordinal ?? 0);
   const total = Number(info.total ?? 0);
-  el.order.textContent = total > 0 ? `本机排队序号：第 ${ord + 1} / ${total} 位` : "";
+  el.order.textContent = !warn && total > 0 ? `本机排队序号：第 ${ord + 1} / ${total} 位` : "";
 
   el.reason.textContent = info.reason ?? "";
 
@@ -83,9 +103,12 @@ function start(info) {
 
 function cancel() {
   stopTimer();
+  const kind = el.body.dataset.kind || "dismissal";
   el.body.classList.add("cancelled");
-  el.title.textContent = "下课已取消";
-  el.tip.textContent = "老师已取消本次下课";
+  el.title.textContent =
+    kind === "netdown" ? "已取消重启" : kind === "uninstall" ? "卸载已取消" : "下课已取消";
+  el.tip.textContent =
+    kind === "netdown" ? "网络已恢复，无需重启" : kind === "dismissal" ? "老师已取消本次下课" : "";
   el.count.textContent = "—";
 }
 
