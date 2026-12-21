@@ -219,8 +219,9 @@ pub fn run(hub: Arc<Hub>) {
         // 浏览器在运行、却没有任何一个配置启用本扩展 → 判定被停用/卸载 → 10 秒全屏警告 → 重启浏览器 → 记 Tamper。
         // 心跳（扩展 GET /cladm/ext-config）只作兜底：配置里完全看不到这个扩展时，心跳新鲜仍算活着。
         {
-            let running = cladm_win::process::is_running("chrome.exe")
-                || cladm_win::process::is_running("msedge.exe");
+            let chrome_on = cladm_win::process::is_running("chrome.exe");
+            let edge_on = cladm_win::process::is_running("msedge.exe");
+            let running = chrome_on || edge_on;
             if !running {
                 browser_since = None;
             } else {
@@ -241,8 +242,12 @@ pub fn run(hub: Arc<Hub>) {
                     .unwrap_or_default();
                 let state = cladm_win::extstate::extension_state(&ext_id);
                 let profile_seen = state.any_enabled() || state.any_disabled();
-                // 直接读配置为准；配置里没有这个扩展（例如路径没扫到）才退回心跳判断。
-                let healthy = state.any_enabled() || (!profile_seen && hb_fresh);
+                // 直接读配置为准，而且只认「正在运行的浏览器」配置里启用的扩展：
+                // Chrome 已退出、配置里残留上次的启用状态，不能当作现在正在跑的 Edge 有扩展。
+                // 配置里完全没有这个扩展（例如路径没扫到）才退回心跳判断。
+                let healthy = (chrome_on && state.chrome_enabled > 0)
+                    || (edge_on && state.edge_enabled > 0)
+                    || (!profile_seen && hb_fresh);
                 let missing =
                     since.elapsed().as_millis() as u64 >= EXT_START_GRACE_MS && !healthy;
                 if healthy && last_hb_log.elapsed() >= Duration::from_secs(300) {
@@ -293,7 +298,10 @@ pub fn run(hub: Arc<Hub>) {
                             aborted = true;
                             break;
                         }
-                        if cladm_win::extstate::extension_state(&ext_id).any_enabled() {
+                        let s2 = cladm_win::extstate::extension_state(&ext_id);
+                        if (chrome_on && s2.chrome_enabled > 0)
+                            || (edge_on && s2.edge_enabled > 0)
+                        {
                             recovered = true;
                             break;
                         }

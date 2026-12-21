@@ -1990,7 +1990,7 @@ function dnsRowHtml(it) {
   return `<div class="rk-row${sel}" data-host="${esc(host)}">
     <label class="rk-check" title="勾选这个域名筛选（可多选）"><input type="checkbox" class="rk-ck" data-host="${esc(host)}"${checked} /></label>
     <div class="rk-main">
-      <div class="rk-line1"><span class="rk-host" title="${esc(host)}">${esc(host)}</span><span class="rk-score" title="IDF 综合分（与浏览排行同一套公式：0.65·域名IDF + 0.05·ln(1+次数)）">${Number(it.score || 0).toFixed(2)}</span></div>
+      <div class="rk-line1"><span class="rk-host" title="${esc(host)}">${esc(host)}</span><span class="rk-score" title="IDF 综合分（与浏览排行共用 composite_score：0.65·形态IDF + 0.35·域名IDF + 0.05·ln(1+次数)；DNS 只有域名一种粒度，两个 IDF 相同）">${Number(it.score || 0).toFixed(2)}</span></div>
       <div class="rk-meta"><span>查 ${Number(it.visits) || 0}</span><span>${Number(it.seats) || 0} 个客户端</span><span>域名IDF ${Number(it.host_idf || 0).toFixed(2)}</span>${reasons}</div>
     </div>
   </div>`;
