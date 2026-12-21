@@ -51,6 +51,26 @@ pub struct Store {
     root: PathBuf,
 }
 
+/// 事件等级（教师端「事件」页分级筛选用）：
+///
+/// * `high`   —— 告警：数据库 `alert = 1`（断网/断网重启/教师失联/极域篡改·杀手/
+///                键盘疑似故障/篡改/拔键鼠/游戏策略被还原等）
+/// * `medium` —— 异常（非告警）：`net` / `eclass` / `forge` / `keyboard` / `game` /
+///                `input` / `tamper` 类别里的普通事件（网络恢复、极域重启、可疑信号、卡键等）
+/// * `low`    —— 常规信息：点名、下课、生命周期、自检等
+pub fn event_level(category: &str, alert: bool) -> &'static str {
+    if alert {
+        "high"
+    } else if matches!(
+        category,
+        "net" | "eclass" | "forge" | "keyboard" | "game" | "input" | "tamper"
+    ) {
+        "medium"
+    } else {
+        "low"
+    }
+}
+
 impl Store {
     pub fn open(root: &Path) -> Result<Self> {
         std::fs::create_dir_all(root)?;
@@ -285,37 +305,50 @@ impl Store {
     }
 
     /// 查询事件。空字符串表示不过滤。
+    /// 查事件。`level` 分级筛选：`high` 告警 / `medium` 异常（非告警）/ `low` 常规；None/空 = 全部。
     pub fn query_events(
         &self,
         seat: Option<&str>,
         category: Option<&str>,
+        level: Option<&str>,
         from_ms: i64,
         limit: i64,
     ) -> Result<Vec<serde_json::Value>> {
         let conn = self.lock();
+        let level = level.unwrap_or("").trim();
         let mut stmt = conn.prepare(
             "SELECT id, ts, seat, category, kind, summary, alert FROM events
              WHERE ts >= ?1
                AND (?2 = '' OR seat = ?2)
                AND (?3 = '' OR category = ?3)
-             ORDER BY ts DESC, id DESC LIMIT ?4",
+               AND (?4 = ''
+                    OR (?4 = 'high' AND alert != 0)
+                    OR (?4 = 'medium' AND alert = 0 AND category IN
+                         ('forge','eclass','keyboard','game','input','tamper','net'))
+                    OR (?4 = 'low' AND alert = 0 AND category NOT IN
+                         ('forge','eclass','keyboard','game','input','tamper','net')))
+             ORDER BY ts DESC, id DESC LIMIT ?5",
         )?;
         let rows = stmt.query_map(
             params![
                 from_ms,
                 seat.unwrap_or(""),
                 category.unwrap_or(""),
+                level,
                 limit.clamp(1, 5_000)
             ],
             |r| {
+                let category: String = r.get(3)?;
+                let alert = r.get::<_, i64>(6)? != 0;
                 Ok(serde_json::json!({
                     "id": r.get::<_, i64>(0)?,
                     "ts": r.get::<_, i64>(1)?,
                     "seat": r.get::<_, String>(2)?,
-                    "category": r.get::<_, String>(3)?,
+                    "category": category,
                     "kind": r.get::<_, String>(4)?,
                     "summary": r.get::<_, String>(5)?,
-                    "alert": r.get::<_, i64>(6)? != 0,
+                    "alert": alert,
+                    "level": event_level(&category, alert),
                 }))
             },
         )?;
@@ -964,14 +997,26 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(s.query_events(None, None, 0, 100).unwrap().len(), 2);
-        let net = s.query_events(None, Some("net"), 0, 100).unwrap();
+        assert_eq!(s.query_events(None, None, None, 0, 100).unwrap().len(), 2);
+        let net = s.query_events(None, Some("net"), None, 0, 100).unwrap();
         assert_eq!(net.len(), 1);
         assert_eq!(net[0]["seat"], "st01");
         assert_eq!(net[0]["alert"], true);
-        let seat = s.query_events(Some("st02"), None, 0, 100).unwrap();
+        assert_eq!(net[0]["level"], "high", "alert=1 → high 告警");
+        let seat = s.query_events(Some("st02"), None, None, 0, 100).unwrap();
         assert_eq!(seat.len(), 1);
         assert!(seat[0]["summary"].as_str().unwrap().contains("卡键"));
+        assert_eq!(seat[0]["level"], "medium", "卡键（非告警）→ medium 异常");
+        // 分级筛选：high 只出 NetDown；medium 只出 KeyStuck；low 为空
+        let high = s.query_events(None, None, Some("high"), 0, 100).unwrap();
+        assert_eq!(high.len(), 1);
+        assert_eq!(high[0]["seat"], "st01");
+        let medium = s.query_events(None, None, Some("medium"), 0, 100).unwrap();
+        assert_eq!(medium.len(), 1);
+        assert_eq!(medium[0]["seat"], "st02");
+        assert!(s.query_events(None, None, Some("low"), 0, 100).unwrap().is_empty());
+        // 等级 + 类别取交集
+        assert!(s.query_events(None, Some("net"), Some("medium"), 0, 100).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

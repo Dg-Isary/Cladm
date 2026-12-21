@@ -616,3 +616,8 @@ legend { padding: 0 6px; font-size: 12px; color: var(--accent); }
 .tm-dd-list { display: flex; flex-wrap: wrap; gap: 4px 12px; }
 .tm-dd-item { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; cursor: pointer; }
 .tm-dd-item input { width: auto; }
+/* 事件等级标签 */
+.ev-lv { display: inline-block; padding: 1px 6px; border-radius: 999px; font-size: 12px; }
+.ev-lv-high { background: #fee2e2; color: #b91c1c; font-weight: 600; }
+.ev-lv-medium { background: #fef3c7; color: #92400e; }
+.ev-lv-low { color: #475569; }

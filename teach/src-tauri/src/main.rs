@@ -355,6 +355,7 @@ fn events(
     state: tauri::State<'_, AppState>,
     seat: Option<String>,
     category: Option<String>,
+    level: Option<String>,
     hours: Option<f64>,
     limit: Option<i64>,
 ) -> Result<Value, String> {
@@ -362,6 +363,7 @@ fn events(
     let rows = st(state.store.query_events(
         seat.as_deref(),
         category.as_deref(),
+        level.as_deref(),
         from,
         limit.unwrap_or(300),
     ))?;

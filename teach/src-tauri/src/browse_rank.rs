@@ -336,6 +336,9 @@ struct ShapeAgg {
     visits: u64,
     sample_title: String,
     sample_ts: i64,
+    /// 该形态最近一次出现的时间（ms）：只用于「时间窗内是否出现过」的列表筛选，
+    /// **不参与打分**（打分用全量历史聚合，不随时间筛选变化）。
+    last_ts: i64,
     /// 该形态下是否出现过「搜索引擎擦边词外跳」的 referrer
     euphemism: bool,
 }
@@ -400,9 +403,13 @@ impl Ranker {
             visits: 0,
             sample_title: String::new(),
             sample_ts: i64::MIN,
+            last_ts: i64::MIN,
             euphemism: false,
         });
         entry.visits += 1;
+        if row.ts > entry.last_ts {
+            entry.last_ts = row.ts;
+        }
         if !seat.is_empty() {
             entry.seats.insert(seat);
         }
@@ -430,11 +437,23 @@ impl Ranker {
     }
 
     /// 出排行（按 score 降序，确定性 tie-break）；`limit` 为 None 或 <=0 → 全部返回。
+    ///
+    /// 等价 `finish_since(limit, i64::MIN)`（不按时间过滤）。
+    #[allow(dead_code)] // 旧入口：单测/其它调用仍用；生产走 finish_since
     pub fn finish(&self, limit: Option<i64>) -> Vec<BrowseIdfItem> {
+        self.finish_since(limit, i64::MIN)
+    }
+
+    /// 出排行，但**只列出 `last_ts >= since_ms`（该时间窗内出现过）的形态**。
+    ///
+    /// 关键语义：聚合器里装的是**全量历史**数据，所以 N / df_host / df_shape / visits 与 score
+    /// 都不随 `since_ms` 变化——时间筛选只决定「哪些行显示」，不改分数。
+    pub fn finish_since(&self, limit: Option<i64>, since_ms: i64) -> Vec<BrowseIdfItem> {
         let n = self.seats_all.len();
         let mut items: Vec<BrowseIdfItem> = self
             .shapes
             .values()
+            .filter(|agg| agg.last_ts >= since_ms)
             .map(|agg| {
                 let df_host = self.hosts.get(&agg.host).map(|h| h.seats.len()).unwrap_or(0);
                 let df_shape = agg.seats.len();
@@ -494,9 +513,13 @@ impl Ranker {
     }
 }
 
-/// 排行入口：从 `browse` 表按窗口流式读取（分批，不一次性全读进内存）→ IDF 聚合。
+/// 排行入口：流式读取 `browse` 表的**全部历史记录** → IDF 聚合 → 再按时间窗筛显示行。
 ///
-/// * `since_ms`：毫秒时间戳下界（含）
+/// 打分（N / df / IDF / score）始终用全量历史（保留期 90 天内的所有行）计算，
+/// **不受时间筛选影响**；`since_ms` 只保留「该时间窗内出现过」的形态（`last_ts >= since_ms`）。
+/// 这样同一个形态在 1 小时 / 24 小时 / 7 天窗口下分数一致，只是显示的行多少不同。
+///
+/// * `since_ms`：显示用的时间下界（含）；`i64::MIN` = 全部
 /// * `limit`：`None` 或 `<= 0` → 不截断，返回全部
 /// * `allowlist_hosts`：非空时只统计这些域名（空 = 全部）
 pub fn top_browse_idf(
@@ -506,15 +529,16 @@ pub fn top_browse_idf(
     allowlist_hosts: &[String],
 ) -> Result<Vec<BrowseIdfItem>> {
     let mut ranker = Ranker::new(allowlist_hosts);
-    store.each_browse_since(since_ms, 500, |row| ranker.push(row))?;
+    // 全量历史（不传 since）：IDF 的语料统计不随时间筛选变。
+    store.each_browse_since(0, 500, |row| ranker.push(row))?;
     tracing::debug!(
-        "browse_idf: {} 条记录，{} 个活跃座位，跳过非法 {} 条，形态 {} 个",
+        "browse_idf: 全量 {} 条记录，{} 个活跃座位，跳过非法 {} 条，形态 {} 个（显示窗口 since={since_ms}）",
         ranker.total_rows(),
         ranker.active_seats(),
         ranker.skipped_invalid(),
         ranker.shapes.len()
     );
-    Ok(ranker.finish(limit))
+    Ok(ranker.finish_since(limit, since_ms))
 }
 
 #[cfg(test)]
@@ -812,5 +836,40 @@ mod tests {
         assert_eq!(items[0].host, "b.example");
         assert_eq!(rk.active_seats(), 3, "N 仍是窗口内全部活跃座位");
         assert_eq!(items[0].host_idf, round3(damp_idf(smooth_idf(3, 1), 3)));
+    }
+
+    #[test]
+    fn idf_scores_do_not_change_with_time_window_filter() {
+        // 全量历史：a.example 只有 st01 在很早以前访问；rare.example 在窗口内被 st02 访问。
+        // 窗口只该决定「哪些行显示」，不能改变 N/df/IDF/score。
+        let mut rows = vec![
+            r("st01", "a.example", "https://a.example/old", "", ""),
+            r("st02", "rare.example", "https://rare.example/new", "", ""),
+            r("st03", "common.example", "https://common.example/1", "", ""),
+        ];
+        rows[0].ts = 1000; // 老记录
+        rows[1].ts = 9_000_000; // 窗口内
+        rows[2].ts = 9_000_000; // 窗口内
+        let mut rk = Ranker::new(&[]);
+        for row in rows {
+            rk.push(row);
+        }
+        let all = rk.finish(None);
+        let since = 9_000_000;
+        let windowed = rk.finish_since(None, since);
+        // 窗口内只显示 rare / common，老形态 a.example 被隐藏
+        assert!(windowed.iter().all(|i| i.host != "a.example"), "老形态不在当前窗口里，不该显示");
+        assert_eq!(windowed.len(), 2);
+        for w in &windowed {
+            let a = all.iter().find(|i| i.url_shape == w.url_shape).expect("同一形态应在全量里");
+            // 分数 / IDF / visits / seats 一律与全量一致（基于全量历史聚合）
+            assert_eq!(w.score, a.score, "score 不受时间筛选影响: {}", w.url_shape);
+            assert_eq!(w.host_idf, a.host_idf, "host_idf 不受时间筛选影响");
+            assert_eq!(w.shape_idf, a.shape_idf, "shape_idf 不受时间筛选影响");
+            assert_eq!(w.visits, a.visits);
+            assert_eq!(w.seats, a.seats);
+        }
+        // 没给时间过滤（i64::MIN）= 全部行
+        assert_eq!(rk.finish_since(None, i64::MIN).len(), all.len());
     }
 }

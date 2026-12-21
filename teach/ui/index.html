@@ -88,6 +88,12 @@
             <option value="health">自检</option>
             <option value="lifecycle">生命周期</option>
           </select>
+          <select id="ev-level" title="按事件等级筛选：告警（严重）/ 异常（非告警的异常类事件）/ 常规（点名、下课、生命周期等）">
+            <option value="">全部等级</option>
+            <option value="high">告警（严重）</option>
+            <option value="medium">异常（关注）</option>
+            <option value="low">常规（信息）</option>
+          </select>
           <select id="ev-hours">
             <option value="1">最近 1 小时</option>
             <option value="24" selected>最近 24 小时</option>
@@ -102,7 +108,7 @@
         <div class="tablewrap">
           <table id="ev-table">
             <thead>
-              <tr><th style="width:150px">时间</th><th style="width:80px">座位</th><th style="width:90px">类别</th><th>摘要</th></tr>
+              <tr><th style="width:150px">时间</th><th style="width:80px">座位</th><th style="width:90px">类别</th><th style="width:76px">等级</th><th>摘要</th></tr>
             </thead>
             <tbody></tbody>
           </table>
@@ -138,6 +144,7 @@
               <h3>域名 / 浏览 IDF 排行</h3>
               <span id="rank-count" class="note"></span>
             </div>
+            <div class="note" id="rank-scope" style="padding:0 10px 6px" title="IDF 的 N / df / 综合分都用全部历史（保留 90 天）计算，不随时间筛选变化；时间下拉只决定排行显示哪些行与下方明细。勾选域名 = 只看该域名明细，并在排行里置顶。">评分按全量历史计算，不随时间筛选变化；时间筛选只决定显示哪些行。勾选域名 → 置顶并在下方只看它。</div>
             <div class="rank-sorts" id="rank-sorts" role="group" aria-label="排行排序（再点一次切换升/降序）">
               <button type="button" class="ghost mini on" data-sort="score" title="按 IDF 综合分排序">IDF 综合分 <i>↓</i></button>
               <button type="button" class="ghost mini" data-sort="visits" title="按访问次数排序">访问次数 <i></i></button>

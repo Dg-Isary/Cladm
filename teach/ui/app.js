@@ -306,6 +306,8 @@ async function toggleBlock() {
 // 事件 / 浏览
 // ---------------------------------------------------------------------------
 
+const EV_LEVEL_TEXT = { high: "告警", medium: "异常", low: "常规" };
+
 async function refreshEvents() {
   try {
     // 先把"库里有多少、窗口内有多少"写出来：
@@ -325,6 +327,7 @@ async function refreshEvents() {
     const rows = await invoke("events", {
       seat: $("ev-seat").value.trim() || null,
       category: $("ev-cat").value || null,
+      level: $("ev-level")?.value || null,
       hours: Number($("ev-hours").value),
       limit: 500,
     });
@@ -335,10 +338,11 @@ async function refreshEvents() {
           <td class="mono">${fmtTime(r.ts)}</td>
           <td>${esc(r.seat)}</td>
           <td>${esc(r.category)}</td>
+          <td><span class="ev-lv ev-lv-${esc(r.level || "low")}">${esc(EV_LEVEL_TEXT[r.level] || r.level || "—")}</span></td>
           <td>${esc(r.summary)}</td>
         </tr>`,
       )
-      .join("") || `<tr><td colspan="4" class="empty">没有匹配的事件</td></tr>`;
+      .join("") || `<tr><td colspan="5" class="empty">没有匹配的事件</td></tr>`;
   } catch (e) {
     toast(`读取事件失败: ${e}`, true);
   }
@@ -377,13 +381,16 @@ function rankEffectiveHosts() {
 }
 
 function rankVisibleRows() {
-  const hosts = rankEffectiveHosts();
-  const filterOn = hosts.length > 0 && !rankState.showAll;
-  const set = filterOn ? new Set(hosts) : null;
-  const rows = filterOn ? rankState.items.filter((it) => set.has(it.host)) : rankState.items.slice();
+  // 勾选域名不再隐藏其它域名（否则勾一个就没法接着勾别的）：
+  // 全部行都保留，已勾选的「上浮置顶」；域名勾选只用来过滤下方明细表。
+  const selected = rankState.selected;
+  const rows = rankState.items.slice();
   const key = rankState.sortKey;
   const dir = rankState.sortDir;
   rows.sort((a, b) => {
+    const sa = selected.has(a.host) ? 0 : 1;
+    const sb = selected.has(b.host) ? 0 : 1;
+    if (sa !== sb) return sa - sb; // 已勾选的置顶（两组内部再按当前排序）
     let d = 0;
     if (key === "host") d = String(a.host || "").localeCompare(String(b.host || ""), "zh-CN");
     else d = (Number(a[key]) || 0) - (Number(b[key]) || 0);
@@ -452,8 +459,8 @@ function renderRankFilter() {
   if (clear) clear.hidden = sel.length === 0;
   const showAll = $("rank-showall");
   if (showAll) {
-    showAll.hidden = sel.length === 0;
-    showAll.textContent = rankState.showAll ? "只看已选域名" : "显示全部域名";
+    // 现在始终显示全部域名（勾选项置顶），不再需要「显示全部域名」切换。
+    showAll.hidden = true;
   }
 }
 
@@ -486,18 +493,16 @@ function renderRank() {
   list.innerHTML = "";
   renderRankSort();
   renderRankFilter();
-  const hosts = rankEffectiveHosts();
-  const filterOn = hosts.length > 0 && !rankState.showAll;
   const count = $("rank-count");
   if (count) {
     count.textContent = rankState.rows.length
-      ? filterOn
-        ? `筛选 ${rankState.rows.length} / 全部 ${rankState.items.length} 条`
+      ? rankState.selected.size
+        ? `已选 ${rankState.selected.size} 个域名（置顶）· 共 ${rankState.rows.length} 条，明细只看已选`
         : `共 ${rankState.rows.length} 条`
       : "";
   }
   if (!rankState.rows.length) {
-    list.innerHTML = `<div class="empty">${rankState.items.length ? "没有匹配已选域名的排行" : "暂无数据"}</div>`;
+    list.innerHTML = `<div class="empty">暂无数据</div>`;
     const more = $("rk-more");
     if (more) more.textContent = "";
     return;
@@ -1190,8 +1195,8 @@ $("tabs").addEventListener("click", (e) => {
     .querySelectorAll(".tab")
     .forEach((s) => s.classList.toggle("active", s.id === `tab-${activeTab}`));
   if (activeTab === "events") refreshEvents();
-  // 自动刷新只刷明细表：排行列表不动（保持滚动位置和已选域名）；点「刷新」才重拉排行
-  if (activeTab === "browse") refreshBrowseDetail();
+  // 切到浏览页时把排行和明细一起加载（以前只刷明细 → 排行一直「暂无数据」直到手动点刷新）
+  if (activeTab === "browse") refreshBrowse();
   if (activeTab === "attendance") {
     // 每次切回上机记录页都重载一次筛选候选：刚点名产生的新座位/新班级/新名单能立刻出现在下拉里
     refreshAttendance(true);
@@ -1278,6 +1283,7 @@ $("set-save")?.addEventListener("click", async () => {
   }
 });
 $("ev-refresh").addEventListener("click", refreshEvents);
+$("ev-level")?.addEventListener("change", refreshEvents);
 $("at-refresh").addEventListener("click", () => refreshAttendance(true));
 $("at-seat").addEventListener("change", () => refreshAttendance());
 $("at-class").addEventListener("change", () => refreshAttendance());
