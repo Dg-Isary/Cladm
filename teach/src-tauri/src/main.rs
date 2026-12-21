@@ -1546,10 +1546,21 @@ fn export_csv(
     class_name: Option<String>,
     category: Option<String>,
     level: Option<String>,
+    hosts: Option<Vec<String>>,
+    keyword: Option<String>,
 ) -> Result<String, String> {
     let from = window_start(hours);
     let (name, body) = match kind.as_str() {
-        "browse" => ("浏览记录", st(state.store.export_browse_csv(from))?),
+        // 浏览导出跟随界面当前筛选：座位 / 多选域名（OR）/ 关键词
+        "browse" => (
+            "浏览记录",
+            st(state.store.export_browse_csv_filtered(
+                from,
+                seat.as_deref(),
+                hosts.as_deref().unwrap_or(&[]),
+                keyword.as_deref(),
+            ))?,
+        ),
         // 事件导出跟随界面当前筛选：座位 / 类别 / 等级
         "events" => (
             "事件日志",

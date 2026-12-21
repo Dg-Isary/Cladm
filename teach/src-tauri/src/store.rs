@@ -595,12 +595,72 @@ impl Store {
     }
 
     /// 导出浏览记录为 CSV（含域名与标题，便于交给政教处）。
+    #[allow(dead_code)] // 旧入口（兼容 / 单测）；界面导出走 export_browse_csv_filtered
     pub fn export_browse_csv(&self, from_ms: i64) -> Result<String> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
             "SELECT ts, seat, host, url, title, browser FROM browse WHERE ts >= ?1 ORDER BY ts",
         )?;
         let rows = stmt.query_map(params![from_ms], |r| {
+            Ok(vec![
+                fmt_ts(r.get::<_, i64>(0)?),
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+            ])
+        })?;
+        let rows: Vec<Vec<String>> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(to_csv(&["时间", "座位", "域名", "链接", "标题", "浏览器"], &rows))
+    }
+
+    /// 导出浏览记录为 CSV，跟随界面当前筛选：座位 / 多选域名（OR）/ 关键词（URL 或标题）。
+    /// 筛选语义与 `query_browse_hosts` 完全一致（只是不分页、按时间正序）。
+    pub fn export_browse_csv_filtered(
+        &self,
+        from_ms: i64,
+        seat: Option<&str>,
+        hosts: &[String],
+        keyword: Option<&str>,
+    ) -> Result<String> {
+        let mut hosts: Vec<String> = hosts
+            .iter()
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty())
+            .collect();
+        hosts.sort();
+        hosts.dedup();
+
+        let conn = self.lock();
+        let mut sql = String::from(
+            "SELECT ts, seat, host, url, title, browser FROM browse
+             WHERE ts >= ?1
+               AND (?2 = '' OR seat = ?2)
+               AND (?3 = '' OR url LIKE '%' || ?3 || '%'
+                            OR IFNULL(title,'') LIKE '%' || ?3 || '%')",
+        );
+        let mut args: Vec<rusqlite::types::Value> = vec![
+            rusqlite::types::Value::Integer(from_ms),
+            rusqlite::types::Value::Text(seat.unwrap_or("").to_string()),
+            rusqlite::types::Value::Text(keyword.unwrap_or("").to_string()),
+        ];
+        if !hosts.is_empty() {
+            sql.push_str(" AND host IN (");
+            for i in 0..hosts.len() {
+                if i > 0 {
+                    sql.push(',');
+                }
+                sql.push('?');
+            }
+            sql.push(')');
+            for h in &hosts {
+                args.push(rusqlite::types::Value::Text(h.clone()));
+            }
+        }
+        sql.push_str(" ORDER BY ts");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args.iter()), |r| {
             Ok(vec![
                 fmt_ts(r.get::<_, i64>(0)?),
                 r.get::<_, String>(1)?,

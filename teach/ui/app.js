@@ -1308,6 +1308,13 @@ async function doExport(kind, hoursId) {
       args.category = $("ev-cat")?.value || null;
       args.level = $("ev-level")?.value || null;
     }
+    // 浏览导出跟随界面当前筛选：座位 / 多选域名（OR）/ 关键词（与明细表相同）
+    if (kind === "browse") {
+      args.seat = $("br-seat")?.value.trim() || null;
+      args.keyword = $("br-kw")?.value.trim() || null;
+      const hosts = rankEffectiveHosts();
+      if (hosts.length) args.hosts = hosts;
+    }
     const path = await invoke("export_csv", args);
     if (!path) {
       toast("已取消导出");
