@@ -360,6 +360,9 @@ async function refreshEvents() {
 
 const RANK_CHUNK = 80;
 const RANK_DEFAULT_DIR = { score: -1, visits: -1, seats: -1, host: 1 };
+// 浏览 IDF 百分比降权系数（与后端 browse_rank::DOWNWEIGHT_FACTOR 一致）：
+// 每点一次 score = base_score × 0.8^clicks。放在这里保证 rankRowHtml 之前已初始化。
+const BROWSE_DOWNWEIGHT_FACTOR = 0.8;
 const rankState = {
   items: [], // 后端返回的全部 BrowseIdfItem
   sortKey: "score",
@@ -1412,8 +1415,6 @@ $("rank-showall")?.addEventListener("click", () => {
 });
 
 // ---- 排行：降权（百分比：每点一次综合分 ×0.8，持久化）与撤销权重修改 ----
-const BROWSE_DOWNWEIGHT_FACTOR = 0.8;
-
 /** 把 base 按点击次数乘系数：score = round3(base × factor^clicks)。 */
 function browseDownweightedScore(base, clicks, factor = BROWSE_DOWNWEIGHT_FACTOR) {
   const n = Math.max(0, Number(clicks) || 0);

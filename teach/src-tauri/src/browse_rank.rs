@@ -39,7 +39,7 @@ pub struct BrowseIdfItem {
     pub shape_idf: f64,
     pub score: f64,
     /// 降权之前的综合分（`score = base_score × DOWNWEIGHT_FACTOR^downweight`；
-    /// 撤销该条目的权重修改 = 恢复成 base_score）。
+    /// 全部降权修改都被撤销（downweight=0）时恢复成 base_score）。
     pub base_score: f64,
     /// 被老师点了几次「降权」（持久化在 browse_weights 表）。
     pub downweight: i64,
