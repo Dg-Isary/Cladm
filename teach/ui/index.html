@@ -388,6 +388,7 @@
           <button type="button" class="ghost mini" data-sec="set-block">游戏拦截</button>
           <button type="button" class="ghost mini" data-sec="set-eclass">极域守护</button>
           <button type="button" class="ghost mini" data-sec="set-net">断网与键盘</button>
+          <button type="button" class="ghost mini" data-sec="set-extguard">扩展守护</button>
           <button type="button" class="ghost mini" data-sec="set-overlay">悬浮条</button>
           <button type="button" class="ghost mini" data-sec="set-appearance">信息条外观</button>
           <button type="button" class="ghost mini" data-sec="set-rollcall">点名</button>
@@ -513,6 +514,20 @@
             <legend>学生端连接</legend>
             <label class="row">教师端地址 <input id="cfg-teacher" placeholder="留空 = 自动发现" /></label>
             <p class="hint">学生端出厂不带规则，也不写死地址。留空时学生端靠 UDP 广播找这台机器；只有广播不通时才需要填，格式为「IP:端口」，端口以本控制台顶部显示的学生端端口为准。</p>
+          </fieldset>
+
+          <fieldset id="set-extguard">
+            <legend>扩展守护（惩罚）</legend>
+            <label class="row"><input type="checkbox" id="cfg-ext-enabled" /> 启用扩展状态惩罚</label>
+            <label class="row">发现扩展被停用/卸载后：
+              <select id="cfg-ext-action">
+                <option value="restart_pc">重启整机（默认）</option>
+                <option value="restart_browser">重启浏览器</option>
+                <option value="warn_only">仅屏幕警告并记事件</option>
+              </select>
+            </label>
+            <label class="row">警告倒计时 <input id="cfg-ext-warn" type="number" min="1" max="300" style="width:90px" /> 秒</label>
+            <p class="hint"><b>默认不启用</b>。启用后学生端直接读 Chrome/Edge 用户配置判断扩展是否启用：浏览器在运行、但当前配置里扩展被停用/卸载 → 全屏警告倒计时 → 按所选动作执行（倒计时内重新启用扩展可取消）。仅屏幕警告模式不重启，只记教师端 Tamper 事件。修改后点「应用并下发」。</p>
           </fieldset>
 
           <fieldset id="set-adguard">

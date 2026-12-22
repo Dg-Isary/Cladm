@@ -60,7 +60,7 @@
 - 机房策略允许装扩展 → 用**方式一**（随安装包自动装好，能拿到标题与 SPA 路由）。
 - 只是临时抽查、或不想维护扩展 → 用**方式二**，一个文件发给学生装一次。
 - **防卸载（受管设备）**：MV3 版通过企业策略 `force_installed` 安装（学生点不了卸载 / 停用），学生端服务每 15 秒看守策略键：被删 / 被改会自动写回，同时给教师端记一条 Tamper 篡改事件。未受管设备上 Chrome 137+ / Edge 会停用自托管 `force_installed` 的非商店扩展，只能开发者模式手动加载（会有浏览器的开发者模式提示，无法官方关闭）。
-- **扩展被停用/卸载的发现**：学生端 `extguard` **直接读** Chrome/Edge 各配置的 `Secure Preferences` / `Preferences` 里的 `extensions.settings.<ID>.state` / `disable_reasons`，不是靠心跳判断（`GET /cladm/ext-config` 心跳只在配置里完全找不到本扩展时作兜底）。浏览器在跑、但当前配置里扩展已被停用/卸载 → 屏幕 10 秒全屏警告（重新启用可取消）→ **重启整机**，并给教师端记一条 Tamper。
+- **扩展被停用/卸载的发现与惩罚**：学生端 `extguard` **直接读** Chrome/Edge 各配置的 `Secure Preferences` / `Preferences` 里的 `extensions.settings.<ID>.state` / `disable_reasons`，不是靠心跳判断（`GET /cladm/ext-config` 心跳只在配置里完全找不到本扩展时作兜底）。**是否惩罚 / 惩罚动作 / 警告秒数由教师端策略「策略 → 扩展守护」下发（`AgentConfig.ext_penalty`），默认不启用**；启用后可选「重启整机（默认）/ 重启浏览器 / 仅屏幕警告并记事件」，全屏警告倒计时内扩展恢复、策略关闭/改动或进入下课流程会取消，并给教师端记一条 Tamper。
 - **注意**：油猴版（方式二）没有这层保护，依赖 Tampermonkey 本身；彻底兜底（服务端直读浏览器 History 库）尚未接入。
 
 ## 图标

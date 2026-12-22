@@ -17,10 +17,13 @@
 //! 另外还看守**扩展是否被停用/卸载**：直接读 Chrome/Edge 各配置的 Secure Preferences / Preferences
 //! （`extstate`，`extensions.settings.<id>.state` / `disable_reasons`）。若 Chrome/Edge 正在运行、
 //! 但当前运行的浏览器配置文件里没有任何一个启用本扩展（或扩展被卸载/配置里查不到且心跳也断了）
-//! → 判定扩展被停用/卸载 → 屏幕全屏警告 10 秒（倒计时内重新启用可取消）→ **重启整机**
-//! （`set_stop_all` + `power_action(true, 0)`），同时给教师端记一条 `Tamper`
-//! （「浏览器扩展被停用或卸载，已自动重启电脑」）。
-//! 每次失联只触发一次重启；浏览器重启/扩展重新启用后恢复判定。
+//! → 判定扩展被停用/卸载。
+//!
+//! **是否惩罚、惩罚动作、警告秒数都由教师端策略下发**（`AgentConfig.ext_penalty`，
+//! 策略页「扩展守护」）：`enabled` 默认 **false**（不处理、不记事件）；开启后可选择
+//! `restart_pc`（警告后重启整机，默认）、`restart_browser`（警告后重启浏览器）、
+//! `warn_only`（仅屏幕警告并记 Tamper）。倒计时内扩展重新启用、策略被关闭/改动、
+//! 或进入下课/停止流程都会取消。每次失联只执行一次，直到扩展恢复启用。
 //! 心跳（扩展 GET /cladm/ext-config）只作为配置里完全看不到本扩展时的兜底，不再是主要依据。
 
 use std::sync::atomic::Ordering;
@@ -40,9 +43,6 @@ const EXT_STALE_MS: i64 = 90_000;
 /// 看到浏览器进程后先给这么久再判定（现在直接读浏览器配置，不再等第一次心跳；
 /// 30 秒只用来避开浏览器刚启动、配置尚未落稳的瞬间）。
 const EXT_START_GRACE_MS: u64 = 30_000;
-/// 判定扩展被停用/卸载后，屏幕全屏警告的倒计时秒数（复用下课窗；结束后重启整机）。
-const EXT_RESTART_WARN_SECS: u32 = 10;
-
 /// 纯判定：浏览器已连续运行 `run_ms` 毫秒，扩展最后一次心跳距现在 `age_ms`（None=本进程启动后从未见过）
 /// → 是否判定「浏览器在跑但扩展失联」。
 ///
@@ -221,16 +221,19 @@ pub fn run(hub: Arc<Hub>) {
                 last_rearm_err = err;
             }
         }
-        // ---- 扩展存活：直接读浏览器配置（Chrome/Edge 的 Secure Preferences / Preferences） ----
+        // ---- 扩展状态检查：直接读浏览器配置；是否惩罚 / 动作 / 警告秒数由教师端下发（默认不启用） ----
         // 读 extensions.settings.<id>.state：1=启用，0=停用；disable_reasons 非 0 也算停用。
-        // 浏览器在运行、却没有任何一个配置启用本扩展 → 判定被停用/卸载 → 10 秒全屏警告 → 重启浏览器 → 记 Tamper。
+        // 浏览器在运行、却没有任何一个正在运行的浏览器配置启用本扩展 → 判定被停用/卸载。
+        // 惩罚策略来自 hub.config().ext_penalty：enabled=false（默认）时什么都不做、也不记事件。
         // 心跳（扩展 GET /cladm/ext-config）只作兜底：配置里完全看不到这个扩展时，心跳新鲜仍算活着。
         {
             let chrome_on = cladm_win::process::is_running("chrome.exe");
             let edge_on = cladm_win::process::is_running("msedge.exe");
             let running = chrome_on || edge_on;
-            if !running {
+            let pen = hub.config().ext_penalty;
+            if !running || !pen.enabled {
                 browser_since = None;
+                ext_lost_reported = false;
             } else {
                 let since = *browser_since.get_or_insert_with(std::time::Instant::now);
                 let now = SystemTime::now()
@@ -259,9 +262,12 @@ pub fn run(hub: Arc<Hub>) {
                     since.elapsed().as_millis() as u64 >= EXT_START_GRACE_MS && !healthy;
                 if healthy && last_hb_log.elapsed() >= Duration::from_secs(300) {
                     tracing::info!(
-                        "扩展状态正常（直接读浏览器配置）：{}；心跳最近 {} 秒前",
+                        "扩展状态正常（直接读浏览器配置）：{}；心跳最近 {} 秒前；惩罚策略：enabled={} action={:?} warn={}s",
                         state.describe(),
-                        age.map(|a| a / 1000).unwrap_or(-1)
+                        age.map(|a| a / 1000).unwrap_or(-1),
+                        pen.enabled,
+                        pen.action,
+                        pen.warn_secs
                     );
                     last_hb_log = std::time::Instant::now();
                 }
@@ -280,19 +286,29 @@ pub fn run(hub: Arc<Hub>) {
                             state.describe()
                         )
                     };
-                    // 屏幕警告（复用下课全屏倒计时窗）：给出 10 秒倒计时再重启整机（不是只重启浏览器）。
+                    let warn_secs = pen.warn_secs.clamp(1, 300);
+                    let (kind, tail) = match pen.action {
+                        cladm_proto::ExtPenaltyAction::RestartPc => (
+                            "extlost",
+                            format!("将在 {warn_secs} 秒后自动重启电脑（恢复扩展可取消）"),
+                        ),
+                        cladm_proto::ExtPenaltyAction::RestartBrowser => (
+                            "extlost_browser",
+                            format!("将在 {warn_secs} 秒后自动重启浏览器（恢复扩展可取消）"),
+                        ),
+                        cladm_proto::ExtPenaltyAction::WarnOnly => (
+                            "extlost_warn",
+                            format!("仅屏幕警告 {warn_secs} 秒并记事件，不会自动重启（恢复扩展可取消）"),
+                        ),
+                    };
                     let warn_reason = format!(
-                        "{why}——检测到浏览器扩展被停用或卸载，将在 {EXT_RESTART_WARN_SECS} 秒后自动重启电脑（恢复扩展可取消）"
+                        "{why}——检测到浏览器扩展被停用或卸载，{tail}（教师端策略）"
                     );
                     tracing::warn!("扩展存活：{warn_reason}");
-                    crate::ipc::push_reboot_warning(
-                        "extlost",
-                        EXT_RESTART_WARN_SECS,
-                        &warn_reason,
-                    );
-                    // 倒计时内：浏览器配置重新显示启用 / 服务停止 / 进入下课流程 → 取消重启电脑。
-                    let deadline = std::time::Instant::now()
-                        + Duration::from_secs(EXT_RESTART_WARN_SECS as u64);
+                    crate::ipc::push_reboot_warning(kind, warn_secs, &warn_reason);
+                    // 倒计时内：浏览器配置重新显示启用 / 策略被关闭或改动 / 进入下课流程 → 取消。
+                    let deadline =
+                        std::time::Instant::now() + Duration::from_secs(warn_secs as u64);
                     let mut recovered = false;
                     let mut aborted = false;
                     while std::time::Instant::now() < deadline {
@@ -301,6 +317,11 @@ pub fn run(hub: Arc<Hub>) {
                             || cladm_win::sys::stop_all_requested(&hub.paths.root)
                             || cladm_win::sys::kill_switch_present()
                         {
+                            aborted = true;
+                            break;
+                        }
+                        let cur = hub.config().ext_penalty;
+                        if !cur.enabled || cur.action != pen.action {
                             aborted = true;
                             break;
                         }
@@ -314,41 +335,74 @@ pub fn run(hub: Arc<Hub>) {
                     }
                     if recovered {
                         crate::ipc::push_reboot_warning_cancel();
-                        tracing::info!("扩展状态在重启倒计时内恢复（配置显示已启用），取消重启电脑");
+                        tracing::info!("扩展状态在警告倒计时内恢复（配置显示已启用），取消扩展惩罚");
                         ext_lost_reported = false;
                         browser_since = None;
                     } else if aborted {
                         crate::ipc::push_reboot_warning_cancel();
-                        tracing::info!("扩展重启倒计时内服务停止/进入下课流程，取消本次重启电脑");
-                        // 不计入「已处理」：若只是老师取消了下课/停止流程（stop_all 清掉后）扩展仍失联，
-                        // 下一轮还能重新警告/重启。
+                        tracing::info!("扩展警告倒计时内策略被关闭/改动或进入下课流程，取消本次扩展惩罚");
                         ext_lost_reported = false;
                         browser_since = None;
                     } else {
-                        // 用户的预期：扩展被停用/卸载 → **重启整机**（不是只重启浏览器）。
-                        // 先记 Tamper（spool 先落盘），再写 stop_all 防其它监控抢动作，最后发起系统重启；
-                        // 警告窗保持显示（和断网重启一致），不调 cancel。
-                        let summary = format!(
-                            "{why}——可能被停用、移除或扩展后台卡死；警告 {EXT_RESTART_WARN_SECS} 秒后已自动重启电脑"
-                        );
-                        tracing::warn!("扩展存活：{summary}");
-                        hub.record(Event::Tamper {
-                            what: "浏览器扩展被停用或卸载，已自动重启电脑".to_string(),
-                            detail: summary,
-                        });
-                        let _ = cladm_win::sys::set_stop_all(&hub.paths.root, true);
-                        match cladm_win::sys::power_action(true, 0) {
-                            Ok(what) => {
-                                // 重启流程已发起：不再重复触发；等系统重启。
-                                tracing::warn!("扩展存活：已发起重启电脑（{what}）");
-                                ext_lost_reported = true;
-                                browser_since = None;
+                        match pen.action {
+                            cladm_proto::ExtPenaltyAction::RestartPc => {
+                                // 先记 Tamper（spool 先落盘），再写 stop_all 防其它监控抢动作，最后发起系统重启；
+                                // 警告窗保持显示（和断网重启一致），不调 cancel。
+                                let summary = format!(
+                                    "{why}——可能被停用、移除或扩展后台卡死；警告 {warn_secs} 秒后已自动重启电脑"
+                                );
+                                tracing::warn!("扩展存活：{summary}");
+                                hub.record(Event::Tamper {
+                                    what: "浏览器扩展被停用或卸载，已自动重启电脑".to_string(),
+                                    detail: summary,
+                                });
+                                let _ = cladm_win::sys::set_stop_all(&hub.paths.root, true);
+                                match cladm_win::sys::power_action(true, 0) {
+                                    Ok(what) => {
+                                        tracing::warn!("扩展存活：已发起重启电脑（{what}）");
+                                        ext_lost_reported = true;
+                                        browser_since = None;
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!("扩展存活：自动重启电脑失败: {e}");
+                                        ext_lost_reported = false;
+                                        browser_since = None;
+                                    }
+                                }
                             }
-                            Err(e) => {
-                                // 发起失败（权限/系统拒绝）：允许下一轮（重新给 30s 宽限）再试一次。
-                                tracing::warn!("扩展存活：自动重启电脑失败: {e}");
-                                ext_lost_reported = false;
+                            cladm_proto::ExtPenaltyAction::RestartBrowser => {
+                                let rep = restart_browsers();
+                                crate::ipc::push_reboot_warning_cancel();
                                 browser_since = None;
+                                ext_lost_reported = true;
+                                let summary = format!(
+                                    "{why}——警告 {warn_secs} 秒后已自动重启浏览器：结束 [{}]，重新打开 [{}]{}",
+                                    rep.killed.join("、"),
+                                    rep.relaunched.join("、"),
+                                    if rep.errors.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!("；问题：{}", rep.errors.join("；"))
+                                    },
+                                );
+                                tracing::warn!("扩展存活：{summary}");
+                                hub.record(Event::Tamper {
+                                    what: "浏览器扩展被停用或卸载，已自动重启浏览器".to_string(),
+                                    detail: summary,
+                                });
+                            }
+                            cladm_proto::ExtPenaltyAction::WarnOnly => {
+                                crate::ipc::push_reboot_warning_cancel();
+                                browser_since = None;
+                                ext_lost_reported = true;
+                                let summary = format!(
+                                    "{why}——仅屏幕警告 {warn_secs} 秒并记事件，未执行重启/关机"
+                                );
+                                tracing::warn!("扩展存活：{summary}");
+                                hub.record(Event::Tamper {
+                                    what: "浏览器扩展被停用或卸载（仅警告）".to_string(),
+                                    detail: summary,
+                                });
                             }
                         }
                     }

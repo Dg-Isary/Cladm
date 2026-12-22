@@ -994,6 +994,9 @@ $("cfg-block-exes").value = (c.block?.exes ?? []).join("\n");
     $("cfg-net-action").value = c.net?.action ?? "restart";
     $("cfg-net-after").value = Math.round((c.net?.restart_after_ms ?? 45000) / 1000);
     $("cfg-key-stuck").value = c.key?.stuck_ms ?? 3000;
+    $("cfg-ext-enabled").checked = !!c.ext_penalty?.enabled;
+    $("cfg-ext-action").value = c.ext_penalty?.action ?? "restart_pc";
+    $("cfg-ext-warn").value = c.ext_penalty?.warn_secs ?? 10;
 
     $("cfg-ov-hint").value = c.overlay?.hint ?? "";
     $("cfg-name-ttl").value = c.name_ttl_hours ?? 12;
@@ -1039,6 +1042,11 @@ c.block.exes = lines("cfg-block-exes");
   c.net.action = $("cfg-net-action").value;
   c.net.restart_after_ms = Math.max(20, Number($("cfg-net-after").value) || 45) * 1000;
   c.key.stuck_ms = Math.max(500, Number($("cfg-key-stuck").value) || 3000);
+  c.ext_penalty = {
+    enabled: !!$("cfg-ext-enabled").checked,
+    action: $("cfg-ext-action").value || "restart_pc",
+    warn_secs: Math.min(300, Math.max(1, Number($("cfg-ext-warn").value) || 10)),
+  };
 
   c.overlay.hint = $("cfg-ov-hint").value.trim();
   c.name_ttl_hours = Math.max(0, Number($("cfg-name-ttl").value) || 0);

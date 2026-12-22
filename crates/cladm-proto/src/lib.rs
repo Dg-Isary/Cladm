@@ -1045,6 +1045,55 @@ fn valid_hex_color(s: &str) -> bool {
     }
 }
 
+/// 扩展被停用/卸载时的惩罚动作（教师端下发）。
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtPenaltyAction {
+    /// 警告倒计时结束后重启整机（默认动作）
+    #[default]
+    RestartPc,
+    /// 只重启被检测到扩展不可用的那个浏览器（Chrome / Edge）
+    RestartBrowser,
+    /// 仅全屏警告并记录 Tamper，不执行重启/关机等惩罚
+    WarnOnly,
+}
+
+/// 扩展状态惩罚配置：**默认不启用**；由教师端策略页开启并下发。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ExtPenaltyPolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub action: ExtPenaltyAction,
+    /// 屏幕警告倒计时秒数（1..=300；0 按默认 10 处理）
+    #[serde(default = "default_ext_penalty_warn_secs")]
+    pub warn_secs: u32,
+}
+
+fn default_ext_penalty_warn_secs() -> u32 {
+    10
+}
+
+impl Default for ExtPenaltyPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            action: ExtPenaltyAction::RestartPc,
+            warn_secs: default_ext_penalty_warn_secs(),
+        }
+    }
+}
+
+impl ExtPenaltyPolicy {
+    pub fn normalized(mut self) -> Self {
+        if self.warn_secs == 0 {
+            self.warn_secs = default_ext_penalty_warn_secs();
+        }
+        self.warn_secs = self.warn_secs.clamp(1, 300);
+        self
+    }
+}
+
 /// 教师端下发给学生端的完整策略集合。
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct AgentConfig {
@@ -1080,6 +1129,9 @@ pub struct AgentConfig {
     /// 只有超过这个时长才断（"保持到下次上机，超时后才断"）。
     #[serde(default = "default_name_ttl_hours")]
     pub name_ttl_hours: u32,
+    /// 扩展状态惩罚（默认不启用；教师端「策略 → 扩展守护」开启后下发）。
+    #[serde(default)]
+    pub ext_penalty: ExtPenaltyPolicy,
 }
 
 /// 默认保留 12 小时：够撑完一天的上机，又能在第二天上课前自动断开。
@@ -1105,6 +1157,7 @@ impl Default for AgentConfig {
             teacher_addr: None,
             seat_id_override: None,
             name_ttl_hours: default_name_ttl_hours(),
+            ext_penalty: ExtPenaltyPolicy::default(),
         }
     }
 }
@@ -1139,6 +1192,7 @@ impl AgentConfig {
         if self.key.stuck_ms == 0 {
             self.key.stuck_ms = 3000;
         }
+        self.ext_penalty = self.ext_penalty.normalized();
         // 外观：颜色不合法就退回该条的默认色（避免把乱码写进 CSS）
         if !valid_hex_color(&self.appearance.taskbar.color) {
             self.appearance.taskbar.color = "#ffffff".into();
@@ -1974,5 +2028,44 @@ mod tests {
         let s = serde_json::to_string(&m).unwrap();
         assert!(s.contains("\"kind\":\"command\""));
         assert!(s.contains("\"type\":\"lock_screen\""));
+    }
+
+    #[test]
+    fn ext_penalty_defaults_disabled_and_normalizes() {
+        let cfg = AgentConfig::default();
+        assert!(!cfg.ext_penalty.enabled, "扩展状态惩罚默认不启用");
+        assert_eq!(cfg.ext_penalty.action, ExtPenaltyAction::RestartPc);
+        assert_eq!(cfg.ext_penalty.warn_secs, 10);
+        // 老策略 JSON 没有 ext_penalty → 默认不启用
+        let old: AgentConfig = serde_json::from_str("{}").unwrap();
+        assert!(!old.ext_penalty.enabled);
+        // 秒数收敛：0→10，超上限→300
+        let p = ExtPenaltyPolicy {
+            enabled: true,
+            action: ExtPenaltyAction::RestartBrowser,
+            warn_secs: 0,
+        }
+        .normalized();
+        assert_eq!(p.warn_secs, 10);
+        let p = ExtPenaltyPolicy {
+            enabled: true,
+            action: ExtPenaltyAction::WarnOnly,
+            warn_secs: 999,
+        }
+        .normalized();
+        assert_eq!(p.warn_secs, 300);
+        // 序列化动作名给教师端 UI：snake_case
+        assert_eq!(
+            serde_json::to_value(ExtPenaltyAction::WarnOnly).unwrap(),
+            "warn_only"
+        );
+        // 下发/解析 roundtrip：教师端改的 enabled/action/warn_secs 原样到学生端
+        let saved = ExtPenaltyPolicy {
+            enabled: true,
+            action: ExtPenaltyAction::WarnOnly,
+            warn_secs: 20,
+        };
+        let back: ExtPenaltyPolicy = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        assert_eq!(back, saved);
     }
 }
