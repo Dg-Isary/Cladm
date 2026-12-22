@@ -63,7 +63,7 @@ function start(info) {
   const seconds = Math.max(0, Number(info.seconds ?? 0));
   const mode = info.mode ?? "shutdown";
   // kind：空/dismissal = 下课关机/重启；netdown = 断网超时重启警告；uninstall = 卸载学生端重启警告；
-  // extlost = 扩展被卸载/停用无心跳 → 重启浏览器警告。共用这一个全屏倒计时窗，只是文案不同。
+  // extlost = 扩展被停用/卸载 → 重启整机警告。共用这一个全屏倒计时窗，只是文案不同。
   const kind = info.kind || "dismissal";
   const warn = kind === "netdown" || kind === "uninstall" || kind === "extlost";
 
@@ -83,9 +83,9 @@ function start(info) {
     nearTip = "请立即保存正在编辑的内容，本机即将重启";
   } else if (kind === "extlost") {
     el.badge.textContent = "扩展";
-    el.title.textContent = "扩展未响应";
-    el.tip.textContent = "检测到浏览器扩展被停用或卸载，倒计时结束后将自动重启浏览器";
-    nearTip = "请立即保存正在编辑的内容，浏览器即将重启";
+    el.title.textContent = "扩展已停用或卸载";
+    el.tip.textContent = "检测到浏览器扩展被停用或卸载，倒计时结束后将自动重启本机；重新启用扩展可取消";
+    nearTip = "请立即保存正在编辑的内容，本机即将重启";
   } else {
     el.badge.textContent = modeLabel(mode);
     el.title.textContent = "下课了";
@@ -116,13 +116,13 @@ function cancel() {
       : kind === "uninstall"
         ? "卸载已取消"
         : kind === "extlost"
-          ? "已取消重启浏览器"
+          ? "已取消重启本机"
           : "下课已取消";
   el.tip.textContent =
     kind === "netdown"
       ? "网络已恢复，无需重启"
       : kind === "extlost"
-        ? "扩展心跳已恢复"
+        ? "浏览器扩展已恢复启用"
         : kind === "dismissal"
           ? "老师已取消本次下课"
           : "";
