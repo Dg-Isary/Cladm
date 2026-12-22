@@ -437,7 +437,7 @@ fn top_browse_idf(
     serde_json::to_value(items).map_err(|e| e.to_string())
 }
 
-/// 浏览排行「降权」：每点一次综合分 −0.5（持久化；可多次点）。返回累计次数。
+/// 浏览排行「降权」：每点一次综合分 ×0.8（百分比降权，持久化；可多次点）。返回累计次数与系数。
 #[tauri::command]
 fn browse_downweight(state: tauri::State<'_, AppState>, shape: String) -> Result<Value, String> {
     if shape.trim().is_empty() {
@@ -450,11 +450,24 @@ fn browse_downweight(state: tauri::State<'_, AppState>, shape: String) -> Result
     Ok(serde_json::json!({
         "shape": shape,
         "clicks": clicks,
-        "step": browse_rank::DOWNWEIGHT_STEP,
+        "factor": browse_rank::DOWNWEIGHT_FACTOR,
     }))
 }
 
-/// 重置全部浏览排行降权权重（恢复原始综合分）。
+/// 撤销最近一次「降权」修改（LIFO；恢复上一个点击数，不丢其它权重）。没有可撤销项时 `undone:false`。
+#[tauri::command]
+fn browse_undo_downweight(state: tauri::State<'_, AppState>) -> Result<Value, String> {
+    match st(state.store.undo_browse_downweight())? {
+        Some((shape, clicks)) => Ok(serde_json::json!({
+            "undone": true,
+            "shape": shape,
+            "clicks": clicks,
+        })),
+        None => Ok(serde_json::json!({ "undone": false })),
+    }
+}
+
+/// 重置全部浏览排行权重（会丢失所有降权修改，设置页里的危险操作；恢复原始综合分并清空撤销历史）。
 #[tauri::command]
 fn browse_reset_downweights(state: tauri::State<'_, AppState>) -> Result<Value, String> {
     let cleared = st(state.store.reset_browse_downweights())?;
@@ -2301,6 +2314,7 @@ fn main() {
             top_hosts,
             top_browse_idf,
             browse_downweight,
+            browse_undo_downweight,
             browse_reset_downweights,
             get_adguard,
             save_adguard,

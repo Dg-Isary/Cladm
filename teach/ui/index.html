@@ -144,7 +144,7 @@
             <div class="rank-head">
               <h3>域名 / 浏览 IDF 排行</h3>
               <span id="rank-count" class="note"></span>
-              <button type="button" id="rank-reset-weights" class="ghost mini" title="清除全部降权标记：所有形态的分数恢复原始值">重置权重</button>
+              <button type="button" id="rank-undo-weight" class="ghost mini" title="撤销最近一次降权修改（恢复上一次的分数；可连续点，不会丢失其它权重修改）">撤销权重修改</button>
             </div>
             <div class="note" id="rank-scope" style="padding:0 10px 6px" title="IDF 的 N / df / 综合分都用全部历史（保留 90 天）计算，不随时间筛选变化；时间下拉只决定排行显示哪些行与下方明细。勾选域名 = 只看该域名明细，并在排行里置顶。">评分按全量历史计算，不随时间筛选变化；时间筛选只决定显示哪些行。勾选域名 → 置顶并在下方只看它。</div>
             <div class="rank-sorts" id="rank-sorts" role="group" aria-label="排行排序（再点一次切换升/降序）">
@@ -393,6 +393,7 @@
           <button type="button" class="ghost mini" data-sec="set-rollcall">点名</button>
           <button type="button" class="ghost mini" data-sec="set-netbind">本机网络</button>
           <button type="button" class="ghost mini" data-sec="set-adguard">AdGuard DNS</button>
+          <button type="button" class="ghost mini" data-sec="set-rank-weights">浏览 IDF 权重</button>
           <button type="button" class="ghost mini" data-sec="set-teacher">学生端连接</button>
           <span class="grow"></span>
           <button type="button" id="cfg-save-top" class="primary">应用并下发</button>
@@ -529,6 +530,16 @@
               <span id="ag-note" class="hint"></span>
             </div>
             <p class="hint">独立于浏览器扩展：直接读 AdGuard Home 的查询日志（GET /control/querylog，Basic Auth）。只支持 http:// 地址（管理界面默认端口 3000）；账号/密码只保存在本机 teacher-settings.json。保存后到顶部「DNS 审计」页点「从 AdGuard 同步」。</p>
+          </fieldset>
+
+          <fieldset id="set-rank-weights">
+            <legend>浏览 IDF 排行权重</legend>
+            <p class="hint">在「浏览」页的 IDF 排行里点「降权 ×0.8」会保存一条降权权重（每点一次综合分 ×0.8，可连续点，×0.8ⁿ）。排行上方的「撤销权重修改」只撤销最近一次降权，其它权重不丢，可连续撤销。</p>
+            <div class="actions">
+              <button id="rank-reset-weights" type="button" class="ghost">重置权重（清空全部降权修改）</button>
+              <span id="rank-reset-note" class="hint"></span>
+            </div>
+            <p class="hint"><b>注意</b>：重置会<b>丢失全部已设置的权重修改且无法撤销</b>，需要再点一次确认；只影响本机教师端的排行打分，不改动浏览记录。</p>
           </fieldset>
 
           <div class="actions">

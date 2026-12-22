@@ -38,8 +38,8 @@ pub struct BrowseIdfItem {
     pub host_idf: f64,
     pub shape_idf: f64,
     pub score: f64,
-    /// 降权之前的综合分（`score = max(0, base_score - DOWNWEIGHT_STEP × downweight)`；
-    /// 重置权重 = 恢复成 base_score）。
+    /// 降权之前的综合分（`score = base_score × DOWNWEIGHT_FACTOR^downweight`；
+    /// 撤销该条目的权重修改 = 恢复成 base_score）。
     pub base_score: f64,
     /// 被老师点了几次「降权」（持久化在 browse_weights 表）。
     pub downweight: i64,
@@ -47,8 +47,8 @@ pub struct BrowseIdfItem {
     pub reasons: Vec<String>,
 }
 
-/// 每点一次「降权」，综合分降低多少（可多次点，累积）。
-pub const DOWNWEIGHT_STEP: f64 = 0.5;
+/// 每点一次「降权」，综合分乘以多少（百分比降权，可多次点，累积 ×0.8^n）。
+pub const DOWNWEIGHT_FACTOR: f64 = 0.8;
 
 // ---------------------------------------------------------------------------
 // IDF 数学
@@ -527,7 +527,7 @@ impl Ranker {
         items
     }
 
-    /// 把持久化的「降权」应用到排行：`score = max(0, base_score − 0.5×clicks)`，
+    /// 把持久化的「降权」应用到排行：`score = round3(base_score × 0.8^clicks)`，
     /// 并给条目加上 `downweighted` 标签；有变化就重新按新分数排序（同一形态的 IDF 不变）。
     pub fn apply_downweights(
         items: &mut Vec<BrowseIdfItem>,
@@ -538,7 +538,7 @@ impl Ranker {
             let clicks = weights.get(&it.url_shape).copied().unwrap_or(0).max(0);
             it.downweight = clicks;
             if clicks > 0 {
-                it.score = round3((it.base_score - DOWNWEIGHT_STEP * clicks as f64).max(0.0));
+                it.score = round3(it.base_score * DOWNWEIGHT_FACTOR.powi(clicks.min(300) as i32));
                 if !it.reasons.iter().any(|r| r == "downweighted") {
                     it.reasons.push("downweighted".to_string());
                 }
@@ -947,7 +947,9 @@ mod tests {
         let got = items.iter().find(|i| i.url_shape == top_shape).unwrap();
         assert_eq!(got.downweight, 2);
         assert_eq!(got.base_score, top_base, "base_score 不变");
-        assert!((got.score - (top_base - 1.0).max(0.0)).abs() < 1e-9);
+        let expect = (top_base * 0.64 * 1000.0).round() / 1000.0;
+        assert!((got.score - expect).abs() < 1e-9, "降权 2 次应为 base × 0.8² = {expect}, got {}", got.score);
+        assert!(got.score > 0.0, "百分比降权不会变成负数");
         assert!(got.reasons.iter().any(|x| x == "downweighted"));
         assert_eq!(items.last().unwrap().url_shape, top_shape, "降权后掉到后面");
         // 重置（空权重）恢复 base

@@ -424,11 +424,11 @@ function rankRowHtml(it) {
   return `<div class="rk-row${sel}" data-host="${esc(host)}">
     <label class="rk-check" title="勾选这个域名筛选（可多选）"><input type="checkbox" class="rk-ck" data-host="${esc(host)}"${checked} /></label>
     <div class="rk-main">
-      <div class="rk-line1"><span class="rk-host" title="${esc(host)}">${esc(host)}</span><span class="rk-score" title="IDF 综合分（越高越值得看；每次降权 −0.5）">${Number(it.score || 0).toFixed(2)}</span>
-        <button type="button" class="ghost mini rk-down" data-down="${esc(it.url_shape || "")}" title="降权：每点一次综合分 −0.5（只影响本机排行；可多次点，越点越低）">降权 −0.5</button>
+      <div class="rk-line1"><span class="rk-host" title="${esc(host)}">${esc(host)}</span><span class="rk-score" title="IDF 综合分（越高越值得看；每次降权 ×0.8）">${Number(it.score || 0).toFixed(2)}</span>
+        <button type="button" class="ghost mini rk-down" data-down="${esc(it.url_shape || "")}" title="降权：每点一次综合分 ×0.8（百分比降权，只影响本机排行；可多次点，越点越低）">降权 ×0.8</button>
         ${
           Number(it.downweight) > 0
-            ? `<span class="rk-dn" title="已降权 ${Number(it.downweight)} 次，共 −${(Number(it.downweight) * 0.5).toFixed(1)} 分">已降 ${Number(it.downweight)} 次</span>`
+            ? `<span class="rk-dn" title="已降权 ${Number(it.downweight)} 次：综合分 ×0.8 的 ${Number(it.downweight)} 次方">已降 ${Number(it.downweight)} 次（×${Math.pow(BROWSE_DOWNWEIGHT_FACTOR, Number(it.downweight)).toFixed(2)}）</span>`
             : ""
         }
       </div>
@@ -1411,7 +1411,25 @@ $("rank-showall")?.addEventListener("click", () => {
   renderRank();
 });
 
-// ---- 排行：降权（每点一次综合分 −0.5，持久化）与重置权重 ----
+// ---- 排行：降权（百分比：每点一次综合分 ×0.8，持久化）与撤销权重修改 ----
+const BROWSE_DOWNWEIGHT_FACTOR = 0.8;
+
+/** 把 base 按点击次数乘系数：score = round3(base × factor^clicks)。 */
+function browseDownweightedScore(base, clicks, factor = BROWSE_DOWNWEIGHT_FACTOR) {
+  const n = Math.max(0, Number(clicks) || 0);
+  return Math.round(Number(base || 0) * Math.pow(Number(factor) || BROWSE_DOWNWEIGHT_FACTOR, n) * 1000) / 1000;
+}
+
+/** 重排后尽量保持滚动位置与已展开的行数。 */
+function rerenderRankKeepScroll() {
+  const list = $("rank-list");
+  const top = list ? list.scrollTop : 0;
+  const prevRendered = rankState.rendered;
+  renderRank();
+  while (rankState.rendered < prevRendered && rankState.rendered < rankState.rows.length) pumpRankRows();
+  if (list) list.scrollTop = top;
+}
+
 $("rank-list")?.addEventListener("click", async (e) => {
   const btn = e.target.closest("button[data-down]");
   if (!btn) return;
@@ -1420,30 +1438,71 @@ $("rank-list")?.addEventListener("click", async (e) => {
   try {
     const r = await invoke("browse_downweight", { shape });
     const it = rankState.items.find((x) => String(x.url_shape || "") === shape);
+    const factor = Number(r.factor) || BROWSE_DOWNWEIGHT_FACTOR;
     if (it) {
       it.downweight = Number(r.clicks) || (Number(it.downweight) || 0) + 1;
       const base = Number(it.base_score ?? it.score ?? 0);
       it.base_score = base;
-      it.score = Math.max(0, Math.round((base - 0.5 * it.downweight) * 1000) / 1000);
+      it.score = browseDownweightedScore(base, it.downweight, factor);
       if (!Array.isArray(it.reasons)) it.reasons = [];
       if (!it.reasons.includes("downweighted")) it.reasons.push("downweighted");
     }
-    // 重排后尽量保持滚动位置与已展开的行数
-    const list = $("rank-list");
-    const top = list ? list.scrollTop : 0;
-    const prevRendered = rankState.rendered;
-    renderRank();
-    while (rankState.rendered < prevRendered && rankState.rendered < rankState.rows.length) pumpRankRows();
-    if (list) list.scrollTop = top;
+    rerenderRankKeepScroll();
     if (it) {
-      toast(`已降权：${it.host}（已降 ${it.downweight} 次，−${(it.downweight * 0.5).toFixed(1)} 分）`);
+      toast(`已降权：${it.host}（已降 ${it.downweight} 次，综合分 ×${Math.pow(factor, it.downweight).toFixed(2)}）`);
     }
   } catch (err) {
     toast(`降权失败: ${err}`, true);
   }
 });
 
+// 撤销权重修改：LIFO 撤销最近一次降权（不丢其它权重；可连续点，后端有历史栈）。
+$("rank-undo-weight")?.addEventListener("click", async () => {
+  try {
+    const r = await invoke("browse_undo_downweight");
+    if (!r?.undone) {
+      toast("没有可撤销的权重修改");
+      return;
+    }
+    const shape = String(r.shape || "");
+    const clicks = Math.max(0, Number(r.clicks) || 0);
+    const it = rankState.items.find((x) => String(x.url_shape || "") === shape);
+    if (it) {
+      it.downweight = clicks;
+      const base = Number(it.base_score ?? it.score ?? 0);
+      it.base_score = base;
+      it.score = browseDownweightedScore(base, clicks);
+      if (!Array.isArray(it.reasons)) it.reasons = [];
+      if (clicks <= 0) it.reasons = it.reasons.filter((x) => x !== "downweighted");
+      else if (!it.reasons.includes("downweighted")) it.reasons.push("downweighted");
+    }
+    rerenderRankKeepScroll();
+    toast(`已撤销权重修改：${it ? it.host : shape}（${clicks > 0 ? `剩 ${clicks} 次降权` : "已恢复原始分数"}）`);
+  } catch (err) {
+    toast(`撤销权重修改失败: ${err}`, true);
+  }
+});
+
+// 重置权重（在「策略 → 浏览 IDF 权重」里，会丢失全部权重）：需要 5 秒内再点一次确认。
+let rankResetTimer = 0;
 $("rank-reset-weights")?.addEventListener("click", async () => {
+  const btn = $("rank-reset-weights");
+  const note = $("rank-reset-note");
+  if (!btn) return;
+  if (btn.dataset.armed !== "1") {
+    btn.dataset.armed = "1";
+    btn.textContent = "再点一次确认重置（会丢失全部权重）";
+    if (note) note.textContent = "重置会清空所有降权修改且无法撤销；请再点一次确认。";
+    clearTimeout(rankResetTimer);
+    rankResetTimer = setTimeout(() => {
+      btn.dataset.armed = "";
+      btn.textContent = "重置权重（清空全部降权修改）";
+      if (note) note.textContent = "";
+    }, 5000);
+    return;
+  }
+  clearTimeout(rankResetTimer);
+  btn.dataset.armed = "";
   try {
     const r = await invoke("browse_reset_downweights");
     for (const it of rankState.items) {
@@ -1452,9 +1511,14 @@ $("rank-reset-weights")?.addEventListener("click", async () => {
       if (Array.isArray(it.reasons)) it.reasons = it.reasons.filter((x) => x !== "downweighted");
     }
     renderRank();
-    toast(`已重置权重（清除 ${Number(r.cleared) || 0} 条降权记录）`);
+    const msg = `已重置权重：清除 ${Number(r.cleared) || 0} 条降权记录（撤销历史已清空）`;
+    if (note) note.textContent = msg;
+    toast(msg);
   } catch (err) {
+    if (note) note.textContent = `重置权重失败: ${err}`;
     toast(`重置权重失败: ${err}`, true);
+  } finally {
+    btn.textContent = "重置权重（清空全部降权修改）";
   }
 });
 

@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use cladm_proto::{BrowseRecord, Event, SeatInfo};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
 /// 保留天数。教师端留得比学生端久（学生端只当缓冲）。
 const RETENTION_DAYS: i64 = 90;
@@ -129,6 +129,13 @@ impl Store {
                 shape      TEXT    PRIMARY KEY,
                 clicks     INTEGER NOT NULL DEFAULT 0,
                 updated_ts INTEGER NOT NULL DEFAULT 0
+            );
+            -- 降权修改的撤销栈（LIFO）：每点一次降权记一条 prev_clicks；「撤销权重修改」弹出最近一条并恢复原点击数。
+            CREATE TABLE IF NOT EXISTS browse_weight_history (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                shape       TEXT    NOT NULL,
+                prev_clicks INTEGER NOT NULL DEFAULT 0,
+                ts          INTEGER NOT NULL DEFAULT 0
             );
             -- AdGuard Home DNS 查询审计：从 /control/querylog 拉取的查询日志（uid 去重）。
             CREATE TABLE IF NOT EXISTS dns_queries (
@@ -703,17 +710,28 @@ impl Store {
     }
 
     /// 浏览排行「降权」：给某个 URL 形态加一次降权（clicks+1），返回累计次数。
-    /// 每点一次综合分 −DOWNWEIGHT_STEP（0.5），可多次点；权重持久化在 browse_weights 表。
+    /// 百分比降权：每点一次综合分 ×DOWNWEIGHT_FACTOR（0.8），可多次点（×0.8^n）；
+    /// 权重持久化在 browse_weights，同时在 browse_weight_history 追加一条撤销记录（支持 LIFO 撤销）。
     pub fn bump_browse_downweight(&self, shape: &str) -> Result<i64> {
         let shape = shape.trim();
         if shape.is_empty() {
             anyhow::bail!("shape 为空");
         }
         let conn = self.lock();
+        let prev: i64 = conn.query_row(
+            "SELECT IFNULL((SELECT clicks FROM browse_weights WHERE shape = ?1), 0)",
+            params![shape],
+            |r| r.get(0),
+        )?;
+        let now = now_ms();
+        conn.execute(
+            "INSERT INTO browse_weight_history (shape, prev_clicks, ts) VALUES (?1, ?2, ?3)",
+            params![shape, prev, now],
+        )?;
         conn.execute(
             "INSERT INTO browse_weights (shape, clicks, updated_ts) VALUES (?1, 1, ?2)
              ON CONFLICT(shape) DO UPDATE SET clicks = clicks + 1, updated_ts = excluded.updated_ts",
-            params![shape, now_ms()],
+            params![shape, now],
         )?;
         let clicks: i64 = conn.query_row(
             "SELECT clicks FROM browse_weights WHERE shape = ?1",
@@ -721,6 +739,32 @@ impl Store {
             |r| r.get(0),
         )?;
         Ok(clicks)
+    }
+
+    /// 撤销最近一次「降权」修改（LIFO）：弹出最后一条历史记录，把该形态的点击数恢复成点击前的值
+    /// （回到 0 就删掉权重行）。返回 `Some((shape, clicks_after_undo))`；没有可撤销的记录返回 None。
+    pub fn undo_browse_downweight(&self) -> Result<Option<(String, i64)>> {
+        let conn = self.lock();
+        let last: Option<(i64, String, i64)> = conn
+            .query_row(
+                "SELECT id, shape, prev_clicks FROM browse_weight_history ORDER BY id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((id, shape, prev)) = last else {
+            return Ok(None);
+        };
+        conn.execute("DELETE FROM browse_weight_history WHERE id = ?1", params![id])?;
+        if prev <= 0 {
+            conn.execute("DELETE FROM browse_weights WHERE shape = ?1", params![shape])?;
+        } else {
+            conn.execute(
+                "UPDATE browse_weights SET clicks = ?1, updated_ts = ?2 WHERE shape = ?3",
+                params![prev, now_ms(), shape],
+            )?;
+        }
+        Ok(Some((shape, prev)))
     }
 
     /// 全部降权权重：shape → 点击次数（top_browse_idf 打分时应用）。
@@ -738,10 +782,13 @@ impl Store {
         Ok(out)
     }
 
-    /// 重置全部降权权重（清空 browse_weights），返回清掉的条数。
+    /// **重置全部权重（不可撤销，设置页用）**：清空 browse_weights 与撤销历史，
+    /// 返回清掉的权重条数。
     pub fn reset_browse_downweights(&self) -> Result<usize> {
         let conn = self.lock();
-        Ok(conn.execute("DELETE FROM browse_weights", [])?)
+        let n = conn.execute("DELETE FROM browse_weights", [])?;
+        let _ = conn.execute("DELETE FROM browse_weight_history", [])?;
+        Ok(n)
     }
 
     /// 写入 AdGuard Home 查询日志（`uid` 去重；重复同步不重复计数）。返回实际新增条数。
@@ -1349,8 +1396,37 @@ mod tests {
             s.browse_downweights().unwrap().get("a.example/x").copied(),
             Some(2)
         );
+        // 撤销权重修改：LIFO 弹最近一次降权（b 回到 0 删除；a 2→1→0）
+        assert_eq!(
+            s.undo_browse_downweight().unwrap(),
+            Some(("b.example/y".to_string(), 0))
+        );
+        assert_eq!(
+            s.browse_downweights().unwrap().get("a.example/x").copied(),
+            Some(2)
+        );
+        assert!(!s.browse_downweights().unwrap().contains_key("b.example/y"));
+        assert_eq!(
+            s.undo_browse_downweight().unwrap(),
+            Some(("a.example/x".to_string(), 1))
+        );
+        assert_eq!(
+            s.browse_downweights().unwrap().get("a.example/x").copied(),
+            Some(1)
+        );
+        assert_eq!(
+            s.undo_browse_downweight().unwrap(),
+            Some(("a.example/x".to_string(), 0))
+        );
+        assert!(s.browse_downweights().unwrap().is_empty());
+        assert_eq!(s.undo_browse_downweight().unwrap(), None);
+        // 重新点几下 → 重置权重：清空权重 + 撤销历史（之后无可撤销）
+        assert_eq!(s.bump_browse_downweight("a.example/x").unwrap(), 1);
+        assert_eq!(s.bump_browse_downweight("a.example/x").unwrap(), 2);
+        assert_eq!(s.bump_browse_downweight("b.example/y").unwrap(), 1);
         assert_eq!(s.reset_browse_downweights().unwrap(), 2);
         assert!(s.browse_downweights().unwrap().is_empty());
+        assert_eq!(s.undo_browse_downweight().unwrap(), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
