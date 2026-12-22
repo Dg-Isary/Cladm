@@ -13,3 +13,6 @@ node_modules/
 
 # 权限排查的恢复记录（本机一次性产物）
 /cladm-acl-recovery*/
+
+# 本地文档 / 开发备注（不入库）
+docs/

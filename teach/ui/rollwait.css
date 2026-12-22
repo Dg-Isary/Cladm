@@ -174,8 +174,10 @@ button.primary:disabled {
   grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
   gap: 8px;
   align-content: start;
-  /* 行高随内容自适应：姓名/班级换行、多一行都不会把内容挤出卡片 */
-  grid-auto-rows: auto;
+  /* 行高按内容 max-content 固定：不能用 auto —— 窗口高度不够时 auto 行只取
+     min-height(64px) 不再长高，班级换行就会溢出到卡片下面（2026-12-22 实测复现）。
+     max-content 让每一行永远按最高那张卡的实际内容算高，再靠 .rw-grid 自己滚动。 */
+  grid-auto-rows: max-content;
 }
 
 .rw-item {
