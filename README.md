@@ -236,4 +236,4 @@ cargo test --offline
 
 ## 许可
 
-MIT（见 `Cargo.toml` 中 `workspace.package.license`）。
+GPL-3.0-only（GNU GPL v3；全文见根目录 `LICENSE`，SPDX 标识见 `Cargo.toml` 的 `workspace.package.license`）。

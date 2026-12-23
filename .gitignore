@@ -16,3 +16,9 @@ node_modules/
 
 # 本地文档 / 开发备注（不入库）
 docs/
+
+# 扩展签名私钥（决定扩展 ID，仅本地保留，绝不入库）
+/extension/cladm-ext.pem
+
+# 内部资料 / 生成的历史记录包（仅本地保留，不入库）
+/cladm-skillpack/
