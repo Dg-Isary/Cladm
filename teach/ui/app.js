@@ -999,6 +999,7 @@ $("cfg-block-exes").value = (c.block?.exes ?? []).join("\n");
     $("cfg-ext-warn").value = c.ext_penalty?.warn_secs ?? 10;
 
     $("cfg-ov-hint").value = c.overlay?.hint ?? "";
+    $("cfg-ov-hint-enabled").checked = c.overlay?.hint_enabled !== false;
     $("cfg-name-ttl").value = c.name_ttl_hours ?? 12;
     $("cfg-ov-x").value = c.overlay?.offset_x ?? 12;
     $("cfg-ov-y").value = c.overlay?.offset_y ?? 8;
@@ -1049,6 +1050,7 @@ c.block.exes = lines("cfg-block-exes");
   };
 
   c.overlay.hint = $("cfg-ov-hint").value.trim();
+  c.overlay.hint_enabled = !!$("cfg-ov-hint-enabled").checked;
   c.name_ttl_hours = Math.max(0, Number($("cfg-name-ttl").value) || 0);
   c.overlay.offset_x = Number($("cfg-ov-x").value) || 0;
   c.overlay.offset_y = Number($("cfg-ov-y").value) || 0;

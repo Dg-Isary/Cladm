@@ -28,10 +28,11 @@ function renderName(name) {
 }
 
 /** 常驻提示横幅：在姓名与状态点之间向左连续平移（400px 宽、20px 金色字）。
- *  多行提示在任务栏里折成一行（空白折叠）；留空则隐藏，回到原来的空白。 */
-function renderHint(hint) {
+ *  多行提示在任务栏里折成一行（空白折叠）；留空则隐藏，回到原来的空白。
+ *  `enabled === false`（教师端「信息条总开关」关）时无论 hint 有没有文字都隐藏。 */
+function renderHint(hint, enabled = true) {
   if (!el.ticker || !el.track) return;
-  const text = String(hint ?? "").replace(/\s+/g, " ").trim();
+  const text = enabled === false ? "" : String(hint ?? "").replace(/\s+/g, " ").trim();
   if (el.ticker.dataset.text === text) return;
   el.ticker.dataset.text = text;
   el.ticker.hidden = text === "";
@@ -53,7 +54,7 @@ function renderHint(hint) {
   try {
     await event?.listen("overlay", (e) => {
       renderSeat(e.payload?.seat ?? null, e.payload?.shortId, !e.payload?.local);
-      renderHint(e.payload?.overlay?.hint);
+      renderHint(e.payload?.overlay?.hint, e.payload?.overlay?.hint_enabled !== false);
     });
     await event?.listen("display-name", (e) => renderName(e.payload?.name));
     // 教师端策略下发的信息条文字外观（深色/浅色/固定颜色/炫彩）
@@ -66,7 +67,7 @@ function renderHint(hint) {
     if (snap) {
       renderSeat(snap.seat ?? null, snap.shortId, !snap.local);
       if (snap.name !== undefined) renderName(snap.name);
-      renderHint(snap.overlay?.hint);
+      renderHint(snap.overlay?.hint, snap.overlay?.hint_enabled !== false);
       if (snap.appearance) CLADM_APPEARANCE.apply("taskbar", snap.appearance);
     }
   } catch (err) {

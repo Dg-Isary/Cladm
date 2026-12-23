@@ -929,6 +929,10 @@ pub struct OverlayPolicy {
     /// 这个会一直显示在信息板上，直到教师改掉或清空。
     #[serde(default)]
     pub hint: String,
+    /// 信息条总开关：任务栏「信息条」与桌面「信息条」的常驻提示文字是否显示。
+    /// `true`（默认，兼容旧配置）显示；`false` 两条信息条都隐藏，其它机号/姓名/状态/临时消息不受影响。
+    #[serde(default = "default_true")]
+    pub hint_enabled: bool,
 }
 
 impl Default for OverlayPolicy {
@@ -942,6 +946,7 @@ impl Default for OverlayPolicy {
             hover_opacity: 96,
             show_ip: true,
             hint: String::new(),
+            hint_enabled: true,
         }
     }
 }
@@ -2067,5 +2072,24 @@ mod tests {
         };
         let back: ExtPenaltyPolicy = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
         assert_eq!(back, saved);
+    }
+
+    #[test]
+    fn overlay_hint_enabled_master_switch_defaults_on_and_roundtrips() {
+        assert!(OverlayPolicy::default().hint_enabled, "默认显示两条信息条");
+        // 旧策略 JSON 没有 hint_enabled → 默认仍显示（不改变老配置行为）
+        let old: OverlayPolicy = serde_json::from_str(
+            r#"{"enabled":true,"show_seat":false,"offset_x":12,"offset_y":8,"idle_opacity":62,"hover_opacity":96,"show_ip":true,"hint":"请保持安静"}"#,
+        )
+        .unwrap();
+        assert!(old.hint_enabled);
+        // 教师端关掉总开关可随 AgentConfig roundtrip
+        let mut off = OverlayPolicy::default();
+        off.hint_enabled = false;
+        off.hint = "这条还在但不应显示".into();
+        let back: OverlayPolicy =
+            serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
+        assert!(!back.hint_enabled);
+        assert_eq!(back.hint, off.hint);
     }
 }

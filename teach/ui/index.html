@@ -442,7 +442,8 @@
 
           <fieldset id="set-overlay">
             <legend>悬浮条</legend>
-            <p class="hint">右上信息板与任务栏条常驻，不可关闭。</p>
+            <p class="hint">右上信息板与任务栏条常驻，不可关闭。下面的「信息条」总开关只控制两条常驻提示横幅（任务栏信息条 + 桌面信息条），不影响机号 / 姓名 / IP / 连接状态，也不影响临时消息。</p>
+            <label class="row"><input type="checkbox" id="cfg-ov-hint-enabled" /> 显示任务栏信息条 + 桌面信息条（总开关）</label>
             <div class="row"><span class="rowtitle">常驻提示（可多行；任务栏横幅折成一行，留空 = 不显示）</span></div>
             <textarea id="cfg-ov-hint" class="hint-input" rows="4" spellcheck="false"
                       placeholder="例如：本节课自习&#10;请保持安静"></textarea>

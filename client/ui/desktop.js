@@ -42,10 +42,11 @@ function renderSeat(seat, shortId, connected = true) {
 }
 
 /** 常驻提示：教师端策略里带，一直显示；清空就隐藏。
- *  占满下部区域、向上连续滚动，支持多行文本（换行保留）。 */
-function renderHint(hint) {
+ *  占满下部区域、向上连续滚动，支持多行文本（换行保留）。
+ *  `enabled === false`（教师端「信息条总开关」关）时无条件隐藏。 */
+function renderHint(hint, enabled = true) {
   if (!el.hint) return;
-  const h = String(hint ?? "").replace(/\r\n?/g, "\n").trim();
+  const h = enabled === false ? "" : String(hint ?? "").replace(/\r\n?/g, "\n").trim();
   if (el.hint.dataset.text === h) return;
   el.hint.dataset.text = h;
   el.hint.hidden = h === "";
@@ -87,7 +88,7 @@ function showNotice(text, timeoutSecs) {
   try {
     await event?.listen("overlay", (e) => {
       renderSeat(e.payload?.seat ?? null, e.payload?.shortId, !e.payload?.local);
-      renderHint(e.payload?.overlay?.hint);
+      renderHint(e.payload?.overlay?.hint, e.payload?.overlay?.hint_enabled !== false);
     });
     await event?.listen("display-name", (e) => renderName(e.payload?.name));
     await event?.listen("teacher-message", (e) =>
@@ -103,7 +104,7 @@ function showNotice(text, timeoutSecs) {
     const snap = await core?.invoke("overlay_state");
     if (snap) {
       renderSeat(snap.seat ?? null, snap.shortId, !snap.local);
-      renderHint(snap.overlay?.hint);
+      renderHint(snap.overlay?.hint, snap.overlay?.hint_enabled !== false);
       if (snap.name !== undefined) renderName(snap.name);
       if (snap.appearance) CLADM_APPEARANCE.apply("desktop", snap.appearance);
     }
