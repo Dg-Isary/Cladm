@@ -27,7 +27,7 @@ use std::sync::{
 };
 
 use cladm_proto::{
-    AgentConfig, Command, DismissMode, DismissPlan, Event, RollMode, TeacherMsg,
+    AgentConfig, Command, DismissMode, DismissPlan, Event, RollMode, ScriptDef, TeacherMsg,
 };
 use serde_json::Value;
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
@@ -618,6 +618,116 @@ fn send_command(
         }
     }
     Ok(ok)
+}
+
+/// 脚本页：读取当前已保存并随策略下发的脚本列表。
+#[tauri::command]
+fn get_scripts(state: tauri::State<'_, AppState>) -> Value {
+    let cfg = state.policy.get();
+    serde_json::json!({ "scripts": cfg.scripts, "rev": cfg.rev })
+}
+
+/// 脚本页：把脚本列表写进策略（`AgentConfig.scripts`），推进版本并立即下发所有在线学生机。
+#[tauri::command]
+fn save_scripts(
+    state: tauri::State<'_, AppState>,
+    scripts: Vec<ScriptDef>,
+) -> Result<Value, String> {
+    let mut cfg = state.policy.get();
+    cfg.scripts = scripts;
+    let cfg = st(state.policy.apply(cfg))?;
+    let sent = state.registry.broadcast(&TeacherMsg::Config {
+        config: server::strip_seat_override(cfg.clone()),
+    });
+    tracing::info!(
+        "脚本已保存并下发：{} 个脚本，策略 r{}，在线 {} 台",
+        cfg.scripts.len(),
+        cfg.rev,
+        sent
+    );
+    Ok(serde_json::json!({
+        "rev": cfg.rev,
+        "sent": sent,
+        "scripts": cfg.scripts,
+    }))
+}
+
+/// 脚本页：立即在全部在线学生机上手动触发指定脚本（学生端执行结果走 `Event::ScriptRan` 回来）。
+#[tauri::command]
+fn run_script(state: tauri::State<'_, AppState>, script_id: String) -> Result<Value, String> {
+    let id = script_id.trim().to_string();
+    if id.is_empty() {
+        return Err("脚本 id 为空".into());
+    }
+    let scripts = state.policy.get().scripts;
+    let Some(def) = scripts.into_iter().find(|s| s.id == id) else {
+        return Err("脚本不存在（可能刚被删除或还没保存下发）".into());
+    };
+    let online = state.registry.online_ids();
+    let msg = TeacherMsg::Command {
+        command: Command::RunScript {
+            script_id: def.id.clone(),
+        },
+    };
+    let mut sent = 0usize;
+    for seat in &online {
+        if state.registry.send_to(seat, &msg) {
+            sent += 1;
+        }
+    }
+    tracing::info!(
+        "手动触发脚本：{}（{}），已下发 {}/{} 台在线座位",
+        def.name,
+        def.id,
+        sent,
+        online.len()
+    );
+    Ok(serde_json::json!({
+        "scriptId": def.id,
+        "name": def.name,
+        "sent": sent,
+        "online": online.len(),
+    }))
+}
+
+/// 策略页「网络配置校验」：从在线学生机 IP 推导 /24 网段（多网段取出现最多者），供老师填入 CIDR。
+#[tauri::command]
+fn auto_netcfg_cidr(state: tauri::State<'_, AppState>) -> Result<Value, String> {
+    let snaps = state.registry.snapshot();
+    let mut counts: std::collections::HashMap<String, (usize, String, String)> =
+        std::collections::HashMap::new();
+    let mut online = 0usize;
+    for s in &snaps {
+        if s["online"].as_bool() != Some(true) {
+            continue;
+        }
+        let ip_s = s["ip"].as_str().unwrap_or("").trim();
+        let Ok(ip) = ip_s.parse::<std::net::Ipv4Addr>() else {
+            continue;
+        };
+        if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() {
+            continue;
+        }
+        online += 1;
+        let o = ip.octets();
+        let cidr = format!("{}.{}.{}.0/24", o[0], o[1], o[2]);
+        let entry = counts
+            .entry(cidr.clone())
+            .or_insert((0, ip_s.to_string(), s["seatId"].as_str().unwrap_or("").to_string()));
+        entry.0 += 1;
+    }
+    let Some((best_cidr, (_count, sample_ip, sample_seat))) = counts
+        .into_iter()
+        .max_by_key(|(_cidr, (count, _, _))| *count)
+    else {
+        return Err("当前没有在线学生机（或上报的 IP 无效），无法自动填入 CIDR".into());
+    };
+    Ok(serde_json::json!({
+        "cidr": best_cidr,
+        "ip": sample_ip,
+        "seatId": sample_seat,
+        "online": online,
+    }))
 }
 
 /// 发起点名的核心（界面命令与定时「点名」共用）：登记场次/名单/目标座位并下发 StartRollCall。
@@ -1998,6 +2108,7 @@ fn spawn_timer_scheduler(
     root: PathBuf,
     store: Arc<crate::store::Store>,
     registry: Arc<Registry>,
+    policy: Arc<Policy>,
     seq: Arc<AtomicU64>,
     timers: Arc<Mutex<Vec<settings::TimerTask>>>,
     roll: Arc<Mutex<server::RollSession>>,
@@ -2045,6 +2156,37 @@ fn spawn_timer_scheduler(
                     }
 
                     // ---- 定时「点名」：按班级名册取名单（手写模式不需要名单） ----
+                    if t.mode == "script" {
+                        let current = policy.get();
+                        match current.scripts.iter().find(|s| s.id == t.script_id.trim()).cloned() {
+                            Some(def) => {
+                                let msg = TeacherMsg::Command {
+                                    command: Command::RunScript {
+                                        script_id: def.id.clone(),
+                                    },
+                                };
+                                let sent = targets
+                                    .iter()
+                                    .filter(|seat| registry.send_to(seat, &msg))
+                                    .count();
+                                tracing::info!(
+                                    "定时脚本 {}：{}（{}）已下发 {}/{} 台（策略 r{}）",
+                                    t.time,
+                                    def.name,
+                                    def.id,
+                                    sent,
+                                    targets.len(),
+                                    current.rev
+                                );
+                            }
+                            None => tracing::warn!(
+                                "定时脚本 {}：找不到脚本 id「{}」（可能未保存/已删除），跳过",
+                                t.time,
+                                t.script_id
+                            ),
+                        }
+                        continue;
+                    }
                     if t.mode == "rollcall" {
                         let roll_mode = if t.roll_mode == "typed" {
                             RollMode::Typed
@@ -2324,6 +2466,10 @@ fn main() {
             adguard_idf,
             get_config,
             apply_config,
+            get_scripts,
+            save_scripts,
+            run_script,
+            auto_netcfg_cidr,
             send_command,
             start_rollcall,
             stop_rollcall,
@@ -2422,6 +2568,7 @@ fn main() {
                 setup_root.clone(),
                 setup_store.clone(),
                 setup_registry.clone(),
+                setup_policy.clone(),
                 session_seq,
                 timers,
                 roll,

@@ -1000,6 +1000,10 @@ $("cfg-block-exes").value = (c.block?.exes ?? []).join("\n");
 
     $("cfg-ov-hint").value = c.overlay?.hint ?? "";
     $("cfg-ov-hint-enabled").checked = c.overlay?.hint_enabled !== false;
+    $("cfg-netcfg-enabled").checked = !!c.netcfg?.enabled;
+    $("cfg-netcfg-cidr").value = c.netcfg?.cidr ?? "";
+    $("cfg-netcfg-action").value = c.netcfg?.action ?? "restart_pc";
+    $("cfg-netcfg-warn").value = c.netcfg?.warn_secs ?? 10;
     $("cfg-name-ttl").value = c.name_ttl_hours ?? 12;
     $("cfg-ov-x").value = c.overlay?.offset_x ?? 12;
     $("cfg-ov-y").value = c.overlay?.offset_y ?? 8;
@@ -1051,6 +1055,12 @@ c.block.exes = lines("cfg-block-exes");
 
   c.overlay.hint = $("cfg-ov-hint").value.trim();
   c.overlay.hint_enabled = !!$("cfg-ov-hint-enabled").checked;
+  c.netcfg = {
+    enabled: !!$("cfg-netcfg-enabled").checked,
+    cidr: $("cfg-netcfg-cidr").value.trim(),
+    action: $("cfg-netcfg-action").value === "warn_only" ? "warn_only" : "restart_pc",
+    warn_secs: Math.min(300, Math.max(1, Number($("cfg-netcfg-warn").value) || 10)),
+  };
   c.name_ttl_hours = Math.max(0, Number($("cfg-name-ttl").value) || 0);
   c.overlay.offset_x = Number($("cfg-ov-x").value) || 0;
   c.overlay.offset_y = Number($("cfg-ov-y").value) || 0;
@@ -1074,6 +1084,9 @@ c.block.exes = lines("cfg-block-exes");
   if (c.eclass.enabled && !c.eclass.process_name) {
     return toast("启用了极域守护但进程名为空", true);
   }
+  if (c.netcfg.enabled && !/^\d{1,3}(\.\d{1,3}){3}\/\d{1,2}$/.test(c.netcfg.cidr)) {
+    return toast("启用了网络配置校验，请填写有效的 IPv4 CIDR（如 192.168.1.0/24）", true);
+  }
 
   try {
     const rev = await invoke("apply_config", { config: c });
@@ -1085,6 +1098,17 @@ c.block.exes = lines("cfg-block-exes");
     toast(`下发失败: ${e}`, true);
   }
 }
+
+$("cfg-netcfg-auto")?.addEventListener("click", async () => {
+  try {
+    const r = await invoke("auto_netcfg_cidr");
+    if (!r?.cidr) return toast("没有拿到可用的学生 IP", true);
+    $("cfg-netcfg-cidr").value = r.cidr;
+    toast(`已按在线座位 ${r.seatId || "?"} 的 IP ${r.ip} 填入 ${r.cidr}（未保存；核对后点「应用并下发」）`);
+  } catch (e) {
+    toast(`自动获取学生 IP 失败: ${e}`, true);
+  }
+});
 
 async function loadSettings() {
   try {
@@ -1228,6 +1252,7 @@ $("tabs").addEventListener("click", (e) => {
   }
   if (activeTab === "classes") refreshClasses();
   if (activeTab === "timers") refreshTimers();
+  if (activeTab === "scripts") refreshScripts();
   if (activeTab === "settings") {
     loadConfig();
     loadSettings();
@@ -1738,6 +1763,12 @@ $("rc-export-missing")?.addEventListener("click", () => exportRollcall("missing"
 // ---------------------------------------------------------------------------
 
 let timersCache = [];
+let scriptsCache = [];
+
+function timerScriptName(id) {
+  const s = scriptsCache.find((x) => String(x.id) === String(id));
+  return s ? s.name : `（找不到脚本 ${id || "未选"}）`;
+}
 
 function renderTimers() {
   const tbody = $("tm-table")?.querySelector("tbody");
@@ -1753,6 +1784,8 @@ function renderTimers() {
           <td>${
             t.mode === "rollcall"
               ? `点名 · ${esc(t.roll_class || "无班级")} · ${t.roll_mode === "typed" ? "学生手写" : "从名单选择"}`
+              : t.mode === "script"
+                ? `脚本 · ${esc(timerScriptName(t.script_id))}`
               : esc(t.reason || "下课")
           }</td>
           <td><input type="checkbox" data-tm-enable="${i}" ${t.enabled ? "checked" : ""} /></td>
@@ -1783,6 +1816,7 @@ function timerDaysText(t) {
 
 function timerActionText(mode) {
   if (mode === "rollcall") return "点名";
+  if (mode === "script") return "运行脚本";
   if (mode === "restart") return "下课重启";
   return "下课关机";
 }
@@ -1865,13 +1899,35 @@ async function refreshTimerRollClasses() {
 
 /// 动作 = 点名 时显示「点名班级 / 点名形态」并隐藏「提示」；其它动作相反。
 function renderTimerModeFields() {
-  const isRoll = $("tm-mode")?.value === "rollcall";
+  const mode = $("tm-mode")?.value;
+  const isRoll = mode === "rollcall";
+  const isScript = mode === "script";
   for (const id of ["tm-roll-class-wrap", "tm-roll-mode-wrap"]) {
     const el = $(id);
     if (el) el.hidden = !isRoll;
   }
+  const sw = $("tm-script-wrap");
+  if (sw) sw.hidden = !isScript;
   const rw = $("tm-reason-wrap");
-  if (rw) rw.hidden = isRoll;
+  if (rw) rw.hidden = isRoll || isScript;
+}
+
+async function refreshTimerScripts() {
+  const sel = $("tm-script");
+  if (!sel) return;
+  const cur = sel.value;
+  try {
+    const r = await invoke("get_scripts");
+    scriptsCache = r?.scripts || r || [];
+    sel.innerHTML =
+      `<option value="">（先在脚本页保存脚本）</option>` +
+      scriptsCache
+        .map((s) => `<option value="${esc(s.id)}">${esc(s.name)}（${esc(s.id)}）</option>`)
+        .join("");
+    sel.value = scriptsCache.some((s) => String(s.id) === cur) ? cur : "";
+  } catch (e) {
+    console.error("读取脚本列表失败", e);
+  }
 }
 
 async function refreshTimers() {
@@ -1880,6 +1936,7 @@ async function refreshTimers() {
     timersCache = (s.timers || []).slice();
     fillTimerSeatOptions();
     refreshTimerRollClasses();
+    await refreshTimerScripts();
     renderTimerModeFields();
     const nowEl = $("tm-now");
     if (nowEl) {
@@ -1911,8 +1968,12 @@ $("tm-add")?.addEventListener("click", async () => {
   const mode = $("tm-mode").value;
   const rollMode = $("tm-roll-mode")?.value || "pick";
   const rollClass = $("tm-roll-class")?.value || "";
+  const scriptId = $("tm-script")?.value || "";
   if (mode === "rollcall" && rollMode === "pick" && !rollClass) {
     return toast("点名（从名单选择）要先选一个班级", true);
+  }
+  if (mode === "script" && !scriptId) {
+    return toast("运行脚本要先在「脚本」页保存脚本并选择一个脚本", true);
   }
   const repeat =
     days.length === 7
@@ -1930,9 +1991,10 @@ $("tm-add")?.addEventListener("click", async () => {
     days,
     seats,
     enabled: true,
-    reason: mode === "rollcall" ? "" : $("tm-reason").value.trim(),
+    reason: mode === "rollcall" || mode === "script" ? "" : $("tm-reason").value.trim(),
     roll_mode: mode === "rollcall" ? rollMode : "",
     roll_class: mode === "rollcall" ? rollClass : "",
+    script_id: mode === "script" ? scriptId : "",
   });
   await saveTimers();
   $("tm-reason").value = "";
@@ -1969,7 +2031,10 @@ $("tm-seats-clear")?.addEventListener("click", () => {
   if (sel) for (const o of sel.options) o.selected = false;
   updateTimerSeatNote();
 });
-$("tm-mode")?.addEventListener("change", renderTimerModeFields);
+$("tm-mode")?.addEventListener("change", () => {
+  renderTimerModeFields();
+  if ($("tm-mode")?.value === "script") refreshTimerScripts();
+});
 
 // 重复：周一~周日快捷按钮
 $("tm-days-all")?.addEventListener("click", () => {
@@ -1995,6 +2060,207 @@ $("tm-table")?.addEventListener("change", async (e) => {
 });
 
 $("tm-refresh")?.addEventListener("click", refreshTimers);
+
+// ---------------------------------------------------------------------------
+// 脚本页：教师端保存 / 下发 / 手动运行；开机与定时触发分别由学生端/定时线程执行
+// ---------------------------------------------------------------------------
+let scriptEditingId = "";
+
+function setScriptNote(msg) {
+  const n = $("sc-note");
+  if (n) n.textContent = msg || "";
+}
+
+function newScriptEditor() {
+  scriptEditingId = "";
+  if ($("sc-name")) $("sc-name").value = "";
+  if ($("sc-boot")) $("sc-boot").checked = false;
+  if ($("sc-content")) $("sc-content").value = "";
+  if ($("sc-id")) $("sc-id").textContent = "（保存后生成）";
+  setScriptNote("");
+}
+
+function editScriptToEditor(id) {
+  const s = scriptsCache.find((x) => String(x.id) === String(id));
+  if (!s) return;
+  scriptEditingId = s.id;
+  $("sc-name").value = s.name || "";
+  $("sc-boot").checked = !!s.run_on_boot;
+  $("sc-content").value = s.content || "";
+  $("sc-id").textContent = s.id;
+  setScriptNote(`正在编辑 ${s.id}（修改后点「保存并下发」）`);
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+function renderScripts() {
+  const tbody = $("sc-table")?.querySelector("tbody");
+  if (!tbody) return;
+  tbody.innerHTML = scriptsCache.length
+    ? scriptsCache
+        .map(
+          (s) => `<tr>
+            <td>${esc(s.name)}</td>
+            <td class="mono">${esc(s.id)}</td>
+            <td>${s.run_on_boot ? "是（每次开机）" : "否"}</td>
+            <td>
+              <button type="button" class="ghost mini" data-sc-edit="${esc(s.id)}">编辑</button>
+              <button type="button" class="ghost mini" data-sc-run="${esc(s.id)}">立即运行</button>
+              <button type="button" class="ghost mini" data-sc-del="${esc(s.id)}">删除</button>
+            </td>
+          </tr>`,
+        )
+        .join("")
+    : `<tr><td colspan="4" class="empty">还没有脚本；填写名称和内容后点「保存并下发」</td></tr>`;
+}
+
+async function refreshScripts() {
+  try {
+    const r = await invoke("get_scripts");
+    scriptsCache = r?.scripts || [];
+    const st = $("sc-status");
+    if (st) st.textContent = `共 ${scriptsCache.length} 个脚本 · 策略 r${r?.rev ?? "?"}`;
+    renderScripts();
+    refreshTimerScripts();
+    if (scriptEditingId && !scriptsCache.some((s) => s.id === scriptEditingId)) newScriptEditor();
+  } catch (e) {
+    toast(`读取脚本失败: ${e}`, true);
+  }
+}
+
+async function saveScriptList(next, okMsg) {
+  const r = await invoke("save_scripts", { scripts: next });
+  scriptsCache = r.scripts || [];
+  const st = $("sc-status");
+  if (st) st.textContent = `共 ${scriptsCache.length} 个脚本 · 策略 r${r.rev}`;
+  renderScripts();
+  refreshTimerScripts();
+  if (okMsg) toast(`${okMsg}（策略 r${r.rev}，在线 ${Number(r.sent) || 0} 台已收到配置）`);
+  return r;
+}
+
+/** 危险/影响多台机器的按钮：4 秒内再点一次才执行。 */
+function armButton(btn, armedLabel, resetLabel, fn) {
+  if (btn.dataset.armed === "1") {
+    btn.dataset.armed = "";
+    btn.textContent = resetLabel;
+    fn();
+    return;
+  }
+  btn.dataset.armed = "1";
+  btn.textContent = armedLabel;
+  clearTimeout(Number(btn.dataset.armTimer || 0));
+  btn.dataset.armTimer = String(
+    setTimeout(() => {
+      if (btn.dataset.armed === "1") {
+        btn.dataset.armed = "";
+        btn.textContent = resetLabel;
+      }
+    }, 4000),
+  );
+}
+
+$("sc-new")?.addEventListener("click", newScriptEditor);
+$("sc-refresh")?.addEventListener("click", refreshScripts);
+
+$("sc-save")?.addEventListener("click", async () => {
+  const name = $("sc-name").value.trim();
+  const content = $("sc-content").value;
+  const boot = !!$("sc-boot").checked;
+  if (!name) return toast("请填写脚本名称", true);
+  if (content.length > 20000) return toast("脚本内容过长（最多 20000 字符）", true);
+  if (!content.trim()) return toast("脚本内容不能为空", true);
+  if (scriptsCache.length >= 50 && !scriptEditingId) return toast("脚本最多 50 个，请先删除不用的", true);
+  let id = scriptEditingId;
+  if (!id) {
+    id = "s" + Date.now().toString(36);
+    let n = 2;
+    while (scriptsCache.some((s) => s.id === id)) id = "s" + Date.now().toString(36) + "_" + n++;
+  }
+  const def = { id, name, content, run_on_boot: boot };
+  if (!scriptEditingId) {
+    const btn = $("sc-save");
+    // 新脚本带开机触发会影响多台学生机：要求再点一次确认。
+    if (boot && btn.dataset.armed !== "1") {
+      armButton(btn, "再点一次：保存并下发（含开机触发）", "保存并下发", () => $("sc-save").click());
+      return;
+    }
+  }
+  const next = scriptsCache.map((s) => ({ ...s }));
+  const i = next.findIndex((s) => s.id === id);
+  if (i >= 0) next[i] = def;
+  else next.push(def);
+  try {
+    const r = await saveScriptList(next, `已保存并下发脚本「${name}」`);
+    scriptEditingId = id;
+    $("sc-id").textContent = id;
+    setScriptNote(`已保存「${name}」（${id}，策略 r${r.rev}）`);
+  } catch (e) {
+    toast(`保存脚本失败: ${e}`, true);
+  }
+});
+
+function notifyRunResult(r, id) {
+  const name = r?.name || id;
+  toast(`已手动触发「${name}」：下发 ${Number(r?.sent) || 0}/${Number(r?.online) || 0} 台在线座位；执行结果会以「脚本」事件回报`);
+  if (!Number(r?.sent)) toast(`当前没有在线座位，未下发「${name}」`, true);
+}
+
+$("sc-run")?.addEventListener("click", (e) => {
+  const btn = e.currentTarget;
+  if (!scriptEditingId) return toast("请先选中一个已保存的脚本，再手动运行", true);
+  armButton(btn, "再点一次：立即在全部在线座位运行", "在全部在线座位运行", async () => {
+    try {
+      notifyRunResult(await invoke("run_script", { scriptId: scriptEditingId }), scriptEditingId);
+    } catch (err) {
+      toast(`运行脚本失败: ${err}`, true);
+    }
+  });
+});
+
+$("sc-delete")?.addEventListener("click", (e) => {
+  const btn = e.currentTarget;
+  const id = scriptEditingId;
+  if (!id) return toast("当前没有选中的已保存脚本", true);
+  armButton(btn, "再点一次：确认删除并重新下发", "删除这个脚本", async () => {
+    try {
+      const next = scriptsCache.filter((s) => s.id !== id).map((s) => ({ ...s }));
+      await saveScriptList(next, `已删除脚本 ${id}`);
+      newScriptEditor();
+    } catch (err) {
+      toast(`删除脚本失败: ${err}`, true);
+    }
+  });
+});
+
+$("sc-table")?.addEventListener("click", async (e) => {
+  const edit = e.target.closest("[data-sc-edit]");
+  if (edit) return editScriptToEditor(edit.dataset.scEdit);
+  const del = e.target.closest("[data-sc-del]");
+  if (del) {
+    const id = del.dataset.scDel;
+    armButton(del, "再点确认", "删除", async () => {
+      try {
+        const next = scriptsCache.filter((s) => s.id !== id).map((s) => ({ ...s }));
+        await saveScriptList(next, `已删除脚本 ${id}`);
+        if (scriptEditingId === id) newScriptEditor();
+      } catch (err) {
+        toast(`删除脚本失败: ${err}`, true);
+      }
+    });
+    return;
+  }
+  const run = e.target.closest("[data-sc-run]");
+  if (run) {
+    const id = run.dataset.scRun;
+    armButton(run, "再点：下发运行", "立即运行", async () => {
+      try {
+        notifyRunResult(await invoke("run_script", { scriptId: id }), id);
+      } catch (err) {
+        toast(`运行脚本失败: ${err}`, true);
+      }
+    });
+  }
+});
 // 定时刷新：座位与统计每 3 秒，当前页表格每 6 秒。
 setInterval(async () => {
   await refreshRollPending();

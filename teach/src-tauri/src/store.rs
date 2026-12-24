@@ -63,7 +63,7 @@ pub fn event_level(category: &str, alert: bool) -> &'static str {
         "high"
     } else if matches!(
         category,
-        "net" | "eclass" | "forge" | "keyboard" | "game" | "input" | "tamper"
+        "net" | "eclass" | "forge" | "keyboard" | "game" | "input" | "tamper" | "script" | "netcfg"
     ) {
         "medium"
     } else {
@@ -359,9 +359,9 @@ impl Store {
                AND (?4 = ''
                     OR (?4 = 'high' AND alert != 0)
                     OR (?4 = 'medium' AND alert = 0 AND category IN
-                         ('forge','eclass','keyboard','game','input','tamper','net'))
+                         ('forge','eclass','keyboard','game','input','tamper','net','script','netcfg'))
                     OR (?4 = 'low' AND alert = 0 AND category NOT IN
-                         ('forge','eclass','keyboard','game','input','tamper','net')))
+                         ('forge','eclass','keyboard','game','input','tamper','net','script','netcfg')))
              ORDER BY ts DESC, id DESC LIMIT ?5",
         )?;
         let rows = stmt.query_map(

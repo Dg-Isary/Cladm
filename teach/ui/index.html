@@ -31,6 +31,7 @@
 <button data-tab="attendance">上机记录</button>
       <button data-tab="classes">班级</button>
       <button data-tab="timers">定时</button>
+      <button data-tab="scripts">脚本</button>
       <button data-tab="settings">策略</button>
     </nav>
 
@@ -87,7 +88,9 @@
             <option value="rollcall">点名</option>
             <option value="dismissal">下课</option>
             <option value="health">自检</option>
-            <option value="lifecycle">生命周期</option>
+<option value="lifecycle">生命周期</option>
+<option value="script">脚本</option>
+<option value="netcfg">网络配置</option>
           </select>
           <select id="ev-level" title="按事件等级筛选：告警（严重）/ 异常（非告警的异常类事件）/ 常规（点名、下课、生命周期等）">
             <option value="">全部等级</option>
@@ -315,9 +318,10 @@
           <label>时间 <input id="tm-time" type="time" value="17:30" /></label>
           <label>动作
             <select id="tm-mode">
-              <option value="shutdown">下课关机</option>
-              <option value="restart">下课重启</option>
-              <option value="rollcall">点名</option>
+                <option value="shutdown">下课关机</option>
+                <option value="restart">下课重启</option>
+                <option value="rollcall">点名</option>
+                <option value="script">运行脚本</option>
             </select>
           </label>
           <div class="tm-days" id="tm-days" role="group" aria-label="每周哪几天执行">
@@ -339,9 +343,12 @@
           <label id="tm-roll-mode-wrap" hidden>点名形态
             <select id="tm-roll-mode">
               <option value="pick">从名单选择</option>
-              <option value="typed">学生手写姓名</option>
-            </select>
-          </label>
+                <option value="typed">学生手写姓名</option>
+              </select>
+            </label>
+            <label id="tm-script-wrap" hidden>运行哪个脚本
+              <select id="tm-script" title="来自「脚本」页已保存并下发的脚本"><option value="">（先在脚本页保存脚本）</option></select>
+            </label>
           <div class="tm-dd" id="tm-seats-dd">
             <button type="button" id="tm-seats-btn" class="ghost tm-dd-btn" aria-haspopup="true" aria-expanded="false" title="白名单里的机器不执行（免关机 / 免重启 / 不点名）；不选 = 全部在线机器都执行">
               <span id="tm-seats-label">学生机白名单：全部执行（未选）</span><i>▾</i>
@@ -359,7 +366,8 @@
         </div>
         <p class="hint">
           到点自动执行所选动作：<b>下课关机 / 下课重启</b>按对话框里最近一次填写的参数（总时长 / 批数 / 倒计时）发起冒泡式下课；
-          <b>点名</b>按所选班级（或学生手写）自动发起点名并弹出等待签到窗口。
+  <b>点名</b>按所选班级（或学生手写）自动发起点名并弹出等待签到窗口。
+  <b>运行脚本</b>让白名单外的在线学生机执行「脚本」页选定的脚本（结果以 ScriptRan 事件上报）。
           <b>重复</b>可分别勾选周一~周日；<b>学生机白名单</b>是<b>不执行</b>的机器（免关机 / 免重启 / 不点名），
           其余在线机器全部执行；留空 = 不排除任何机器、全部在线机器都执行。
           任务和参数保存在教师端配置文件 <code>teacher-settings.json</code>。
@@ -389,6 +397,7 @@
           <button type="button" class="ghost mini" data-sec="set-eclass">极域守护</button>
           <button type="button" class="ghost mini" data-sec="set-net">断网与键盘</button>
           <button type="button" class="ghost mini" data-sec="set-extguard">扩展守护</button>
+          <button type="button" class="ghost mini" data-sec="set-netcfg">网络配置校验</button>
           <button type="button" class="ghost mini" data-sec="set-overlay">悬浮条</button>
           <button type="button" class="ghost mini" data-sec="set-appearance">信息条外观</button>
           <button type="button" class="ghost mini" data-sec="set-rollcall">点名</button>
@@ -531,6 +540,25 @@
             <p class="hint"><b>默认不启用</b>。启用后学生端直接读 Chrome/Edge 用户配置判断扩展是否启用：浏览器在运行、但当前配置里扩展被停用/卸载 → 全屏警告倒计时 → 按所选动作执行（倒计时内重新启用扩展可取消）。仅屏幕警告模式不重启，只记教师端 Tamper 事件。修改后点「应用并下发」。</p>
           </fieldset>
 
+          <fieldset id="set-netcfg">
+            <legend>网络配置校验</legend>
+            <label class="row"><input type="checkbox" id="cfg-netcfg-enabled" /> 启用网络配置更改校验（默认不启用）</label>
+            <div class="row">
+              <label style="flex:1">期望学生 IP 所在 CIDR
+                <input id="cfg-netcfg-cidr" placeholder="例如 192.168.1.0/24" style="flex:1;min-width:180px" />
+              </label>
+              <button type="button" id="cfg-netcfg-auto" class="ghost mini">自动获取学生 IP 填入</button>
+            </div>
+            <label class="row">发现网络配置改变后：
+              <select id="cfg-netcfg-action">
+                <option value="restart_pc">重启整机（默认）</option>
+                <option value="warn_only">仅屏幕警告并上报（不重启）</option>
+              </select>
+            </label>
+            <label class="row">警告倒计时 <input id="cfg-netcfg-warn" type="number" min="1" max="300" style="width:90px" /> 秒</label>
+            <p class="hint"><b>默认不启用</b>。「自动获取学生 IP 填入」读取当前在线学生机上报的 IP，按 /24 推导期望网段（多网段取人数最多者，填好可按实际改前缀）。启用后学生端每 2 秒检查本机 IPv4：有网卡 IP 但都不在这个 CIDR 内 → 视为网络配置被更改，屏幕警告倒计时（恢复原网段 / 老师关策略 / 下课流程可取消）→ 按所选动作执行；事件断网时先入 spool，<b>重新联网后自动上报</b>。完全没有 IP（如拔网线）不按本校验处理。</p>
+          </fieldset>
+
           <fieldset id="set-adguard">
             <legend>AdGuard Home DNS 审计</legend>
             <label class="row">AdGuard 地址 <input id="ag-url" placeholder="http://192.168.1.2:3000" style="flex:1" /></label>
@@ -562,6 +590,37 @@
             <button id="cfg-save" class="primary">应用并下发</button>
             <span id="cfg-rev" class="hint"></span>
           </div>
+        </div>
+      </section>
+
+      <!-- 脚本：保存到教师端策略并下发学生机；支持手动运行 / 定时任务动作 script / 每次开机触发 -->
+      <section id="tab-scripts" class="tab">
+        <div class="toolbar">
+          <span class="selinfo" id="sc-status">脚本 —</span>
+          <button id="sc-new" type="button" class="ghost">新建脚本</button>
+          <button id="sc-refresh" type="button" class="ghost">刷新</button>
+        </div>
+        <div class="script-editor" id="sc-editor">
+          <div class="actions">
+            <label>名称 <input id="sc-name" placeholder="例如：清理临时文件" style="width:220px" /></label>
+            <label><input type="checkbox" id="sc-boot" /> 每次开机触发</label>
+            <span class="hint">脚本 ID：<span id="sc-id" class="mono">（保存后生成）</span></span>
+          </div>
+          <textarea id="sc-content" rows="14" spellcheck="false" style="width:100%;box-sizing:border-box;font-family:Consolas,'Courier New',monospace"
+            placeholder="@echo off&#10;echo hello"></textarea>
+          <div class="actions">
+            <button id="sc-save" type="button" class="primary">保存并下发</button>
+            <button id="sc-run" type="button" class="ghost">在全部在线座位运行</button>
+            <button id="sc-delete" type="button" class="ghost">删除这个脚本</button>
+            <span id="sc-note" class="hint"></span>
+          </div>
+          <p class="hint">脚本内容保存在教师端策略（<code>AgentConfig.scripts</code>）并下发给学生端，学生端用 <code>cmd.exe /C</code> 执行（最长 120 秒），结果以「脚本」事件上报（断网时先入 spool，重新联网后补传）。「每次开机触发」= 学生端服务每次启动后自动运行一次；「定时」页可添加动作「运行脚本」决定到点触发；本页「在全部在线座位运行」立即手动触发。</p>
+        </div>
+        <div class="tablewrap">
+          <table id="sc-table">
+            <thead><tr><th>名称</th><th>ID</th><th>开机触发</th><th style="width:190px">操作</th></tr></thead>
+            <tbody></tbody>
+          </table>
         </div>
       </section>
     </main>

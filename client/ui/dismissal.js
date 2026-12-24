@@ -67,7 +67,8 @@ function start(info) {
   // extlost_warn=仅屏幕警告（不重启）。共用这一个全屏倒计时窗，只是文案不同。
   const kind = info.kind || "dismissal";
   const extKind = kind === "extlost" || kind === "extlost_browser" || kind === "extlost_warn";
-  const warn = kind === "netdown" || kind === "uninstall" || extKind;
+  const netcfgKind = kind === "netcfg" || kind === "netcfg_warn";
+  const warn = kind === "netdown" || kind === "uninstall" || extKind || netcfgKind;
 
   el.body.classList.remove("fired", "cancelled");
   el.body.dataset.mode = mode;
@@ -96,6 +97,16 @@ function start(info) {
       el.tip.textContent = "检测到浏览器扩展被停用或卸载，倒计时结束后将自动重启本机；重新启用扩展可取消";
       nearTip = "请立即保存正在编辑的内容，本机即将重启";
     }
+  } else if (netcfgKind) {
+    el.badge.textContent = "网络";
+    el.title.textContent = "网络配置已更改";
+    if (kind === "netcfg_warn") {
+      el.tip.textContent = "当前 IP 不在教师端允许的网段内：仅警告并上报教师端，不会自动重启；请恢复原网络配置";
+      nearTip = "请立即恢复老师要求的网络设置";
+    } else {
+      el.tip.textContent = "当前 IP 不在教师端允许的网段内，倒计时结束后将自动重启本机；恢复原网络配置可取消";
+      nearTip = "请立即保存正在编辑的内容，本机即将重启";
+    }
   } else {
     el.badge.textContent = modeLabel(mode);
     el.title.textContent = "下课了";
@@ -105,6 +116,7 @@ function start(info) {
   el.lineMode.textContent = modeLabel(mode);
   if (kind === "extlost_warn") el.lineMode.textContent = "警告";
   else if (kind === "extlost_browser") el.lineMode.textContent = "重启浏览器";
+  else if (kind === "netcfg_warn") el.lineMode.textContent = "警告";
 
   const ord = Number(info.ordinal ?? 0);
   const total = Number(info.total ?? 0);
@@ -129,12 +141,16 @@ function cancel() {
         ? "卸载已取消"
         : extKind
           ? "已取消扩展惩罚"
+          : netcfgKind
+            ? "已取消网络配置惩罚"
           : "下课已取消";
   el.tip.textContent =
     kind === "netdown"
       ? "网络已恢复，无需重启"
       : extKind
         ? "扩展已恢复启用，或老师已关闭该策略"
+        : netcfgKind
+          ? "网络配置已恢复，或老师已关闭该策略"
         : kind === "dismissal"
           ? "老师已取消本次下课"
           : "";

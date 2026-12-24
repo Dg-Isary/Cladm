@@ -124,6 +124,9 @@ pub struct TimerTask {
     /// `rollcall` 动作使用的班级名（班级名册里的名字）；空 = 仅手写模式可用。
     #[serde(default)]
     pub roll_class: String,
+    /// `script` 动作要运行的脚本 id（来自当前策略的 scripts；由脚本页保存下发）。
+    #[serde(default)]
+    pub script_id: String,
 }
 
 impl Default for TimerTask {
@@ -139,6 +142,7 @@ impl Default for TimerTask {
             reason: String::new(),
             roll_mode: String::new(),
             roll_class: String::new(),
+            script_id: String::new(),
         }
     }
 }
@@ -165,6 +169,7 @@ impl TimerTask {
         let mode = match self.mode.as_str() {
             "restart" => "restart",
             "rollcall" => "rollcall",
+            "script" => "script",
             _ => "shutdown",
         }
         .to_string();
@@ -184,6 +189,7 @@ impl TimerTask {
         days.dedup();
         let roll_mode = if self.roll_mode == "typed" { "typed" } else { "pick" }.to_string();
         let roll_class = self.roll_class.trim().to_string();
+        let script_id = self.script_id.trim().to_string();
         let mut seats: Vec<String> = Vec::new();
         for s in self.seats {
             let s = s.trim().to_string();
@@ -202,6 +208,7 @@ impl TimerTask {
             reason: self.reason.trim().to_string(),
             roll_mode,
             roll_class,
+            script_id,
         })
     }
 }

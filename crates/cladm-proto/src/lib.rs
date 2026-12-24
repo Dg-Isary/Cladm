@@ -336,6 +336,20 @@ pub enum Event {
     ConfigApplied {
         rev: u64,
     },
+    /// 教师端下发脚本的执行结果（手动触发 / 定时任务 / 开机触发）。
+    ScriptRan {
+        script_id: String,
+        name: String,
+        ok: bool,
+        exit_code: i32,
+        detail: String,
+    },
+    /// 学生机网络配置不在教师端期望的 CIDR 网段内（重新联网后由 spool 补传）。
+    NetConfigChanged {
+        expected: String,
+        actual: String,
+        action: String,
+    },
 }
 
 impl Event {
@@ -370,6 +384,8 @@ impl Event {
             Event::AgentStarted { .. }
             | Event::ConfigApplied { .. }
             | Event::TeacherPower { .. } => "lifecycle",
+            Event::ScriptRan { .. } => "script",
+            Event::NetConfigChanged { .. } => "netcfg",
         }
     }
 
@@ -388,6 +404,7 @@ impl Event {
                 | Event::EclassKiller { .. }
                 // 拔键鼠：学生逃避监测的典型动作，老师要知道。
                 | Event::InputDeviceChanged { arrived: false, .. }
+                | Event::NetConfigChanged { .. }
         )
     }
 
@@ -582,6 +599,16 @@ impl Event {
                 format!("学生端启动 v{}（{}）", version, seat_id)
             }
             Event::ConfigApplied { rev } => format!("已应用配置 r{}", rev),
+            Event::ScriptRan { name, ok, exit_code, .. } => {
+                if *ok {
+                    format!("脚本「{name}」执行完成（退出码 {exit_code}）")
+                } else {
+                    format!("脚本「{name}」执行失败（退出码 {exit_code}）")
+                }
+            }
+            Event::NetConfigChanged { expected, actual, action } => {
+                format!("网络配置已变更：期望 {expected}，当前 {actual}（处置：{action}）")
+            }
         }
     }
 }
@@ -1099,6 +1126,74 @@ impl ExtPenaltyPolicy {
     }
 }
 
+/// 教师端保存并下发的批处理脚本（学生端用 `cmd /C` 执行）。
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct ScriptDef {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    /// .cmd / .bat 文本（UTF-8；学生端写入临时文件后执行）。
+    #[serde(default)]
+    pub content: String,
+    /// 每次学生端服务启动后，收到第一份配置时自动执行（每个开机周期只跑一次）。
+    #[serde(default)]
+    pub run_on_boot: bool,
+}
+
+/// 网络配置校验发现异常后的惩罚动作（教师端下发）。
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NetCfgAction {
+    /// 屏幕警告后重启整机（默认）
+    #[default]
+    RestartPc,
+    /// 仅屏幕警告 + 记事件（重新联网后上报），不重启
+    WarnOnly,
+}
+
+/// 网络配置更改校验：学生机当前 IPv4 不在教师端期望的 CIDR 网段内 → 视为网络配置被改动。
+/// 默认不启用；CIDR 可在教师端策略页点「自动获取学生 IP」填入。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct NetCfgPolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    /// 期望的 IPv4 CIDR，例如 `192.168.1.0/24`。
+    #[serde(default)]
+    pub cidr: String,
+    #[serde(default)]
+    pub action: NetCfgAction,
+    /// 屏幕警告倒计时秒数（1..=300；0 按默认 10）。
+    #[serde(default = "default_netcfg_warn_secs")]
+    pub warn_secs: u32,
+}
+
+fn default_netcfg_warn_secs() -> u32 {
+    10
+}
+
+impl Default for NetCfgPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            cidr: String::new(),
+            action: NetCfgAction::RestartPc,
+            warn_secs: default_netcfg_warn_secs(),
+        }
+    }
+}
+
+impl NetCfgPolicy {
+    pub fn normalized(mut self) -> Self {
+        self.cidr = self.cidr.trim().to_string();
+        if self.warn_secs == 0 {
+            self.warn_secs = default_netcfg_warn_secs();
+        }
+        self.warn_secs = self.warn_secs.clamp(1, 300);
+        self
+    }
+}
+
 /// 教师端下发给学生端的完整策略集合。
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct AgentConfig {
@@ -1137,6 +1232,12 @@ pub struct AgentConfig {
     /// 扩展状态惩罚（默认不启用；教师端「策略 → 扩展守护」开启后下发）。
     #[serde(default)]
     pub ext_penalty: ExtPenaltyPolicy,
+    /// 教师端保存并下发的脚本（默认空）。
+    #[serde(default)]
+    pub scripts: Vec<ScriptDef>,
+    /// 网络配置更改校验（默认不启用；教师端「策略 → 网络配置校验」开启后下发）。
+    #[serde(default)]
+    pub netcfg: NetCfgPolicy,
 }
 
 /// 默认保留 12 小时：够撑完一天的上机，又能在第二天上课前自动断开。
@@ -1163,6 +1264,8 @@ impl Default for AgentConfig {
             seat_id_override: None,
             name_ttl_hours: default_name_ttl_hours(),
             ext_penalty: ExtPenaltyPolicy::default(),
+            scripts: Vec::new(),
+            netcfg: NetCfgPolicy::default(),
         }
     }
 }
@@ -1198,6 +1301,32 @@ impl AgentConfig {
             self.key.stuck_ms = 3000;
         }
         self.ext_penalty = self.ext_penalty.normalized();
+        self.netcfg = self.netcfg.normalized();
+        // 脚本收敛：最多 50 个、去空内容、id 唯一（空 / 重复自动编号）、名称回退到 id、内容最多 20000 字符。
+        let mut seen = std::collections::HashSet::new();
+        let mut scripts: Vec<ScriptDef> = Vec::new();
+        for (i, mut s) in self.scripts.into_iter().enumerate() {
+            if scripts.len() >= 50 {
+                break;
+            }
+            s.id = s.id.trim().to_string();
+            if s.id.is_empty() || !seen.insert(s.id.clone()) {
+                s.id = format!("script-{}", i + 1);
+                while !seen.insert(s.id.clone()) {
+                    s.id.push('_');
+                }
+            }
+            s.name = s.name.trim().to_string();
+            if s.name.is_empty() {
+                s.name = s.id.clone();
+            }
+            s.content = s.content.chars().take(20_000).collect();
+            if s.content.trim().is_empty() {
+                continue;
+            }
+            scripts.push(s);
+        }
+        self.scripts = scripts;
         // 外观：颜色不合法就退回该条的默认色（避免把乱码写进 CSS）
         if !valid_hex_color(&self.appearance.taskbar.color) {
             self.appearance.taskbar.color = "#ffffff".into();
@@ -1412,6 +1541,9 @@ pub enum Command {
     },
     /// 请求一条即时状态（学生端会用 Heartbeat 立即回应）。
     RequestStatus,
+    /// 运行教师端下发的脚本（`script_id` 对应 `AgentConfig.scripts` 里的脚本）。
+    /// 学生端执行后用 `Event::ScriptRan` 上报结果（离线时进 spool，重新联网补传）。
+    RunScript { script_id: String },
 }
 
 // ---------------------------------------------------------------------------
@@ -2091,5 +2223,47 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
         assert!(!back.hint_enabled);
         assert_eq!(back.hint, off.hint);
+    }
+
+    #[test]
+    fn scripts_and_netcfg_policy_defaults_and_normalization() {
+        let cfg = AgentConfig::default();
+        assert!(cfg.scripts.is_empty());
+        assert!(!cfg.netcfg.enabled, "网络配置校验默认不启用");
+        assert!(cfg.netcfg.cidr.is_empty());
+        assert_eq!(cfg.netcfg.action, NetCfgAction::RestartPc);
+        assert_eq!(cfg.netcfg.warn_secs, 10);
+        // 老策略 JSON 没有 scripts / netcfg → 默认值
+        let old: AgentConfig = serde_json::from_str("{}").unwrap();
+        assert!(old.scripts.is_empty());
+        assert!(!old.netcfg.enabled);
+        // 脚本收敛：空内容丢弃、重复 id 自动改名、空名称回退、内容截到 20000 字符、run_on_boot 保留
+        let mut c = AgentConfig::default();
+        c.scripts = vec![
+            ScriptDef { id: "s1".into(), name: "  清理  ".into(), content: "echo 1".into(), run_on_boot: true },
+            ScriptDef { id: "s1".into(), name: "".into(), content: "echo 2".into(), run_on_boot: false },
+            ScriptDef { id: "".into(), name: "空内容".into(), content: "   ".into(), run_on_boot: false },
+            ScriptDef { id: "long".into(), name: "长".into(), content: "x".repeat(20050), run_on_boot: false },
+        ];
+        let n = c.normalized();
+        assert_eq!(n.scripts.len(), 3);
+        assert_eq!(n.scripts[0].name, "清理");
+        assert!(n.scripts[0].run_on_boot);
+        assert_ne!(n.scripts[0].id, n.scripts[1].id, "重复 id 自动改名");
+        assert_eq!(n.scripts[1].name, n.scripts[1].id, "空名称回退为 id");
+        assert_eq!(n.scripts[2].content.chars().count(), 20000);
+        assert_eq!(n.scripts[2].id, "long");
+        // 网络校验：trim / warn_secs 0→10、超限→300 / snake_case roundtrip
+        let p = NetCfgPolicy { enabled: true, cidr: "  192.168.1.0/24 ".into(), action: NetCfgAction::WarnOnly, warn_secs: 0 }.normalized();
+        assert_eq!(p.cidr, "192.168.1.0/24");
+        assert_eq!(p.warn_secs, 10);
+        assert_eq!(
+            serde_json::to_value(p.action).unwrap(),
+            "warn_only"
+        );
+        let p2 = NetCfgPolicy { warn_secs: 999, ..p.clone() }.normalized();
+        assert_eq!(p2.warn_secs, 300);
+        let back: NetCfgPolicy = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(back, p);
     }
 }

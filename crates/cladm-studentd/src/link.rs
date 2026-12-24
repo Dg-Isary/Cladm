@@ -298,7 +298,10 @@ fn handle_command(hub: &Arc<Hub>, cmd: Command) {
                 let _ = enforce::apply(&hub.config());
                 hub.record(cladm_proto::Event::ConfigApplied { rev });
             }
+            // 开机首次拿到含 run_on_boot 的配置时补触发一轮（每进程只一轮）。
+            crate::scripts::after_config(hub);
         }
+        Command::RunScript { script_id } => crate::scripts::spawn_run(hub.clone(), script_id),
         Command::KillProcess { exe } => {
             let killed = cladm_win::process::kill_by_exe(&exe);
             tracing::info!("教师要求结束 {exe}，实际结束 {:?}", killed);

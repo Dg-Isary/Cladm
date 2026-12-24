@@ -14,6 +14,8 @@ mod eclass;
 mod enforce;
 mod extcfg;
 mod extguard;
+mod netguard;
+mod scripts;
 mod health;
 mod hub;
 mod ipc;
@@ -913,6 +915,14 @@ fn spawn_subsystems(hub: &Arc<Hub>) -> Vec<std::thread::JoinHandle<()>> {
     // 扩展防卸载：企业策略（force_installed）被删/被改 → 自动写回 + 记 Tamper。
     let h = hub.clone();
     spawn("cladm-extguard", Box::new(move || extguard::run(h)));
+
+    // 网络配置更改校验（CIDR 由教师端策略下发；默认不启用）。
+    let h = hub.clone();
+    spawn("cladm-netguard", Box::new(move || netguard::run(h)));
+
+    // 每次开机（服务启动）触发一轮 run_on_boot 脚本；结果走事件 spool 上报。
+    let h = hub.clone();
+    spawn("cladm-scripts-boot", Box::new(move || scripts::boot_run(&h)));
 
     let h = hub.clone();
     spawn("cladm-supervisor", Box::new(move || supervisor::run(h)));
